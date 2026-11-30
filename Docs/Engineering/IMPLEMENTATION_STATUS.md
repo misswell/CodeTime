@@ -50,7 +50,7 @@
 | P2-03 | 大仓库扫描性能与上限 | `CloudMirrorStore.swift`、`Exclusion.swift` | 枚举错误收集；超过 `maxScannedFiles` 显式标记截断；流式处理不持有全部文件内容 | CT-036、CT-037（默认跳过，需 `CODETIME_SCALE_TESTS=1`） | PARTIAL |
 | P2-04 | 目录缓存无容量限制 | `KopiaBackupEngine.swift`、`SQLiteStore.swift` | 有界 LRU；活动与缓存表定期裁剪 | CT-043 | PASS |
 | P2-05 | 日志无限增长 | `FileLogger.swift` | 日志轮转、唯一归档名、按数量/时间清理；移动失败不丢原日志 | CT-042 | PASS |
-| P2-06 | FSEvents 功能描述不真实 | `SettingsView.swift`、`ProjectEditorView.swift`、`BackupScheduler.swift` | 无 FSEvents 实现，统一改为“按频率轮询 + 唤醒补跑一次”的真实描述 | 静态检查 | PASS（静态） |
+| P2-06 | FSEvents 功能描述不真实 | `SettingsView.swift`、`ProjectEditorView.swift`、`BackupScheduler.swift` | 现有 ProjectChangeMonitor 监听 FSEvents，周期扫描与唤醒补跑兜底 | CT-167 | PASS |
 | P2-07 | 低磁盘空间处理 | `ReliabilityModels.swift`、`CodeTimeService.swift` | 写入错误分类为 `diskSpace`；磁盘检查使用卷可用容量；错误不被吞掉 | CT-044（需故障注入，NOT RUN） | PARTIAL |
 | P2-08 | 大文件 Diff 无保护 | `DiffViewerView.swift`、`KopiaBackupEngine.swift` | 超过预览上限显式报错，不截断后声称完整 | CT-040 | PASS |
 | P2-09 | 恢复/任务进度不准确 | `CodeTimeService.swift`、`ReliabilityModels.swift`、`AppModel.swift` | 进度按已校验对象与字节持久化；状态来自实际结果 | CT-013、CT-019 | PASS |
@@ -95,7 +95,7 @@
 | R2-21 | 哈希缓存缺少 ctime | `ReliabilityModels.swift`、`CloudMirrorStore.swift` | FileStamp 增加 ctime；缓存必须匹配 ctime | CT-010 | PASS |
 | R2-22 | GC 看不到隐藏临时对象 | `ICloudSupport.swift`、`CloudMirrorStore.swift` | 对象枚举包含隐藏项；quarantine 按年龄清理 | CT-042、代码路径 | PASS（静态） |
 | R2-23 | 手动发布 TAG 错误 | `.github/workflows/release.yml` | 手动输入 version/prerelease 生成 tag；下游统一使用解析后的 tag | YAML 校验 | PASS（静态） |
-| R2-24 | 伪 iCloud XCTFail 测试 | `SandboxPerformanceRegressionTests.swift`、`Scripts/require_icloud_acceptance.sh` | 改为可执行单机 iCloud 往返；双 Mac 验收改为 Stable 必需的人工报告门禁 | iCloud 测试默认跳过；门禁静态检查 | PARTIAL（真机未执行） |
+| R2-24 | 伪 iCloud XCTFail 测试 | `SandboxPerformanceRegressionTests.swift`、`Scripts/require_icloud_acceptance.sh` | 改为可执行单机 iCloud 往返；Stable 现使用单 Mac + iCloud Drive 的运行证据门禁 | iCloud 测试默认跳过；门禁静态检查 | PARTIAL（真机未执行） |
 
 ## CodeTime 2.0（Cloud Format v3）
 

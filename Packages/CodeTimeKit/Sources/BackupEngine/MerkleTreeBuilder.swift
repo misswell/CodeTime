@@ -141,7 +141,8 @@ public struct MerkleTreeBuilder: Sendable {
 
         var built: [String: DirectoryNode] = [:]
         for path in ordered {
-            let files = (fileNodesByParent[path] ?? []).sorted { $0.path < $1.path }
+            // Appending from the already sorted input preserves order per parent.
+            let files = fileNodesByParent.removeValue(forKey: path) ?? []
             let entries = (childDirectories[path] ?? []).sorted().map { name -> DirectoryEntry in
                 let childPath = path.isEmpty ? name : "\(path)/\(name)"
                 let child = built[childPath]

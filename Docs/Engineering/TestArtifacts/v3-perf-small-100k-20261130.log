@@ -1,0 +1,22 @@
+V3PERF_RESULT {"backupSeconds":28.35184907913208,"cloudBytes":179550872,"committed":true,"createSeconds":9.4914659261703491,"databaseBytes":288461352,"files":100000,"firstBytesUploaded":109488890,"firstObjectsUploaded":100000,"firstPacksUploaded":27,"firstRemoteVerificationReads":27,"firstRemoteVerificationReceiptHits":0,"incrementalRemoteVerificationReads":0,"incrementalRemoteVerificationReceiptHits":54,"logicalBytes":102400000,"peakMemoryBytes":477298688,"scannerEntryLimit":1000000,"scenario":"many-small-files","secondBytesUploaded":0,"secondFilesReused":100000,"secondSeconds":13.010276079177856,"sourcePhysicalBytes":409600000,"spoolBytesAfter":0}
+V3PERF_WORKROOT /tmp/codetime-v3perf-small-100k-optimized.mp5XZv
+real 51.78
+user 47.31
+sys 15.25
+           477298688  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               72785  page reclaims
+                 661  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+              205727  voluntary context switches
+              122395  involuntary context switches
+        671500450600  instructions retired
+        189821156155  cycles elapsed
+           241484904  peak memory footprint

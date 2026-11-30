@@ -154,6 +154,16 @@ public protocol RemoteReuseValidating: Sendable {
     func validateReusablePack(_ packID: String) async throws
 }
 
+/// Opaque identity and revision of the bytes at an immutable cloud location.
+public protocol RemoteReuseRevisionProviding: Sendable {
+    func reuseRevision(_ id: String, isPack: Bool) -> String?
+}
+
+public protocol RemoteReuseVerificationIndex: Sendable {
+    func lastReuseVerification(_ revision: String) async throws -> Date?
+    func recordReuseVerification(_ revision: String, at: Date) async throws
+}
+
 /// The rebuildable local index the engine consults before doing work.
 public protocol CloudSnapshotIndex: Sendable {
     func fileNodes(projectID: UUID) async throws -> [FileNode]

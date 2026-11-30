@@ -8,69 +8,47 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 usage() {
-  sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+  echo "usage: $0 run|collect|report …" >&2
   exit 2
 }
 
 cmd="${1:-}"; shift || true
 case "$cmd" in
-  record)
-    SCENARIO=""; RESULT=""; DEVICE_ID=""; HOST="$(hostname)"
-    MODEL="$(sysctl -n hw.model 2>/dev/null || echo unknown)"
-    MACOS="$(sw_vers -productVersion 2>/dev/null || echo unknown)"
-    APP_VERSION="${CODETIME_APP_VERSION:-1.0.0}"
-    CANDIDATE=""; COMMIT=""; STARTED=""; FINISHED=""; ASSERTIONS=""; OUT=""
-    EVIDENCE_KIND="${SINGLE_MAC_EVIDENCE_KIND:-real}"
-    while [ $# -gt 0 ]; do
-      case "$1" in
-        --scenario) SCENARIO="$2"; shift 2 ;;
-        --result) RESULT="$2"; shift 2 ;;
-        --device-id) DEVICE_ID="$2"; shift 2 ;;
-        --host) HOST="$2"; shift 2 ;;
-        --model) MODEL="$2"; shift 2 ;;
-        --macos) MACOS="$2"; shift 2 ;;
-        --app-version) APP_VERSION="$2"; shift 2 ;;
-        --candidate-sha) CANDIDATE="$2"; shift 2 ;;
-        --commit) COMMIT="$2"; shift 2 ;;
-        --started-at) STARTED="$2"; shift 2 ;;
-        --finished-at) FINISHED="$2"; shift 2 ;;
-        --assertions) ASSERTIONS="$2"; shift 2 ;;
-        --evidence-kind) EVIDENCE_KIND="$2"; shift 2 ;;
-        --out) OUT="$2"; shift 2 ;;
-        *) usage ;;
-      esac
-    done
-    for required in SCENARIO RESULT DEVICE_ID CANDIDATE COMMIT ASSERTIONS OUT; do
-      [ -n "${!required}" ] || fail "--${required,,} is required"
-    done
-    case "$RESULT" in passed|failed|blocked) ;; *) fail "result must be passed/failed/blocked" ;; esac
-    case "$EVIDENCE_KIND" in real|fixture) ;; *) fail "evidence-kind must be real/fixture" ;; esac
-    python3 - "$SCENARIO" "$RESULT" "$DEVICE_ID" "$HOST" "$MODEL" "$MACOS" "$APP_VERSION" \
-      "$CANDIDATE" "$COMMIT" "$STARTED" "$FINISHED" "$ASSERTIONS" "$OUT" "$EVIDENCE_KIND" <<'PY'
-import json, sys, datetime
-(scenario, result, device, host, model, macos, app_version,
- candidate, commit, started, finished, assertions_raw, out, evidence_kind) = sys.argv[1:15]
-try:
-    assertions = json.loads(assertions_raw)
-except json.JSONDecodeError as error:
-    print(f"REFUSED: invalid assertions JSON: {error}", file=sys.stderr)
-    sys.exit(1)
-if not isinstance(assertions, dict) or not assertions:
-    print("REFUSED: assertions must be a non-empty object", file=sys.stderr)
-    sys.exit(1)
-now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-payload = {
-    "scenario": scenario, "result": result, "device_id": device, "host": host,
-    "model": model, "macOS": macos, "app_version": app_version,
-    "candidate_sha256": candidate, "commit": commit,
-    "started_at": started or now, "finished_at": finished or now,
-    "evidence_kind": evidence_kind,
-    "assertions": assertions,
-}
-with open(out, "w") as fh:
-    json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
-print(f"wrote {out} ({scenario}: {result})")
-PY
+  collect)
+    [ "$#" -eq 4 ] || fail "usage: $0 collect <candidate.zip> <commit> <runtime.log> <evidence-dir>"
+    candidate="$1"; commit="$2"; transcript="$3"; evidence="$4"
+    sha="$(shasum -a 256 "$candidate" | awk '{print $1}')"
+    python3 "$ROOT/Scripts/check_single_mac_evidence.py" --collect "$transcript" "$evidence" "$sha" "$commit"
+    ;;
+
+  run)
+    [ "$#" -eq 3 ] || fail "usage: $0 run <candidate.zip> <commit> <new-run-directory>"
+    candidate="$1"; commit="$2"; output="$3"
+    [[ "$commit" =~ ^[a-f0-9]{40}$ ]] || fail "commit must be a 40-character Git SHA"
+    mkdir "$output"
+    scratch="$(mktemp -d "${TMPDIR:-/tmp}/codetime-release-acceptance.XXXXXXXX")"
+    cleanup() {
+      if [ -x "${bin:-}" ] && [ -f "$scratch/run/run.json" ]; then
+        "$bin" --icloud-release-acceptance cleanup "$scratch/run" >> "$log" 2>&1 || true
+      fi
+      rm -rf "$scratch"
+    }
+    trap cleanup EXIT
+    ditto -x -k "$candidate" "$scratch"
+    app="$scratch/CodeTime.app"
+    bin="$app/Contents/MacOS/CodeTime"
+    codesign --verify --deep --strict "$app"
+    export CODETIME_ACCEPTANCE_CANDIDATE_SHA="$(shasum -a 256 "$candidate" | awk '{print $1}')"
+    export CODETIME_ACCEPTANCE_COMMIT="$commit"
+    log="$output/runtime.log"
+    "$bin" --icloud-release-acceptance backup "$scratch/run" > "$log" 2>&1 \
+      || { cat "$log" >&2; fail "iCloud backup run failed"; }
+    crash_status=0
+    "$bin" --icloud-release-acceptance crash "$scratch/run" >> "$log" 2>&1 || crash_status=$?
+    [ "$crash_status" -eq 137 ] || { cat "$log" >&2; fail "expected SIGKILL during upload, got $crash_status"; }
+    "$bin" --icloud-release-acceptance verify "$scratch/run" >> "$log" 2>&1 \
+      || { cat "$log" >&2; fail "iCloud verification run failed"; }
+    "$0" collect "$candidate" "$commit" "$log" "$output/evidence"
     ;;
 
   report)
@@ -89,13 +67,14 @@ PY
       esac
     done
     for required in EVIDENCE_DIR TAG COMMIT SHA NAME RUN OPERATOR OUT; do
-      [ -n "${!required}" ] || fail "--${required,,} is required"
+      [ -n "${!required}" ] || fail "$required is required"
     done
     python3 "$ROOT/Scripts/check_single_mac_evidence.py" "$EVIDENCE_DIR" "$SHA" "$COMMIT" \
       || fail "单机 iCloud 场景证据不完整"
-    python3 - "$EVIDENCE_DIR" "$TAG" "$COMMIT" "$SHA" "$NAME" "$RUN" "$OPERATOR" "$OUT" <<'PY'
+    DIGEST="$(python3 "$ROOT/Scripts/check_single_mac_evidence.py" --hash "$EVIDENCE_DIR")"
+    python3 - "$EVIDENCE_DIR" "$TAG" "$COMMIT" "$SHA" "$NAME" "$RUN" "$OPERATOR" "$OUT" "$DIGEST" <<'PY'
 import glob, json, os, sys, datetime
-(directory, tag, commit, sha, name, run, operator, out) = sys.argv[1:9]
+(directory, tag, commit, sha, name, run, operator, out, digest) = sys.argv[1:10]
 entries = []
 for path in sorted(glob.glob(os.path.join(directory, "*.json"))):
     entries.append(json.load(open(path)))
@@ -112,6 +91,7 @@ lines = [
  f"- Candidate Artifact：{name}",
  f"- Candidate Artifact SHA-256：{sha}",
  f"- Candidate Workflow Run：{run}",
+ f"- Evidence SHA-256：{digest}",
  f"- 执行时间：{when}",
  f"- 执行人：{operator}",
  f"- Mac：{host} / 设备 {device} / App {app_version}",

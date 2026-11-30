@@ -753,3 +753,29 @@ extension SQLiteStore: MigrationJournaling {}
 /// The rebuildable local metadata index (Cloud Format v3). SQLiteStore is the
 /// concrete implementation; the alias names the architectural role.
 public typealias LocalMetadataStore = SQLiteStore
+
+extension SQLiteStore: RemoteReuseVerificationIndex {
+    public func lastReuseVerification(_ revision: String) throws -> Date? {
+        guard let row = try query(
+            "SELECT verified_at FROM v3_reuse_verifications WHERE revision = ?", [.text(revision)]
+        ).first, case .double(let seconds) = row[0] else { return nil }
+        return Date(timeIntervalSince1970: seconds)
+    }
+
+    public func recordReuseVerification(_ revision: String, at date: Date) throws {
+        try upsert(
+            """
+            INSERT INTO v3_reuse_verifications (revision, verified_at) VALUES (?,?)
+            ON CONFLICT(revision) DO UPDATE SET verified_at = MAX(verified_at, excluded.verified_at)
+            """,
+            [.text(revision), .double(date.timeIntervalSince1970)]
+        )
+    }
+
+    public func pruneReuseVerifications(before date: Date) throws {
+        try upsert(
+            "DELETE FROM v3_reuse_verifications WHERE verified_at < ?",
+            [.double(date.timeIntervalSince1970)]
+        )
+    }
+}

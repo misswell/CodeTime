@@ -2,6 +2,8 @@ import XCTest
 import Foundation
 @testable import BackupEngine
 @testable import SharedModels
+@testable import CloudMirrorStore
+@testable import Persistence
 
 /// CT-253…CT-254: a local SQLite chunk row is not proof that the cloud still
 /// has the object. Incremental reuse must probe remote lifecycle state, re-read
@@ -356,6 +358,50 @@ final class RemoteReuseSafetyTests: XCTestCase {
                 XCTAssertTrue(present)
             }
         }
+    }
+
+    func testCT319_ReuseReceiptSurvivesReopenAndRejectsSameSizeReplacement() async throws {
+        let project = try makeProject()
+        try Data(repeating: 0x41, count: 64 * 1024).write(to: project.appendingPathComponent("repeat"))
+        let cloud = CloudObjectStoreV3(
+            root: workspace.appendingPathComponent("cloud"), deviceID: "A", masterKey: masterKey
+        )
+        try await cloud.prepare(deviceName: "A")
+        let dbPath = workspace.appendingPathComponent("reuse.sqlite").path
+        let config = UploadQueueConfiguration(spoolRoot: workspace.appendingPathComponent("spool"))
+        let firstDB = try SQLiteStore(path: dbPath)
+        let first = UploadQueue.verifyingV3(store: cloud, index: firstDB, configuration: config, masterKey: masterKey)
+        let engine = CloudFirstBackupEngine(
+            masterKey: masterKey, deviceID: "A", index: firstDB, sink: first,
+            options: BackupRunOptions(packObjectsUpTo: nil)
+        )
+        let matcher = ExclusionMatcher(rules: [])
+        _ = try await engine.run(projectID: projectID, root: project, matcher: matcher)
+        let indexed = try await firstDB.fileNodes(projectID: projectID)
+        let id = try XCTUnwrap(indexed.flatMap(\.chunks).first?.objectID)
+        let before = await first.reuseVerificationCounts()
+        XCTAssertGreaterThan(before.reads, 0)
+
+        let reopened = try SQLiteStore(path: dbPath)
+        let next = UploadQueue.verifyingV3(store: cloud, index: reopened, configuration: config, masterKey: masterKey)
+        try await next.validateReusableObject(id)
+        let receipt = await next.reuseVerificationCounts()
+        XCTAssertEqual(receipt.reads, 0)
+        XCTAssertEqual(receipt.hits, 1)
+
+        let location = cloud.layout.objectURL(id)
+        let original = try Data(contentsOf: location)
+        let oldMTime = try location.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        try Data(repeating: 0, count: original.count).write(to: location)
+        if let oldMTime {
+            try FileManager.default.setAttributes([.modificationDate: oldMTime], ofItemAtPath: location.path)
+        }
+        do {
+            try await next.validateReusableObject(id)
+            XCTFail("A stale receipt accepted a corrupted same-size object")
+        } catch {}
+        let after = await next.reuseVerificationCounts()
+        XCTAssertEqual(after.reads, 1)
     }
 
     func testCT268_SameSizeDifferentContentRemoteObjectFailsReuseValidation() async throws {

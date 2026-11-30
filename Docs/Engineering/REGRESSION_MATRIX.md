@@ -1,4 +1,4 @@
-# 回归测试矩阵（CT-001 … CT-316）
+# 回归测试矩阵（CT-001 … CT-320）
 
 由 `REGRESSION_INDEX.json` 驱动；`Scripts/regression_gate.sh` 在 PR、main、Beta、Stable Candidate/Publish 强制执行。
 
@@ -321,3 +321,7 @@
 | CT-314 | `testCT314_CorruptManifestIsNotMisclassifiedAsFile` | 任务书 CT-314 回归：testCT314_CorruptManifestIsNotMisclassifiedAsFile | 是 | 否 |
 | CT-315 | `testCT315_CancelledRestoreDoesNotCommit` | 任务书 CT-315 回归：testCT315_CancelledRestoreDoesNotCommit | 是 | 否 |
 | CT-316 | `testCT316_RestoreFailureLeavesSourceUnchanged` | 任务书 CT-316 回归：testCT316_RestoreFailureLeavesSourceUnchanged | 是 | 否 |
+| CT-317 | `testCT317_RecoveryReportsInterruptedDownloadsMissingNodesAndCorruptPacks` | 单独验证占位下载、访问中断、缺失节点与损坏 Pack | 是 | 否 |
+| CT-318 | `testCT318_RecoveryReportsProviderEnumerationFailure` | 云端目录访问错误可见 | 是 | 否 |
+| CT-319 | `testCT319_ReuseReceiptSurvivesReopenAndRejectsSameSizeReplacement` | 复用记录可重开，数据修订变更触发完整校验 | 是 | 否 |
+| CT-320 | `testCT320_HandWrittenScenarioJSONAndAlteredLogAreRejected` | 发布门禁校验候选与运行日志 | 是 | 否 |

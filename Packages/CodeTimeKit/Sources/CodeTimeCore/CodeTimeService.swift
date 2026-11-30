@@ -705,9 +705,8 @@ public actor CodeTimeService {
         _ = try await ensureV3Runtime(settings: settings)
         let store = try await currentV3Store()
         if let v3QueueCache { return v3QueueCache }
-        let encoder = ObjectEncoder(masterKey: try keychain.masterKey())
-        let queue = UploadQueue(
-            base: store,
+        let queue = UploadQueue.verifyingV3(
+            store: store,
             index: database,
             configuration: UploadQueueConfiguration(
                 spoolRoot: paths.spoolPending,
@@ -715,51 +714,7 @@ public actor CodeTimeService {
                 uploadConcurrency: max(1, settings.performance.backupParallelism),
                 maxRetries: 5
             ),
-            validate: { payload, id, isPack in
-                if isPack {
-                    guard let entries = try? ObjectPackValidator.validate(
-                        payload: payload,
-                        packID: id
-                    ) else { return false }
-                    return entries.allSatisfy { entry in
-                        let (end, overflow) = entry.offset.addingReportingOverflow(entry.length)
-                        guard !overflow, end <= payload.count else { return false }
-                        let encoded = payload.subdata(in: entry.offset..<end)
-                        return (try? encoder.decode(encoded, objectID: entry.objectID)) != nil
-                    }
-                }
-                return (try? encoder.decode(payload, objectID: id)) != nil
-            },
-            reuseValidator: { objectID, isPack in
-                if isPack {
-                    let payload = try await store.readPack(objectID)
-                    let entries = try ObjectPackValidator.validate(payload: payload, packID: objectID)
-                    for entry in entries {
-                        let (end, overflow) = entry.offset.addingReportingOverflow(entry.length)
-                        guard !overflow, end <= payload.count else {
-                            throw CloudObjectLifecycleError.corruptExistingObject(
-                                objectID: entry.objectID,
-                                detail: "pack member range invalid"
-                            )
-                        }
-                        let encoded = payload.subdata(in: entry.offset..<end)
-                        guard (try? encoder.decode(encoded, objectID: entry.objectID)) != nil else {
-                            throw CloudObjectLifecycleError.corruptExistingObject(
-                                objectID: entry.objectID,
-                                detail: "pack member decrypt failed"
-                            )
-                        }
-                    }
-                } else {
-                    let payload = try await store.readObject(objectID)
-                    guard (try? encoder.decode(payload, objectID: objectID)) != nil else {
-                        throw CloudObjectLifecycleError.corruptExistingObject(
-                            objectID: objectID,
-                            detail: "object decrypt failed"
-                        )
-                    }
-                }
-            }
+            masterKey: try keychain.masterKey()
         )
         v3QueueCache = queue
         return queue
@@ -2733,6 +2688,7 @@ public actor CodeTimeService {
                 // CT-120 / 二.7: the periodic verify task also re-verifies the
                 // local protection copies; corrupt ones are marked invalid.
                 try await auditProtectionCopies()
+                try await database.pruneReuseVerifications(before: now.addingTimeInterval(-7 * 86_400))
             case .cleanup:
                 await releaseLegacyRecoveryRepositoryIfIdle()
                 if settings.engineMode == .cloudFirst {
@@ -3424,7 +3380,7 @@ public actor CodeTimeService {
                         mirrorAccess?.stop()
                         mirrorAccess = SecurityScopedAccess(url: resolved.url)
                     }
-                    return CloudRoot(root: resolved.url, coordinated: false, tracker: NoopUploadTracker())
+                    return Self.customCloudRoot(resolved.url)
                 } catch {
                     await markMirrorAccess(.stale)
                     throw CodeTimeError.bookmarkFailed("本地镜像授权已失效：\(error.localizedDescription)")
@@ -3440,7 +3396,7 @@ public actor CodeTimeService {
             if !FileManager.default.isWritableFile(atPath: url.path) {
                 throw CodeTimeError.securityScopeUnavailable(custom)
             }
-            return CloudRoot(root: url, coordinated: false, tracker: NoopUploadTracker())
+            return Self.customCloudRoot(url)
         }
         return nil
     }
@@ -3481,20 +3437,78 @@ public actor CodeTimeService {
     /// picking the first directory on disk.
     public func cloudRecoveryCandidates(storageRoot: URL, recoveryKeyText: String) async throws -> [RecoveryCandidate] {
         let key = try RecoveryKey.parse(recoveryKeyText)
-        return try await CloudMirrorStore.recoverCandidates(storageRoot: storageRoot, recoveryKey: key)
+        do {
+            return try await CloudMirrorStore.recoverCandidates(storageRoot: storageRoot, recoveryKey: key)
+        } catch CloudStoreError.notFound {
+            return []
+        }
     }
 
     // MARK: - Cloud Format v3 recovery (§9.5)
 
-    /// Discovers v3 projects on a new Mac. Only the commit markers and the
-    /// encrypted manifests are read; nothing is downloaded or restored yet.
+    private static func usesCoordinatedRecoveryAccess(_ root: URL, knownICloudRoot: Bool) -> Bool {
+        knownICloudRoot || root.standardizedFileURL.resolvingSymlinksInPath().pathComponents.contains("Mobile Documents")
+            || (try? root.resourceValues(forKeys: [.isUbiquitousItemKey]))?.isUbiquitousItem == true
+    }
+
+    private static func customCloudRoot(_ root: URL) -> CloudRoot {
+        let coordinated = usesCoordinatedRecoveryAccess(root, knownICloudRoot: false)
+        return CloudRoot(
+            root: root, coordinated: coordinated,
+            tracker: coordinated ? UbiquitousUploadTracker() : NoopUploadTracker()
+        )
+    }
+
+    /// Verifies the latest committed version of each discovered v3 project.
     public func v3RecoveryCandidates(
         storageRoot: URL,
-        recoveryKeyText: String
+        recoveryKeyText: String,
+        knownICloudRoot: Bool = false
     ) async throws -> [V3RecoveryProject] {
         let key = try RecoveryKey.parse(recoveryKeyText)
         let root = storageRoot.appendingPathComponent(CloudFormatV3.folderName, isDirectory: true)
-        return try await CloudRecoveryV3.scan(root: root, masterKey: key)
+        let coordinated = Self.usesCoordinatedRecoveryAccess(storageRoot, knownICloudRoot: knownICloudRoot)
+        return try await CloudRecoveryV3.scan(
+            root: root, masterKey: key,
+            access: coordinated ? ICloudCoordinatedFileAccess() : LocalFileAccess(),
+            eviction: coordinated ? ICloudEvictionManager() : nil,
+            leaseManager: v3LeaseManager
+        )
+    }
+
+    private func hasV3RecoveryState(existingProjects: [Project]) async throws -> Bool {
+        if !existingProjects.isEmpty { return true }
+        if try await database.snapshotCount() > 0 { return true }
+        let pending = try await database.pendingUploads(state: nil, limit: 1)
+        return !pending.isEmpty
+    }
+
+    private func v3RecoverySettings(
+        _ current: AppSettings,
+        storageRoot: URL,
+        hasLocalData: Bool
+    ) async throws -> AppSettings {
+        let builtInCloud = await CloudLocation.iCloudStorageRoot().map(SafePath.resolved)
+        let selectedRoot = SafePath.resolved(storageRoot)
+        let localRoot = current.localMirrorPath.map {
+            SafePath.resolved(URL(fileURLWithPath: $0, isDirectory: true))
+        }
+        if (current.iCloudEnabled ? builtInCloud : localRoot) == selectedRoot {
+            return current
+        }
+        guard !hasLocalData else {
+            throw CodeTimeError.repositoryUnavailable("所选恢复目录与当前备份位置不同；已有项目使用原备份位置")
+        }
+
+        var updated = current
+        updated.iCloudEnabled = builtInCloud == selectedRoot
+        if !updated.iCloudEnabled {
+            updated.localMirrorPath = storageRoot.path
+            let bookmark = try? SecurityScopedBookmarks.makeBookmark(for: storageRoot)
+            updated.localMirrorBookmark = bookmark
+            updated.localMirrorAccessState = bookmark == nil ? .unknown : .granted
+        }
+        return updated
     }
 
     /// Restores one v3 version on a new Mac and registers the project locally so
@@ -3505,12 +3519,15 @@ public actor CodeTimeService {
         recoveryKeyText: String,
         candidate: V3RecoveryProject,
         destination: URL,
-        snapshotID: String? = nil
+        snapshotID: String? = nil,
+        knownICloudRoot: Bool = false
     ) async throws -> UUID {
         let key = try RecoveryKey.parse(recoveryKeyText)
+        let lease = try operationLeases.acquire(.exclusive)
+        defer { lease.release() }
         let root = storageRoot.appendingPathComponent(CloudFormatV3.folderName, isDirectory: true)
-        let values = try? storageRoot.resourceValues(forKeys: [.isUbiquitousItemKey])
-        let access: CloudFileAccess = values?.isUbiquitousItem == true
+        let coordinated = Self.usesCoordinatedRecoveryAccess(storageRoot, knownICloudRoot: knownICloudRoot)
+        let access: CloudFileAccess = coordinated
             ? ICloudCoordinatedFileAccess()
             : LocalFileAccess()
         let store = CloudObjectStoreV3(
@@ -3518,14 +3535,16 @@ public actor CodeTimeService {
             deviceID: candidate.sourceDeviceID,
             masterKey: key,
             access: access,
-            tracker: values?.isUbiquitousItem == true
+            tracker: coordinated
                 ? UbiquitousUploadTracker(containerURL: await CloudLocation.iCloudDocuments())
                 : NoopUploadTracker(),
+            eviction: coordinated ? ICloudEvictionManager() : nil,
             leaseManager: v3LeaseManager
         )
         let commits = try await store.strictCommits(projectID: candidate.projectID)
+        let selectedSnapshotID = snapshotID ?? candidate.latestSnapshotID
         guard let target = commits
-            .filter({ snapshotID == nil || $0.snapshotID == snapshotID })
+            .filter({ $0.snapshotID == selectedSnapshotID })
             .max(by: { $0.committedAt < $1.committedAt })
         else {
             throw CodeTimeError.snapshotNotFound(snapshotID ?? candidate.latestSnapshotID ?? "")
@@ -3537,7 +3556,16 @@ public actor CodeTimeService {
         }
         // Disaster recovery is still a restore: it must land in an independent
         // directory, never inside or above a project that already exists locally.
-        let recoverySourceRoots = try (await database.projects()).compactMap(Self.availableSourceRootURL(for:))
+        let existingProjects = try await database.projects()
+        let recoverySourceRoots = try existingProjects.compactMap(Self.availableSourceRootURL(for:))
+        let activeSettings = try await currentSettings()
+        let installationHasData = try await hasV3RecoveryState(existingProjects: existingProjects)
+        let recoverySettings = try await v3RecoverySettings(
+            activeSettings, storageRoot: storageRoot, hasLocalData: installationHasData
+        )
+        if installationHasData, try keychain.masterKey() != key {
+            throw CodeTimeError.restoreKeyMismatch
+        }
         do {
             try SafePath.validateRestoreDestination(
                 destination,
@@ -3568,7 +3596,10 @@ public actor CodeTimeService {
         let reader = CloudRestoreEngine(
             masterKey: key,
             source: store,
-            options: RestoreOptions(sourceRoots: [paths.root, paths.lifecycleDir, storageRoot, root])
+            options: RestoreOptions(
+                sourceRoots: recoverySourceRoots + [storageRoot],
+                protectedRoots: [paths.root, paths.lifecycleDir, root]
+            )
         )
         _ = try await reader.restore(
             projectID: candidate.projectID,
@@ -3576,6 +3607,16 @@ public actor CodeTimeService {
             target: .project,
             destination: destination
         )
+
+        // Bind an empty installation to the recovered key and storage before
+        // making the imported history available to the scheduler.
+        if !installationHasData {
+            try keychain.adoptV3RecoveryKey(key)
+        }
+        var updated = recoverySettings
+        updated.engineMode = .cloudFirst
+        let settings = try await saveSettings(updated)
+        rebuildEngine()
 
         // Register the restored project under its ORIGINAL project ID: the cloud
         // commit/manifest context is keyed by it, so browsing and later backups
@@ -3593,7 +3634,6 @@ public actor CodeTimeService {
         project.status = .synced
         project.lastCloudState = .synced
         try await database.upsertProject(project)
-        let settings = try await currentSettings()
         try await database.upsertPolicy(BackupPolicy(
             projectID: project.id,
             intervalMinutes: settings.globalIntervalMinutes,
@@ -3636,11 +3676,6 @@ public actor CodeTimeService {
             try await database.upsertSnapshot(record)
         }
 
-        // A recovered v3 Mac should keep using the cloud-first engine.
-        var updated = settings
-        updated.engineMode = .cloudFirst
-        _ = try? await saveSettings(updated)
-        rebuildEngine()
         try await recordActivity(ActivityEvent(
             kind: .restore,
             level: .success,

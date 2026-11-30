@@ -25,6 +25,7 @@ public final class KeychainStore: MasterKeyProviding, RepositoryPasswordProvidin
         static let masterKey = "master-key"
         static let repositoryPassword = "repository-password"
         static let recoveryAcknowledged = "recovery-acknowledged"
+        static let preRecoveryMasterKey = "pre-v3-recovery-master-key"
     }
 
     public init(service: String = "com.codetime.app") {
@@ -124,9 +125,29 @@ public final class KeychainStore: MasterKeyProviding, RepositoryPasswordProvidin
         try save(Data(repositoryPassword.utf8), account: Account.repositoryPassword)
     }
 
+    /// V3 recovery has its own master key and does not change the Kopia password.
+    /// Retain the local key when adopting the recovered history on an empty Mac.
+    public func adoptV3RecoveryKey(_ key: Data) throws {
+        guard key.count == 32 else { throw SecurityError.invalidRecoveryKey }
+        do {
+            let previous = try masterKey()
+            guard previous != key else { return }
+            let (_, status) = loadResult(account: Account.preRecoveryMasterKey)
+            if status == errSecItemNotFound {
+                try save(previous, account: Account.preRecoveryMasterKey)
+            } else if status != errSecSuccess {
+                throw SecurityError.keychain(status)
+            }
+        } catch SecurityError.missingSecret {
+            // A new installation can recover before it generates any local key.
+        }
+        try save(key, account: Account.masterKey)
+    }
+
     public func deleteAllSecrets() {
         delete(account: Account.masterKey)
         delete(account: Account.repositoryPassword)
+        delete(account: Account.preRecoveryMasterKey)
     }
 
     public func markRecoveryKeyAcknowledged() {

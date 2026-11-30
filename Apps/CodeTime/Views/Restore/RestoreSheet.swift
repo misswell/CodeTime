@@ -9,6 +9,7 @@ struct RestoreSheet: View {
 
     @State private var mode: RestoreMode
     @State private var copyDestination: URL?
+    @State private var selectedParent: URL?
     @State private var isRestoring = false
     @State private var errorMessage: String?
 
@@ -91,7 +92,7 @@ struct RestoreSheet: View {
                             }
 
                             if mode == .wholeProject {
-                                Text("请选择一个独立的新目录。CodeTime 不会覆盖已有项目，也不会写入原始项目。")
+                                Text("请选择父目录。CodeTime 会创建独立的恢复目录。")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -159,7 +160,7 @@ struct RestoreSheet: View {
         case .overwrite:
             return "已禁用：CodeTime 对原始项目永久只读，不会覆盖项目中的任何文件。"
         case .wholeProject:
-            return "把整个项目在指定目录中展开，包含源代码、目录结构与 .git 元数据。"
+            return "在所选位置创建独立目录，恢复历史版本中的文件与目录结构。"
         }
     }
 
@@ -169,10 +170,13 @@ struct RestoreSheet: View {
             panel.canChooseDirectories = true
             panel.canChooseFiles = false
             panel.canCreateDirectories = true
-            panel.prompt = "恢复到此处"
-            panel.message = "选择一个新的空目录（或点击“新建文件夹”）"
-            if panel.runModal() == .OK {
-                copyDestination = panel.url
+            panel.prompt = "选择恢复位置"
+            panel.message = "选择父目录，CodeTime 会在其中创建新的恢复目录"
+            if panel.runModal() == .OK, let parent = panel.url {
+                selectedParent = parent
+                copyDestination = parent.appendingPathComponent(
+                    "CodeTime-恢复-\(UUID().uuidString.prefix(8))", isDirectory: true
+                )
             }
         } else {
             let panel = NSSavePanel()
@@ -190,7 +194,12 @@ struct RestoreSheet: View {
         guard let destination = copyDestination else { return }
         isRestoring = true
         errorMessage = nil
+        let parent = selectedParent
         Task {
+            let accessingParent = parent?.startAccessingSecurityScopedResource() == true
+            defer {
+                if accessingParent { parent?.stopAccessingSecurityScopedResource() }
+            }
             let error = await model.performRestore(context: context, mode: mode, destination: destination)
             isRestoring = false
             if let error {

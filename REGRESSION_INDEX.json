@@ -3158,5 +3158,45 @@
     "invariant": "任务书 CT-316 回归：testCT316_RestoreFailureLeavesSourceUnchanged",
     "manualAcceptance": false,
     "acceptanceReason": ""
+  },
+  {
+    "id": "CT-317",
+    "test": "testCT317_RecoveryReportsInterruptedDownloadsMissingNodesAndCorruptPacks",
+    "file": "Packages/CodeTimeKit/Tests/CodeTimeKitTests/ServiceV3RecoveryTests.swift",
+    "purpose": "v3 恢复发现验证占位包、下载中断、损坏包与缺失子节点",
+    "required": true,
+    "manualAcceptance": false,
+    "acceptanceReason": "",
+    "invariant": "只有完整顶层及后代数据通过才能标记可恢复"
+  },
+  {
+    "id": "CT-318",
+    "test": "testCT318_RecoveryReportsProviderEnumerationFailure",
+    "file": "Packages/CodeTimeKit/Tests/CodeTimeKitTests/ServiceV3RecoveryTests.swift",
+    "purpose": "恢复发现传播云提供者目录枚举错误",
+    "required": true,
+    "manualAcceptance": false,
+    "acceptanceReason": "",
+    "invariant": "读取失败保持为错误，不能显示为空历史"
+  },
+  {
+    "id": "CT-319",
+    "test": "testCT319_ReuseReceiptSurvivesReopenAndRejectsSameSizeReplacement",
+    "file": "Packages/CodeTimeKit/Tests/CodeTimeKitTests/RemoteReuseSafetyTests.swift",
+    "purpose": "SQLite 复用校验记录跨进程重开并检测同大小替换",
+    "required": true,
+    "manualAcceptance": false,
+    "acceptanceReason": "",
+    "invariant": "远端修订改变时必须重新完整验证"
+  },
+  {
+    "id": "CT-320",
+    "test": "testCT320_HandWrittenScenarioJSONAndAlteredLogAreRejected",
+    "file": "Packages/CodeTimeKit/Tests/CodeTimeKitTests/SingleMacAcceptanceEvidenceTests.swift",
+    "purpose": "单 Mac 发布门禁拒绝缺运行日志或日志变更",
+    "required": true,
+    "manualAcceptance": false,
+    "acceptanceReason": "",
+    "invariant": "场景数据、日志和候选 SHA-256 必须相符"
   }
 ]

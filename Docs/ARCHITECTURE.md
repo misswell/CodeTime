@@ -7,7 +7,7 @@
 
 ```text
 Application Support/CodeTime/
-├── database/codetime.sqlite          # 可重建索引（文件/块/版本/任务/缓存/迁移）
+├── database/codetime.sqlite          # 索引、复用验证记录、上传日志和迁移状态
 ├── cache/
 │   ├── downloaded-objects/           # 有界 LRU 下载缓存（可安全清理）
 │   └── restore-staging/              # 恢复暂存，成功后原子提交
@@ -27,7 +27,8 @@ Application Support/CodeTime/
         → 目录 Merkle 节点 → 加密 Manifest → Commit Marker
 ```
 
-- 发布顺序不可交换；Commit 是版本可见的唯一入口。
+- Commit 是版本可见的入口。备份预检与提交前都读取引用的上传状态。已有完整性记录只有在存储路径、密钥、对象修订和有效期均吻合时才能复用，其他情况重新读取并验证。后台巡检直接校验远端。
+- 新设备恢复发现从已提交版本开始，使用 iCloud 协调访问和按需下载，验证 Manifest、目录树、Pack 和数据块后才将最近版本标为可恢复。
 - 恢复只下载目标文件需要的块或包，写入 staging 并校验 SHA-256 后原子提交。
 - 上传确认后才释放 spool 副本；上传成功后按需驱逐 iCloud 本地副本。
 - v2→v3 迁移顺序：旧本地仓库检测 → v2 云端发布/校验 → v3 基线创建/校验 →
@@ -92,7 +93,7 @@ Security / SharedModels`。模块边界与设计一致，只是合并为一个�
 1. 打开/迁移 SQLite（WAL）。
 2. 读取或生成设备 ID、仓库记录、应用设置。
 3. 从 Keychain 读取/生成恢复密钥与 Kopia 仓库密码。
-4. 定位内置 Kopia，校验/创建本地仓库。
+4. 初始化所选引擎。v3 准备云端命名空间、索引与上传队列。旧版 Kopia 校验本地仓库。
 5. 恢复“运行中”状态被中断的任务，标记为失败。
 6. 启动 `BackupScheduler`，订阅唤醒与 `com.codetime.changed` 通知。
 7. 周期校验/清理（按设置）。
@@ -128,7 +129,7 @@ Contents/MacOS/CodeTime --agent
   在宽限期后回收。
 - 本地 Kopia 快照由 Kopia 自身保证完整性；CodeTime 不直接改仓库文件。
 
-## 3. 本地备份流程
+## 3. 旧版 Kopia 本地备份流程
 
 ```
 due/manual
@@ -161,7 +162,7 @@ KopiaBackupEngine.createSnapshot
 - 仓库写入串行：进程内由 actor 串行化，跨进程由 `flock` 保证。
 - 定时频率、保留数量、排除规则均由项目级 `BackupPolicy` 决定。
 
-## 4. 云端发布流程
+## 4. Cloud Format v2 云端发布流程
 
 见 `Docs/CLOUD_FORMAT.md` 的格式细节。核心顺序：
 
@@ -225,7 +226,7 @@ SQLite（WAL）保存元数据，不进入 iCloud：
 模型均为 `Codable`，整条记录存于 `payload` BLOB，同时冗余索引列用于查询；
 升级通过 `PRAGMA user_version` 迁移。
 
-## 7. 恢复路径
+## 7. 旧版 Kopia 恢复路径
 
 四种模式：
 
@@ -247,7 +248,7 @@ SQLite（WAL）保存元数据，不进入 iCloud：
 
 | 决策 | 结论 | 原因 |
 | --- | --- | --- |
-| 自研备份算法 | 否 | 复用 Kopia 的去重、压缩、加密、保留策略 |
+| 备份引擎 | v3 默认 | FastCDC、内容寻址对象及 Merkle 树。旧历史仍可通过 Kopia 恢复 |
 | Git 作为存储引擎 | 否 | Git 只提供历史上下文 |
 | 直接同步活动 Kopia 仓库 | 否 | iCloud 语义不满足 Kopia 的原子写/一致性要求 |
 | 自研云端适配层 | 是 | 不可变对象 + 加密清单 + 最后发布 |

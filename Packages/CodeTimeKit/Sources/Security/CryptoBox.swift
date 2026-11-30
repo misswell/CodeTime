@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import SharedModels
 import Security
 
 public enum SecurityError: LocalizedError, Sendable {
@@ -165,7 +166,7 @@ public enum RecoveryKey {
 
 public enum Hashing {
     public static func sha256Hex(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        CanonicalHashing.sha256Hex(data)
     }
 
     public static func sha256Hex(fileURL: URL, chunkSize: Int = 1 << 20) throws -> String {
@@ -177,7 +178,7 @@ public enum Hashing {
             if chunk.isEmpty { break }
             hasher.update(data: chunk)
         }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return CanonicalHashing.hexBytes(hasher.finalize())
     }
 }
 

@@ -1340,19 +1340,38 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func loadRecoveryCandidates(storageRoot: URL, recoveryKey: String) async throws -> [RecoveryCandidate] {
+    func loadRecoveryCandidates(
+        storageRoot: URL, recoveryKey: String, knownICloudRoot: Bool
+    ) async throws -> [RecoveryCandidate] {
         guard let service else { throw CodeTimeError.repositoryUnavailable("服务尚未就绪") }
         let key = recoveryKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { throw CodeTimeError.unsupported("请先输入恢复密钥") }
         recoveryImportNotice = nil
-        let candidates = try await service.cloudRecoveryCandidates(storageRoot: storageRoot, recoveryKeyText: key)
-        recoveryCandidates = candidates
-        // v3 projects are discovered independently and merged into the same sheet.
-        v3RecoveryCandidates = (try? await service.v3RecoveryCandidates(
-            storageRoot: storageRoot,
-            recoveryKeyText: key
-        )) ?? []
-        return candidates
+        recoveryCandidates = []
+        v3RecoveryCandidates = []
+        var failures: [String] = []
+        do {
+            v3RecoveryCandidates = try await service.v3RecoveryCandidates(
+                storageRoot: storageRoot, recoveryKeyText: key, knownICloudRoot: knownICloudRoot
+            )
+        } catch {
+            try Task.checkCancellation()
+            failures.append("v3 备份：\(error.localizedDescription)")
+        }
+        do {
+            recoveryCandidates = try await service.cloudRecoveryCandidates(storageRoot: storageRoot, recoveryKeyText: key)
+        } catch {
+            try Task.checkCancellation()
+            failures.append("旧版备份：\(error.localizedDescription)")
+        }
+        if !failures.isEmpty {
+            let detail = failures.joined(separator: "\n")
+            if recoveryCandidates.isEmpty && v3RecoveryCandidates.isEmpty {
+                throw CodeTimeError.repositoryUnavailable(detail)
+            }
+            recoveryImportNotice = detail
+        }
+        return recoveryCandidates
     }
 
     /// §9.5: restore one v3 project on this Mac. The whole project is restored
@@ -1362,7 +1381,8 @@ final class AppModel: ObservableObject {
         candidate: V3RecoveryProject,
         storageRoot: URL,
         recoveryKey: String,
-        destination: URL
+        destination: URL,
+        knownICloudRoot: Bool
     ) async throws -> UUID {
         guard let service else { throw CodeTimeError.repositoryUnavailable("服务尚未就绪") }
         let key = recoveryKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1371,8 +1391,10 @@ final class AppModel: ObservableObject {
             storageRoot: storageRoot,
             recoveryKeyText: key,
             candidate: candidate,
-            destination: destination
+            destination: destination,
+            knownICloudRoot: knownICloudRoot
         )
+        await refreshRecoveryKeyText()
         await refreshAll(silent: true)
         return projectID
     }

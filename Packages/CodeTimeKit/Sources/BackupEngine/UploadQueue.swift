@@ -42,6 +42,7 @@ public struct UploadQueueConfiguration: Sendable, Equatable {
     public var lockStripeCount: Int
     /// How long a successful remote content validation may be reused. This is a
     /// cache of verified bytes, never a substitute for remote existence.
+    /// Reuse additionally requires a matching provider or filesystem revision.
     public var reuseVerificationTTL: TimeInterval
 
     public init(
@@ -54,7 +55,7 @@ public struct UploadQueueConfiguration: Sendable, Equatable {
         retryMaxDelay: TimeInterval = 300,
         retryJitterFraction: Double = 0.2,
         lockStripeCount: Int = 1024,
-        reuseVerificationTTL: TimeInterval = 0
+        reuseVerificationTTL: TimeInterval = 24 * 60 * 60
     ) {
         self.spoolRoot = spoolRoot
         self.softLimitBytes = max(0, softLimitBytes)
@@ -167,7 +168,8 @@ public actor UploadQueue: CloudObjectSink {
     /// (which re-reads the source file) instead.
     private let validate: (@Sendable (Data, String, Bool) -> Bool)?
     private let reuseValidator: (@Sendable (String, Bool) async throws -> Void)?
-    private var verifiedReuseAt: [String: Date] = [:]
+    private var verificationReads = 0
+    private var verificationHits = 0
     private var spoolBytes: Int64?
 
     public init(
@@ -184,6 +186,48 @@ public actor UploadQueue: CloudObjectSink {
         self.fileManager = fileManager
         self.validate = validate
         self.reuseValidator = reuseValidator
+    }
+
+    /// Uses the same content verification for the app and the acceptance harness.
+    public static func verifyingV3(
+        store: any CloudObjectSink & CloudObjectSource,
+        index: any CloudSnapshotIndex,
+        configuration: UploadQueueConfiguration,
+        masterKey: Data
+    ) -> UploadQueue {
+        let encoder = ObjectEncoder(masterKey: masterKey)
+        return UploadQueue(
+            base: store, index: index, configuration: configuration,
+            validate: { payload, id, isPack in
+                (try? Self.verifyPayload(payload, id: id, isPack: isPack, encoder: encoder)) != nil
+            },
+            reuseValidator: { id, isPack in
+                let payload = try await (isPack ? store.readPack(id) : store.readObject(id))
+                do {
+                    try Self.verifyPayload(payload, id: id, isPack: isPack, encoder: encoder)
+                } catch {
+                    throw CloudObjectLifecycleError.corruptExistingObject(objectID: id, detail: "\(error)")
+                }
+            }
+        )
+    }
+
+    private static func verifyPayload(
+        _ payload: Data, id: String, isPack: Bool, encoder: ObjectEncoder
+    ) throws {
+        if isPack {
+            let entries = try ObjectPackValidator.validate(payload: payload, packID: id)
+            for entry in entries {
+                let ciphertext = payload.subdata(in: entry.offset..<(entry.offset + entry.length))
+                _ = try encoder.decode(ciphertext, objectID: entry.objectID)
+            }
+        } else {
+            _ = try encoder.decode(payload, objectID: id)
+        }
+    }
+
+    public func reuseVerificationCounts() -> (reads: Int, hits: Int) {
+        (verificationReads, verificationHits)
     }
 
     public var spoolRoot: URL { configuration.spoolRoot }
@@ -286,14 +330,25 @@ public actor UploadQueue: CloudObjectSink {
     // MARK: - Remote reuse validation
 
     private func validateReuse(kind: String, id: String) async throws {
-        let key = "\(kind):\(id)"
-        if let verifiedAt = verifiedReuseAt[key],
-           Date().timeIntervalSince(verifiedAt) < configuration.reuseVerificationTTL {
+        guard let reuseValidator else { return }
+        let isPack = kind == Self.packKind
+        let provider = base as? any RemoteReuseRevisionProviding
+        let receipts = index as? any RemoteReuseVerificationIndex
+        let revision = configuration.reuseVerificationTTL > 0 ? provider?.reuseRevision(id, isPack: isPack) : nil
+        let now = Date()
+        if let revision, let receipts,
+           let verifiedAt = try? await receipts.lastReuseVerification(revision),
+           (0..<configuration.reuseVerificationTTL).contains(now.timeIntervalSince(verifiedAt)),
+           provider?.reuseRevision(id, isPack: isPack) == revision {
+            verificationHits += 1
             return
         }
-        guard let reuseValidator else { return }
-        try await reuseValidator(id, kind == Self.packKind)
-        verifiedReuseAt[key] = Date()
+
+        verificationReads += 1
+        try await reuseValidator(id, isPack)
+        if let revision, let receipts, provider?.reuseRevision(id, isPack: isPack) == revision {
+            try? await receipts.recordReuseVerification(revision, at: Date())
+        }
     }
 
     /// The single write transaction for an object: lock → state → spool →
@@ -500,7 +555,6 @@ public actor UploadQueue: CloudObjectSink {
             default:
                 throw UploadQueueError.invalidTask(taskID)
             }
-            verifiedReuseAt.removeValue(forKey: "\(kind):\(id)")
             try await finish(taskID: taskID, kind: kind, id: id)
             return uploaded
         } catch {

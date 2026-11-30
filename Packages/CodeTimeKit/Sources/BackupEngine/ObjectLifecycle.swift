@@ -38,6 +38,11 @@ actor ObjectRegistry {
         }
     }
 
+    /// All build tasks and pack flushes have joined before metadata publication.
+    func discardFinishedRun() {
+        states.removeAll(keepingCapacity: false)
+    }
+
     /// Non-blocking lookup used by the pack path. Only confirmed locations are
     /// returned; pending pack members are intentionally absent until flush.
     func readyLocation(_ id: String) -> StoredObjectLocation? {

@@ -207,7 +207,7 @@ public struct ObjectPackReader: Sendable {
         for position in 0..<count {
             let start = base + ObjectPackFormat.headerSize + position * ObjectPackFormat.entrySize
             let rawID = payload.subdata(in: start..<(start + 32))
-            let objectID = rawID.map { String(format: "%02x", $0) }.joined()
+            let objectID = CanonicalHashing.hexBytes(rawID)
             let rawOffset = Self.readUInt64(payload, at: start + 32)
             let rawLength = Self.readUInt32(payload, at: start + 40)
             guard let offset = Int(exactly: rawOffset),

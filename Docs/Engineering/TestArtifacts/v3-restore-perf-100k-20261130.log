@@ -1,0 +1,21 @@
+V3RESTOREPERF_RESULT {"bytes":101888890,"chunksDownloaded":100000,"files":100000,"metadataFailures":0,"packsDownloaded":27,"peakResidentBytes":35897344,"seconds":40.305889964103699}
+real 40.67
+user 10.03
+sys 27.52
+            35897344  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+                7630  page reclaims
+                  16  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+              100327  voluntary context switches
+               10907  involuntary context switches
+        408672542442  instructions retired
+        114866022687  cycles elapsed
+            28410336  peak memory footprint

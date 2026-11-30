@@ -3,7 +3,7 @@ import CryptoKit
 import SharedModels
 import CodeTimeSecurity
 
-public enum CloudRestoreError: Error, Sendable, Equatable {
+public enum CloudRestoreError: LocalizedError, Sendable, Equatable {
     case commitMissing(String)
     case manifestCorrupt
     case manifestHashMismatch
@@ -15,6 +15,22 @@ public enum CloudRestoreError: Error, Sendable, Equatable {
     case fileHashMismatch(path: String)
     case fileTooLarge(path: String, size: Int64, limit: Int)
     case cancelled
+
+    public var errorDescription: String? {
+        switch self {
+        case .commitMissing(let id): return "版本提交标记缺失：\(id)"
+        case .manifestCorrupt: return "版本清单无法解密或完整性校验失败"
+        case .manifestHashMismatch: return "版本清单哈希与提交标记不一致"
+        case .snapshotNotFound(let id): return "找不到版本：\(id)"
+        case .pathNotFound(let path): return "版本中找不到路径：\(path)"
+        case .invalidPath(let path): return "恢复路径不可用：\(path)"
+        case .destinationExists(let path): return "恢复目标已存在：\(path)"
+        case .chunkMissing(let id): return "备份数据块缺失：\(id)"
+        case .fileHashMismatch(let path): return "恢复文件哈希校验失败：\(path)"
+        case .fileTooLarge(let path, _, let limit): return "文件超过 \(limit) 字节的预览限制：\(path)"
+        case .cancelled: return "恢复已取消"
+        }
+    }
 
     public var diagnosticCode: String {
         switch self {
@@ -206,6 +222,41 @@ public struct CloudRestoreEngine: Sendable {
         return manifest
     }
 
+    /// Verifies an already authenticated manifest without writing a destination
+    /// or trusting the local chunk cache.
+    public func verifyRecoveryTree(_ manifest: SnapshotManifest) async throws {
+        let verifier = RemoteIntegrityVerifier(masterKey: masterKey, source: source, keyVersion: manifest.keyVersion)
+
+        func walk(nodeID: String, path: String) async throws {
+            try Task.checkCancellation()
+            let node = try await source.readNode(nodeID)
+            guard node.path == path, node.nodeID == nodeID, node.computedNodeID == nodeID else {
+                throw CloudRestoreError.invalidPath("节点校验失败：\(path)（\(nodeID)）")
+            }
+            for file in node.files where file.kind == .file {
+                try Task.checkCancellation()
+                var hash = SHA256()
+                var size: Int64 = 0
+                for chunk in file.chunks {
+                    try Task.checkCancellation()
+                    let data = try await verifier.verifiedChunk(chunk)
+                    hash.update(data: data)
+                    size += Int64(data.count)
+                }
+                let digest = CanonicalHashing.hexBytes(hash.finalize())
+                guard size == file.size, file.contentHash == nil || file.contentHash == digest else {
+                    throw CloudRestoreError.fileHashMismatch(path: file.path)
+                }
+            }
+            for child in node.directories {
+                let childPath = path.isEmpty ? child.name : "\(path)/\(child.name)"
+                try await walk(nodeID: child.nodeID, path: childPath)
+            }
+        }
+
+        try await walk(nodeID: manifest.rootNodeID, path: "")
+    }
+
     // MARK: - Restore
 
     public func restore(
@@ -242,7 +293,7 @@ public struct CloudRestoreEngine: Sendable {
             throw CloudRestoreError.destinationExists(destination.path)
         }
 
-        let packCache = PackCache(limit: 2)
+        let packCache = ValidatedPackCache(limit: 2)
         // Staging identity includes the full snapshot ID, the restore target and
         // the destination hash. Reusing staging from a different target would
         // leak old files into the exported tree.
@@ -357,7 +408,7 @@ public struct CloudRestoreEngine: Sendable {
         into staging: URL,
         fs: RestoreDirectoryFS,
         report: inout CloudRestoreReport,
-        packCache: PackCache,
+        packCache: ValidatedPackCache,
         journal: RestoreJournal,
         symlinks: inout [FileNode],
         isCancelled: @Sendable () -> Bool
@@ -414,7 +465,7 @@ public struct CloudRestoreEngine: Sendable {
         into staging: URL,
         fs: RestoreDirectoryFS,
         report: inout CloudRestoreReport,
-        packCache: PackCache,
+        packCache: ValidatedPackCache,
         journal: RestoreJournal,
         isCancelled: @Sendable () -> Bool
     ) async throws {
@@ -501,7 +552,7 @@ public struct CloudRestoreEngine: Sendable {
             try? fs.remove(partial)
             throw CloudRestoreError.fileHashMismatch(path: relative)
         }
-        let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        let digest = CanonicalHashing.hexBytes(hasher.finalize())
         if let expected = file.contentHash, digest != expected {
             try? fs.remove(partial)
             throw CloudRestoreError.fileHashMismatch(path: relative)
@@ -623,7 +674,7 @@ public struct CloudRestoreEngine: Sendable {
             throw CloudRestoreError.fileTooLarge(path: path, size: file.size, limit: maxBytes)
         }
 
-        let packCache = PackCache(limit: 2)
+        let packCache = ValidatedPackCache(limit: 2)
         var data = Data()
         data.reserveCapacity(Int(file.size))
         for chunk in file.chunks {
@@ -676,7 +727,7 @@ public struct CloudRestoreEngine: Sendable {
     /// The one verified read path used by both full restore and previews.
     /// Cache → pack → standalone; AEAD, object identity and plaintext size are
     /// always checked, and only a verified plaintext is written to the cache.
-    func readVerifiedChunk(_ chunk: ChunkRef, packCache: PackCache) async throws -> VerifiedChunk {
+    func readVerifiedChunk(_ chunk: ChunkRef, packCache: ValidatedPackCache) async throws -> VerifiedChunk {
         if options.readPolicy == .cachePreferred,
            let cache = options.cache,
            let cached = try await cache.cachedChunk(objectID: chunk.objectID) {
@@ -685,15 +736,17 @@ public struct CloudRestoreEngine: Sendable {
         var packsDownloaded = 0
         let payload: Data
         if let packID = chunk.packID {
-            let pack: Data
+            let pack: ValidatedPack
             if let cached = packCache.get(packID) {
                 pack = cached
             } else {
-                pack = try await source.readPack(packID)
+                let bytes = try await source.readPack(packID)
+                let entries = try ObjectPackValidator.validate(payload: bytes, packID: packID)
+                pack = ValidatedPack(payload: bytes, entries: entries)
                 packCache.put(packID, pack)
                 packsDownloaded = 1
             }
-            payload = try ObjectPackReader().object(chunk.objectID, in: pack)
+            payload = try pack.object(chunk.objectID)
         } else {
             payload = try await source.readObject(chunk.objectID)
         }
@@ -708,7 +761,7 @@ public struct CloudRestoreEngine: Sendable {
         return VerifiedChunk(data: data, fromCache: false, packsDownloaded: packsDownloaded)
     }
 
-    func decodedChunk(_ chunk: ChunkRef, packCache: PackCache) async throws -> Data {
+    func decodedChunk(_ chunk: ChunkRef, packCache: ValidatedPackCache) async throws -> Data {
         try await readVerifiedChunk(chunk, packCache: packCache).data
     }
 
@@ -928,36 +981,5 @@ final class RestoreJournal: @unchecked Sendable {
     func close() {
         lock.lock(); defer { lock.unlock() }
         try? handle?.close()
-    }
-}
-
-/// Tiny LRU for packs during a restore. A pack can hold many small objects, so
-/// keeping the last two avoids re-downloading for sibling chunks while bounding
-/// memory to a couple of pack sizes.
-final class PackCache: @unchecked Sendable {
-    private var storage: [String: Data] = [:]
-    private var order: [String] = []
-    private let limit: Int
-    private let lock = NSLock()
-
-    init(limit: Int = 2) { self.limit = max(1, limit) }
-
-    func get(_ key: String) -> Data? {
-        lock.lock(); defer { lock.unlock() }
-        guard let data = storage[key] else { return nil }
-        order.removeAll { $0 == key }
-        order.append(key)
-        return data
-    }
-
-    func put(_ key: String, _ data: Data) {
-        lock.lock(); defer { lock.unlock() }
-        storage[key] = data
-        order.removeAll { $0 == key }
-        order.append(key)
-        while order.count > limit {
-            let evicted = order.removeFirst()
-            storage.removeValue(forKey: evicted)
-        }
     }
 }

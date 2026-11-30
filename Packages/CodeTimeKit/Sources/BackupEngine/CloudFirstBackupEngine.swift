@@ -204,18 +204,19 @@ public struct CloudFirstBackupEngine: Sendable {
         )
 
         let encoder = ObjectEncoder(masterKey: masterKey)
-        let knownChunks = try await index.knownChunks(
+        var knownChunks = try await index.knownChunks(
             previousFiles.flatMap { $0.chunks.map(\.objectID) }
         )
         // A local SQLite row is not proof that the cloud object still exists.
         // Probe remote metadata before seeding the registry or reusing a file
         // node; a stale row must force a re-read/re-upload, never a snapshot that
         // references bytes iCloud no longer has.
-        let remoteReadyIDs = try await verifiedRemoteObjectIDs(in: knownChunks)
+        var remoteReadyIDs = try await verifiedRemoteObjectIDs(in: knownChunks)
         let registry = ObjectRegistry(
             known: knownChunks.filter { remoteReadyIDs.contains($0.key) }
         )
-        let packBuffer = options.packObjectsUpTo.map {
+        knownChunks.removeAll(keepingCapacity: false)
+        var packBuffer = options.packObjectsUpTo.map {
             PackBuffer(
                 threshold: $0,
                 sink: sink,
@@ -251,14 +252,16 @@ public struct CloudFirstBackupEngine: Sendable {
         // upload phase is what makes large projects exceed the memory budget.
         previousFiles.removeAll(keepingCapacity: false)
         previousByPath.removeAll(keepingCapacity: false)
+        remoteReadyIDs.removeAll(keepingCapacity: false)
+        seen.removeAll(keepingCapacity: false)
 
         if isCancelled() { throw CloudFirstEngineError.cancelled }
 
         var produced = reused
+        reused.removeAll(keepingCapacity: false)
         if !pending.isEmpty {
-            let results = try await withThrowingTaskGroup(
-                of: (Int, FileNode, FileOutcome).self
-            ) { group -> [(Int, FileNode, FileOutcome)] in
+            produced.reserveCapacity(produced.count + pending.count)
+            try await withThrowingTaskGroup(of: (FileNode, FileOutcome).self) { group in
                 var nextOffset = 0
                 let window = min(options.uploadConcurrency, pending.count)
 
@@ -268,11 +271,10 @@ public struct CloudFirstBackupEngine: Sendable {
                     // to settle before the snapshot is abandoned.
                     guard !isCancelled() else { return }
                     guard nextOffset < pending.count else { return }
-                    let offset = nextOffset
-                    let entry = pending[offset]
+                    let entry = pending[nextOffset]
                     nextOffset += 1
-                    group.addTask {
-                        let outcome = try await self.buildFileNode(
+                    group.addTask { [packBuffer] in
+                        try await self.buildFileNode(
                             entry: entry,
                             root: root,
                             encoder: encoder,
@@ -280,28 +282,23 @@ public struct CloudFirstBackupEngine: Sendable {
                             packBuffer: packBuffer,
                             isCancelled: isCancelled
                         )
-                        return (offset, outcome.0, outcome.1)
                     }
                 }
 
                 for _ in 0..<window { enqueue() }
-                var collected: [(Int, FileNode, FileOutcome)] = []
-                while let result = try await group.next() {
-                    collected.append(result)
+                while let (node, outcome) = try await group.next() {
+                    // MerkleTreeBuilder sorts by path before hashing.
+                    produced.append(node)
+                    report.bytesRead += outcome.bytesRead
+                    report.bytesUploaded += outcome.bytesUploaded
+                    report.bytesDeduped += outcome.bytesDeduped
+                    report.objectsUploaded += outcome.objectsUploaded
+                    report.objectsReused += outcome.objectsReused
                     enqueue()
                 }
-                return collected
-            }
-
-            for (_, node, outcome) in results.sorted(by: { $0.0 < $1.0 }) {
-                produced.append(node)
-                report.bytesRead += outcome.bytesRead
-                report.bytesUploaded += outcome.bytesUploaded
-                report.bytesDeduped += outcome.bytesDeduped
-                report.objectsUploaded += outcome.objectsUploaded
-                report.objectsReused += outcome.objectsReused
             }
         }
+        pending.removeAll(keepingCapacity: false)
 
         // Flush packs and rewrite the references that landed in one. A cancelled
         // run still lets an in-progress pack finish: those bytes are safe to reuse
@@ -311,16 +308,13 @@ public struct CloudFirstBackupEngine: Sendable {
                 let locations = try await packBuffer.finalize()
                 report.packsUploaded = await packBuffer.uploadedPackCount
                 if !locations.isEmpty {
-                    produced = produced.map { node in
-                        var copy = node
-                        copy.chunks = node.chunks.map { ref in
-                            guard let location = locations[ref.objectID] else { return ref }
-                            var updated = ref
-                            updated.packID = location.packID
-                            updated.packOffset = location.offset
-                            return updated
+                    for file in produced.indices {
+                        for chunk in produced[file].chunks.indices {
+                            let id = produced[file].chunks[chunk].objectID
+                            guard let location = locations[id] else { continue }
+                            produced[file].chunks[chunk].packID = location.packID
+                            produced[file].chunks[chunk].packOffset = location.offset
                         }
-                        return copy.withComputedID()
                     }
                 }
             } catch let error as UploadQueueError {
@@ -328,11 +322,14 @@ public struct CloudFirstBackupEngine: Sendable {
             }
         }
 
+        packBuffer = nil
+        await registry.discardFinishedRun()
+
         // Structural entries (empty directories) must survive a restore. Build
         // the ScannedFile array in place and release the FileNode array so the
         // two full representations do not coexist longer than necessary.
         var scannedFiles: [ScannedFile] = []
-        scannedFiles.reserveCapacity(produced.count + scan.entries.count)
+        scannedFiles.reserveCapacity(scan.entries.count)
         for node in produced {
             scannedFiles.append(
                 ScannedFile(
@@ -408,7 +405,7 @@ public struct CloudFirstBackupEngine: Sendable {
             rootNodeID: tree.root.nodeID,
             fileCount: tree.fileCount,
             totalBytes: tree.totalBytes,
-            chunkCount: Set(tree.files.flatMap { $0.chunks.map(\.objectID) }).count,
+            chunkCount: Set(tree.files.lazy.flatMap { $0.chunks.lazy.map(\.objectID) }).count,
             formatVersion: CloudFormatV3.version,
             keyVersion: encoder.keyVersion
         )
@@ -469,7 +466,7 @@ public struct CloudFirstBackupEngine: Sendable {
             snapshotID: snapshotID
         )
         var chunkRecords: [String: ChunkRecordV3] = [:]
-        for ref in tree.files.flatMap(\.chunks) where chunkRecords[ref.objectID] == nil {
+        for ref in tree.files.lazy.flatMap(\.chunks) where chunkRecords[ref.objectID] == nil {
             chunkRecords[ref.objectID] = ChunkRecordV3(
                 objectID: ref.objectID,
                 plaintextSize: Int(ref.plaintextSize),
@@ -537,13 +534,13 @@ public struct CloudFirstBackupEngine: Sendable {
                 contentHash: CanonicalHashing.sha256Hex(Data((entry.linkTarget ?? "").utf8)),
                 chunks: [],
                 identity: entry.identity
-            ).withComputedID()
+            )
             return (node, FileOutcome())
         case .directory:
             let node = FileNode(
                 path: entry.path, kind: .directory, size: 0,
                 modifiedAt: entry.modifiedAt, mode: entry.mode
-            ).withComputedID()
+            )
             return (node, FileOutcome())
         case .file:
             break
@@ -712,7 +709,7 @@ public struct CloudFirstBackupEngine: Sendable {
                 continue
             }
 
-            let hash = digest.finalize().map { String(format: "%02x", $0) }.joined()
+            let hash = CanonicalHashing.hexBytes(digest.finalize())
             let modified = before.map { Date(timeIntervalSince1970: Double($0.modifiedNanos) / 1_000_000_000) }
                 ?? entry.modifiedAt
             let node = FileNode(
@@ -724,7 +721,7 @@ public struct CloudFirstBackupEngine: Sendable {
                 contentHash: hash,
                 chunks: refs,
                 identity: before
-            ).withComputedID()
+            )
             return (node, outcome)
         }
     }

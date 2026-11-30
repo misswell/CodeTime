@@ -30,11 +30,11 @@ CodeTime 2.0 起默认使用**云端优先引擎（Cloud Format v3）**：
 | Kopia 仓库、定时/手动快照、排除规则、保留策略（兼容模式） | 已实现 | 原有回归测试 |
 | SwiftUI 主界面、项目设置、时间机器、恢复、设置、菜单栏 | 已实现并编译通过 | 构建验证；未逐屏人工验收 |
 | LaunchAgent 后台代理、唤醒补跑、文件锁选主 | 已实现 | `--agent --once` 冒烟通过 |
-| 真实 iCloud 双 Mac 同步 | 代码路径已接好 | **NOT RUN**：需要签名构建、真实容器与两台 Mac |
+| Stable 单 Mac + iCloud Drive | 真机往返待验收 | 需要签名候选包和真实 iCloud 场景证据 |
+| 多设备历史发现 | 单机命名空间模拟通过 | 双 Mac 实测独立记录 |
 | FSEvents 实时触发 | 已实现（优化项） | CT-167；事件丢失仍由周期完整扫描兜底 |
 
-自动化测试：**260 项，0 失败，3 项人工/规模验收跳过**。详情见 `Docs/Engineering/TEST_REPORT.md`
-与 `Docs/Engineering/V3_ACCEPTANCE_REPORT.md`。
+最近归档的发布门禁执行了 **416 项测试，0 失败，3 跳过**。对应提交与当前验收记录见 [测试报告](Docs/Engineering/TEST_REPORT.md) 和 [v3 验收报告](Docs/Engineering/V3_ACCEPTANCE_REPORT.md)。
 
 ## 功能
 
@@ -43,8 +43,8 @@ CodeTime 2.0 起默认使用**云端优先引擎（Cloud Format v3）**：
 - **安全恢复**：预览、恢复副本、整项目恢复；原始项目永久只读，恢复只写独立目录，覆盖模式已禁用。
 - **开发者排除规则**：Node.js / Java / Python / Swift / 通用模板，自定义规则，排除预览（文件数、容量、示例）。
 - **Git 上下文**：只读采集分支、HEAD、dirty/untracked 状态，绝不执行 commit/stash/checkout/reset。
-- **iCloud 灾难恢复**：不可变对象按 SHA-256 存放，加密版本清单最后发布；换机后凭恢复密钥重建仓库。
-- **存储治理**：Kopia 保留策略 + 云端两阶段清理（引用检查 + 30 天宽限期 + 至少 2 代）。
+- **iCloud 灾难恢复**：v3 数据块按 HMAC 内容寻址。Commit 在加密清单及其所有引用确认上传后发布。换机后使用恢复密钥校验和恢复历史项目。
+- **存储治理**：v3 提供版本保留策略、两阶段云端清理、引用检查与 30 天宽限期，至少保留两代。
 - **可诊断**：任务日志、完整性校验、恢复校验等级（本地校验 / 异机验证）。
 
 ## 环境要求
@@ -82,7 +82,7 @@ ad-hoc 签名、未公证、未启用 iCloud entitlement，只适合开发者试
 问题见 `Docs/releases/v1.0.0-beta.1.md`。正式版需要 Developer ID 证书并完成
 `Scripts/package_release.sh` 的签名/公证流程。
 
-首次启动会生成恢复密钥并写入 macOS Keychain。**请立即离线保存恢复密钥**；它是换机恢复时解密云端清单、取回 Kopia 仓库密码的唯一人工凭据。
+首次启动会生成恢复密钥并写入 macOS Keychain。**请立即离线保存恢复密钥**；它用于换机后解密 v3 历史。旧版恢复也用它解密 Kopia 仓库密码。
 
 ### 使用 iCloud 镜像
 
@@ -98,12 +98,12 @@ Debug 构建不启用 App Sandbox 与 iCloud entitlement，因此只能使用“
 | --- | --- |
 | 应用数据 | `~/Library/Application Support/CodeTime/` |
 | SQLite（WAL） | `.../database/codetime.sqlite` |
-| 本地 Kopia 仓库 | `.../repositories/<repository-id>/repo` |
+| 本地 Kopia 仓库（旧版兼容） | `.../repositories/<repository-id>/repo` |
 | 日志 | `.../logs/codetime.log` |
 | 覆盖前保护副本 | `.../recovery/<时间戳>/<项目>/<文件>` |
 | iCloud 镜像 | `iCloud Drive/CodeTime/` |
 
-SQLite 数据库**不会**同步到 iCloud；云端只保存 CodeTime Cloud Format v1（见 `Docs/CLOUD_FORMAT.md`）。
+SQLite 用于本地索引与任务状态。新备份使用 [Cloud Format v3](Docs/CLOUD_FORMAT_V3.md)，旧版 Kopia 备份使用 [v2 格式](Docs/CLOUD_FORMAT.md)。
 
 ## 工程结构
 
@@ -114,7 +114,7 @@ CodeTime/
 │   ├── Sources/SharedModels       模型、协议、错误、格式化
 │   ├── Sources/Persistence        SQLite WAL + 版本迁移
 │   ├── Sources/Security           Keychain、AES-256-GCM、HKDF、恢复密钥
-│   ├── Sources/BackupEngine       Kopia CLI、排除规则、浏览/Diff/恢复/校验
+│   ├── Sources/BackupEngine       v3 备份/恢复/校验、旧版 Kopia、排除规则
 │   ├── Sources/CloudMirrorStore   不可变对象、加密清单、恢复、清理
 │   ├── Sources/GitIntegration     只读 Git 采集
 │   ├── Sources/Diagnostics        文件日志与诊断
@@ -129,17 +129,17 @@ CodeTime/
 
 - **不使用独立 `CodeTimeAgent` 可执行文件启动后台任务。** LaunchAgent 以 `--agent` 模式运行主应用二进制。这样 UI 与代理共享同一签名与 Keychain ACL，避免两个二进制互相触发 Keychain 授权弹窗。调度仍由独立进程完成，通过 SQLite + `flock` 文件锁选主。
 - **不使用 XPC。** v1 通过共享 SQLite、`repository.lock`、`scheduler.lock` 与 `DistributedNotificationCenter` 协调；崩溃恢复由持久化任务记录保证。XPC 可在不改变数据模型的前提下后续加入。
-- **本地仓库是完整副本。** CodeTime 不是“零本地占用”的云备份；`Docs/SECURITY.md` 与设置页都会明确说明。
+- **v3 云端历史保存在 iCloud。** 本地保留 SQLite 索引、未确认上传的加密 spool、有界下载缓存及恢复暂存。完整的本地 Kopia 仓库仅用于旧版。
 - **排除规则不实现 `!` 取反。** Kopia 的忽略列表不支持取反（已实测），预览与真实备份必须保持同一语义。
 - **iCloud 的“已上传”只是信号。** 跨 Mac 恢复仍需要完整性校验与恢复演练，CodeTime 将两者分开记录。
 
 ## 已知限制
 
-- 真实 iCloud 同步尚未在已注册容器的签名构建上验证。
+- Stable 发布验收以签名候选包在单 Mac 上完成真实 iCloud 往返为准。详情见 [已知限制](Docs/Engineering/KNOWN_LIMITATIONS.md)。
 - FSEvents 用于变更触发（2 秒合并、5 秒去抖）；进程退出期间的变更由启动后完整扫描发现。
-- 备份期间持续变化的文件目前通过 Kopia 的 `errorCount` / `numFailed` 标记为“不完整”，没有做逐文件前后指纹比对。
+- 旧版 Kopia 对备份期间持续变化的文件通过 的 `errorCount` / `numFailed` 标记为“不完整”，没有做逐文件前后指纹比对。
 - 尚未实现“无变化项目跳过快照”：到达间隔仍会生成一次快照（Kopia 仍会扫描源目录）。
-- 云端发布每次都会枚举并哈希本地仓库文件（带 mtime 哈希缓存），仓库很大时发布会偏慢。
+- 旧版云端发布每次都会枚举并哈希本地仓库文件（带 mtime 哈希缓存），仓库很大时发布会偏慢。
 - 后台代理注册（SMAppService）需要 Developer 签名；ad-hoc 开发构建可能注册失败并给出提示。
 - 云端恢复一次恢复一个设备的仓库（设备隔离设计）；多设备历史不会自动合并。
 

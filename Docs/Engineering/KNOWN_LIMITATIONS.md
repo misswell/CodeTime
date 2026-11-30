@@ -6,8 +6,8 @@
 
 | 项目 | 原因 | 如何执行 |
 |---|---|---|
-| 单机真实 iCloud 往返（ICloudAcceptanceTests） | 默认环境没有真实 iCloud 容器 | 设置 `CODETIME_ICLOUD_TESTS=1`、`CODETIME_ICLOUD_CONTAINER` 后运行；仍不代表双 Mac 验收 |
-| 真实 iCloud 双 Mac 发布/恢复 | 需要两台 Mac、同一 iCloud 账号、签名 Release 构建与真实容器 | 按 `Docs/releases/ICLOUD_ACCEPTANCE_TEMPLATE.md` 填写报告；Stable 脚本会强制检查 |
+| 单 Mac + iCloud Drive（Stable 门禁） | 当前环境的 provider 上传返回 4355，且缺匹配的 iCloud 开发描述文件 | 用候选包执行 [单 Mac 验收流程](../releases/SINGLE_MAC_ACCEPTANCE_TEMPLATE.md) |
+| 真实双 Mac 同步与恢复 | 需要第二台 Mac 和同一 iCloud 账号 | 使用 [双 Mac 验收模板](../releases/ICLOUD_ACCEPTANCE_TEMPLATE.md) 独立记录 |
 | 10 万文件排除预览（CT-036） | 默认门禁关闭，避免 CI 资源消耗 | `CODETIME_SCALE_TESTS=1 Scripts/test.sh --filter testCT036` |
 | 100 万文件扫描上限（CT-037） | 创建 100 万文件耗时且占用大量 inode | `CODETIME_STRESS_TESTS=1 Scripts/test.sh --filter testCT037`（建议独立卷；CT-138 起与常规 scale 开关分离） |
 | 磁盘满故障注入（CT-044） | 本机无可控小容量卷，无法安全制造 ENOSPC | 在独立 APFS 小容量卷或 CI 容器中运行；禁止在用户数据卷上注入 |
@@ -16,7 +16,7 @@
 | 安装、升级、回退、卸载重装 | 需要真实安装环境与上一版本包 | 按 `RELEASE_CHECKLIST.md` 第 7 节执行 |
 | SwiftUI 界面视觉/交互验收 | 未在本环境启动应用逐屏检查 | 使用 Release 构建在 macOS 14/15 上人工检查 |
 
-全量默认测试结果：**416 个测试，0 失败，3 跳过**。跳过项即单机 iCloud 验收、CT-044 磁盘写满
+最近归档的全量默认测试结果：**416 个测试，0 失败，3 跳过**。跳过项即单机 iCloud 验收、CT-044 磁盘写满
 与 CT-037 百万文件；它们不计入“通过”。CT-036 及 CT-117 的 3GiB 变体在门禁中由 `CODETIME_SCALE_TESTS=1` 启用；
 CT-037 百万文件与 3GiB 变体需 `CODETIME_STRESS_TESTS=1`（夜间/手动）下真实执行（CI 不设
 该变量，规模项在 CI 中跳过，两处口径在 TEST_REPORT 分开陈述）。
@@ -33,9 +33,9 @@ CT-045…CT-057、CT-058…CT-116、CT-117…CT-128、CT-129…CT-146、CT-147�
 - **规模验收部分执行**：全随机 10 GiB 单文件、稀疏 100 GiB 单文件与 10 万小文件已真实执行，
   结果见 `V3_ACCEPTANCE_REPORT.md` §2.2；全随机 100 GB（需约 190 GB 空闲）与 1000 个
   历史版本仍未执行（磁盘空间不足）。
-- **真实 iCloud 被环境阻塞**：Developer ID iCloud 描述文件无法创建（Account Holder 未同意
-  最新 PLA），本机 iCloud Drive 写入返回 `NSCocoaErrorDomain 4355`；单机真实 iCloud 与
-  双 Mac 均未通过。
+- **真实 iCloud 被环境阻塞**。2026-11-30 的 2 MiB iCloud Drive 探测再次返回
+  `NSCocoaErrorDomain 4355`，本次签名构建缺少带 CodeTime iCloud 容器的开发描述文件。
+  单 Mac 签名候选包的往返验收未执行。
 - **v3 GC 宽限期未真实验证**：两阶段逻辑由注入时钟测试；30 天真实等待与真实 iCloud 枚举完整性未执行。
 - **v3 本地副本驱逐**：`ICloudEvictionManager` 在本地镜像上会跳过非 ubiquitous 文件；真实 iCloud 上的释放结果与
   “等待释放”提示未验收。

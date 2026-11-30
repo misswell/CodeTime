@@ -3,6 +3,12 @@ import SharedModels
 import BackupEngine
 import CloudMirrorStore
 
+public enum V3RecoveryVerification: Sendable, Equatable {
+    case unreadable
+    case metadataValid
+    case dataVerified
+}
+
 /// One project discovered in a Cloud Format v3 container. Nothing here contains
 /// file contents or project paths — v3 never stores those in discoverable form.
 public struct V3RecoveryProject: Sendable, Equatable, Identifiable {
@@ -13,7 +19,8 @@ public struct V3RecoveryProject: Sendable, Equatable, Identifiable {
     public var latestBackupAt: Date?
     public var latestFileCount: Int
     public var latestBytes: Int64
-    public var restorable: Bool
+    public var verification: V3RecoveryVerification
+    public var restorable: Bool { verification == .dataVerified }
     public var detail: String
 
     /// The same project may continue on two devices; both histories stay
@@ -23,85 +30,72 @@ public struct V3RecoveryProject: Sendable, Equatable, Identifiable {
 
 /// New-Mac discovery for Cloud Format v3 (§9.5).
 ///
-/// Scans `v3/devices/<device>/projects/<project>/snapshots/*.commit`, then proves
-/// the newest version is actually readable: the manifest must hash to the commit
-/// value, decrypt with the recovery key, and describe a consistent tree. Only
-/// projects that pass are offered for restore.
+/// A candidate is restorable only after its latest committed tree and data
+/// have been read from the selected storage and verified.
 public enum CloudRecoveryV3 {
-    public static func scan(root: URL, masterKey: Data) async throws -> [V3RecoveryProject] {
-        let fm = FileManager.default
-        let devicesRoot = root.appendingPathComponent("devices", isDirectory: true)
-        guard fm.fileExists(atPath: devicesRoot.path) else { return [] }
-        let devices = (try? fm.contentsOfDirectory(
-            at: devicesRoot,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: []
-        )) ?? []
+    public static func scan(
+        root: URL,
+        masterKey: Data,
+        access: any CloudFileAccess = LocalFileAccess(),
+        eviction: ICloudEvictionManager? = nil,
+        leaseManager: LocalCopyLeaseManager = LocalCopyLeaseManager()
+    ) async throws -> [V3RecoveryProject] {
+        let keys: [URLResourceKey] = [.isDirectoryKey]
+        let entries = try await access.list(root.deletingLastPathComponent(), keys: keys)
+        guard let formatRoot = entries.first(where: { $0.lastPathComponent == root.lastPathComponent }) else {
+            return []
+        }
+        let formatEntries = try await access.list(formatRoot, keys: keys)
+        guard let devicesRoot = formatEntries.first(where: { $0.lastPathComponent == "devices" }) else {
+            throw CloudStoreError.metadataUnavailable("云端 v3 设备目录尚不可用")
+        }
+        let devices = try await access.list(devicesRoot, keys: keys)
 
         var results: [V3RecoveryProject] = []
-        for deviceURL in devices where (try? deviceURL.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
+        for deviceURL in devices where !deviceURL.lastPathComponent.hasPrefix(".") {
+            try Task.checkCancellation()
             let deviceID = deviceURL.lastPathComponent
-            let projectsRoot = deviceURL.appendingPathComponent("projects", isDirectory: true)
-            let projectDirs = (try? fm.contentsOfDirectory(
-                at: projectsRoot,
-                includingPropertiesForKeys: [.isDirectoryKey],
-                options: []
-            )) ?? []
-            for projectURL in projectDirs {
-                guard let projectID = UUID(uuidString: projectURL.lastPathComponent) else { continue }
-                let store = CloudObjectStoreV3(root: root, deviceID: deviceID, masterKey: masterKey)
-                let commits: [SnapshotCommit]
+            let store = CloudObjectStoreV3(
+                root: root, deviceID: deviceID, masterKey: masterKey,
+                access: access, eviction: eviction, leaseManager: leaseManager
+            )
+            for projectID in try await store.strictProjectIDs() {
+                try Task.checkCancellation()
+                var candidate = V3RecoveryProject(
+                    projectID: projectID, sourceDeviceID: deviceID, snapshotCount: 0,
+                    latestSnapshotID: nil, latestBackupAt: nil, latestFileCount: 0,
+                    latestBytes: 0, verification: .unreadable, detail: ""
+                )
                 do {
-                    commits = try await store.strictCommits(projectID: projectID)
-                } catch {
-                    results.append(V3RecoveryProject(
-                        projectID: projectID,
-                        sourceDeviceID: deviceID,
-                        snapshotCount: 0,
-                        latestSnapshotID: nil,
-                        latestBackupAt: nil,
-                        latestFileCount: 0,
-                        latestBytes: 0,
-                        restorable: false,
-                        detail: "提交标记不可读：\(error)"
-                    ))
-                    continue
-                }
-                guard let latest = commits.max(by: { $0.committedAt < $1.committedAt }) else {
-                    continue
-                }
-                var restorable = true
-                var detail = "可恢复"
-                do {
+                    let commits = try await store.strictCommits(projectID: projectID)
+                    guard let latest = commits.max(by: { ($0.committedAt, $0.snapshotID) < ($1.committedAt, $1.snapshotID) }) else {
+                        continue
+                    }
+                    candidate.snapshotCount = commits.count
+                    candidate.latestSnapshotID = latest.snapshotID
+                    candidate.latestBackupAt = latest.committedAt
+                    candidate.latestFileCount = latest.fileCount
+                    candidate.latestBytes = latest.totalBytes
                     let reader = CloudRestoreEngine(masterKey: masterKey, source: store)
-                    let manifest = try await reader.loadManifest(
-                        projectID: projectID,
-                        snapshotID: latest.snapshotID
-                    )
-                    guard manifest.digestMatches else {
+                    let manifest = try await reader.loadManifest(projectID: projectID, snapshotID: latest.snapshotID)
+                    guard latest.projectID == projectID, latest.deviceID == deviceID,
+                          manifest.projectID == projectID, manifest.snapshotID == latest.snapshotID,
+                          manifest.deviceID == deviceID, manifest.formatVersion == CloudFormatV3.version,
+                          manifest.fileCount == latest.fileCount, manifest.totalBytes == latest.totalBytes else {
                         throw CloudRestoreError.manifestCorrupt
                     }
+                    candidate.verification = .metadataValid
+                    try await requireUnblocked(latest.snapshotID, in: store)
+                    try await reader.verifyRecoveryTree(manifest)
+                    try await requireUnblocked(latest.snapshotID, in: store)
+                    candidate.verification = .dataVerified
+                    candidate.detail = "完整数据已验证"
                 } catch {
-                    restorable = false
-                    detail = "最新版本不可读：\(error)"
+                    try Task.checkCancellation()
+                    let stage = candidate.verification == .metadataValid ? "元数据有效，数据校验失败" : "版本元数据不可读"
+                    candidate.detail = "\(stage)：\(error)"
                 }
-                if restorable,
-                   let blocked = try? await store.blockedSnapshotIDs(),
-                   blocked.contains(latest.snapshotID) {
-                    restorable = false
-                    detail = "最新版本处于 GC 清理屏障中，恢复已阻止"
-                }
-                results.append(V3RecoveryProject(
-                    projectID: projectID,
-                    sourceDeviceID: deviceID,
-                    snapshotCount: commits.count,
-                    latestSnapshotID: latest.snapshotID,
-                    latestBackupAt: latest.committedAt,
-                    latestFileCount: latest.fileCount,
-                    latestBytes: latest.totalBytes,
-                    restorable: restorable,
-                    detail: detail
-                ))
+                results.append(candidate)
             }
         }
         return results.sorted {
@@ -109,15 +103,21 @@ public enum CloudRecoveryV3 {
         }
     }
 
-    /// All committed versions for one project, newest first. The recovery UI uses
-    /// this to offer a time point instead of only "latest".
+    private static func requireUnblocked(_ snapshotID: String, in store: CloudObjectStoreV3) async throws {
+        if try await store.blockedSnapshotIDs().contains(snapshotID) {
+            throw CodeTimeError.gcUnsafe(reason: "版本 \(snapshotID) 正在 GC 清理计划中")
+        }
+    }
+
+    /// All committed versions for one project, newest first.
     public static func snapshots(
         root: URL,
         deviceID: String,
         projectID: UUID,
-        masterKey: Data
+        masterKey: Data,
+        access: any CloudFileAccess = LocalFileAccess()
     ) async throws -> [SnapshotCommit] {
-        let store = CloudObjectStoreV3(root: root, deviceID: deviceID, masterKey: masterKey)
+        let store = CloudObjectStoreV3(root: root, deviceID: deviceID, masterKey: masterKey, access: access)
         return try await store.strictCommits(projectID: projectID)
             .sorted { $0.committedAt > $1.committedAt }
     }

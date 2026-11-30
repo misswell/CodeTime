@@ -1,11 +1,23 @@
 import SwiftUI
 import AppKit
 import SharedModels
+import CodeTimeCore
 
 @main
 enum CodeTimeLauncher {
     static func main() {
-        if CommandLine.arguments.contains("--icloud-selftest") {
+        if CommandLine.arguments.dropFirst().first == "--icloud-release-acceptance" {
+            Task.detached {
+                do {
+                    try await SingleMacICloudAcceptance.run(arguments: Array(CommandLine.arguments.dropFirst(2)))
+                    exit(0)
+                } catch {
+                    FileHandle.standardError.write(Data("ICLOUD_ACCEPTANCE_BLOCKED \(error.localizedDescription)\n".utf8))
+                    exit(3)
+                }
+            }
+            dispatchMain()
+        } else if CommandLine.arguments.contains("--icloud-selftest") {
             ICloudSelfTest.run()
         } else if CommandLine.arguments.contains("--agent") || ProcessInfo.processInfo.environment["CODETIME_AGENT_MODE"] == "1" {
             AgentRunner.run()

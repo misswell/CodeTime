@@ -683,6 +683,8 @@ struct CloudRecoverySheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var key = ""
     @State private var storageRoot: URL?
+    @State private var knownICloudRoot = false
+    @State private var scanTask: Task<Void, Never>?
     @State private var isDetecting = false
     @State private var detectMessage = ""
     @State private var didAutoDetect = false
@@ -703,11 +705,11 @@ struct CloudRecoverySheet: View {
     }
 
     private var canScan: Bool {
-        storageRoot != nil && !key.trimmingCharacters(in: .whitespaces).isEmpty && !isRestoring
+        storageRoot != nil && !key.trimmingCharacters(in: .whitespaces).isEmpty && !isRestoring && !isScanning && !isDetecting
     }
 
     private var canRestore: Bool {
-        guard storageRoot != nil, !isRestoring else { return false }
+        guard storageRoot != nil, !isRestoring, !isScanning, !isDetecting else { return false }
         if let selectedV3Candidate { return selectedV3Candidate.restorable }
         return selectedCandidate?.isRestorable == true
     }
@@ -725,7 +727,7 @@ struct CloudRecoverySheet: View {
                 Spacer()
                 Button("取消") { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                    .disabled(isRestoring)
+                    .disabled(isRestoring || isScanning || isDetecting)
             }
 
             CTCard {
@@ -749,7 +751,7 @@ struct CloudRecoverySheet: View {
                         Spacer()
                         Button("重新检测") { Task { await autoDetectStorage() } }
                             .controlSize(.small)
-                            .disabled(isRestoring)
+                            .disabled(isRestoring || isScanning || isDetecting)
                     }
                     HStack(spacing: 8) {
                         Text("CodeTime 会自动使用 iCloud Drive / CodeTime，无需手动选择文件夹。")
@@ -759,7 +761,7 @@ struct CloudRecoverySheet: View {
                         Button("选择其他目录…") { chooseStorageRoot() }
                             .controlSize(.small)
                             .buttonStyle(.link)
-                            .disabled(isRestoring)
+                            .disabled(isRestoring || isScanning || isDetecting)
                     }
                 }
             }
@@ -773,7 +775,7 @@ struct CloudRecoverySheet: View {
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 12, design: .monospaced))
                         .disabled(isRestoring)
-                    Text("恢复后会从云端重建 Kopia 仓库，并自动发现历史项目路径。已有的本地备份数据不会被覆盖。")
+                    Text("云端优先备份恢复到独立目录。旧版备份会先重建 Kopia 仓库。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -833,6 +835,10 @@ struct CloudRecoverySheet: View {
             didAutoDetect = true
             Task { await autoDetectStorage() }
         }
+        .onDisappear { scanTask?.cancel() }
+        .onChange(of: key) { _, _ in
+            if hasScanned { resetCandidates() }
+        }
     }
 
     @ViewBuilder
@@ -854,14 +860,16 @@ struct CloudRecoverySheet: View {
                 if isScanning {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text("正在解密并校验各设备版本…")
+                        Text("正在下载并校验各项目最近的已提交版本…")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 } else if model.recoveryCandidates.isEmpty && model.v3RecoveryCandidates.isEmpty {
-                    Text("没有找到能用此恢复密钥解密的备份。请确认目录与密钥来自同一账号。")
+                    if errorMessage == nil {
+                        Text("没有找到能用此恢复密钥解密的备份。请确认目录与密钥来自同一账号。")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                            .foregroundStyle(.secondary)
+                    }
                 } else {
                     ScrollView {
                         VStack(spacing: 6) {
@@ -984,15 +992,9 @@ struct CloudRecoverySheet: View {
                     Text(v3Subtitle(candidate))
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    if !candidate.restorable {
-                        Text(candidate.detail)
-                            .font(.caption2)
-                            .foregroundStyle(CT.danger)
-                    } else {
-                        Text("恢复时只下载该版本需要的数据块，不需要旧版 Kopia 仓库。")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                    }
+                    Text(candidate.detail)
+                        .font(.caption2)
+                        .foregroundStyle(candidate.restorable ? CT.success : CT.danger)
                 }
                 Spacer()
             }
@@ -1068,7 +1070,11 @@ struct CloudRecoverySheet: View {
         defer { isDetecting = false }
         let status = await CloudSetupService.detect()
         if status.isReady, let root = status.storageRoot {
+            if storageRoot != root || !knownICloudRoot {
+                resetCandidates()
+            }
             storageRoot = root
+            knownICloudRoot = true
             detectMessage = "已找到 iCloud 备份位置"
         } else {
             detectMessage = "\(status.title)：\(status.detail)"
@@ -1084,13 +1090,19 @@ struct CloudRecoverySheet: View {
         panel.message = "选择 iCloud Drive 中的 CodeTime 文件夹"
         if panel.runModal() == .OK {
             storageRoot = panel.url
-            hasScanned = false
-            selectedCandidateID = nil
-            selectedV3ID = nil
-            errorMessage = nil
-            model.recoveryCandidates = []
-            model.v3RecoveryCandidates = []
+            knownICloudRoot = false
+            resetCandidates()
         }
+    }
+
+    private func resetCandidates() {
+        hasScanned = false
+        selectedCandidateID = nil
+        selectedV3ID = nil
+        errorMessage = nil
+        model.recoveryCandidates = []
+        model.v3RecoveryCandidates = []
+        model.recoveryImportNotice = nil
     }
 
     /// v3 restore writes a fresh project folder; the user picks where it lands.
@@ -1111,7 +1123,8 @@ struct CloudRecoverySheet: View {
                     candidate: candidate,
                     storageRoot: storageRoot,
                     recoveryKey: key,
-                    destination: destination
+                    destination: destination,
+                    knownICloudRoot: knownICloudRoot
                 )
                 isRestoring = false
                 dismiss()
@@ -1123,24 +1136,24 @@ struct CloudRecoverySheet: View {
     }
 
     private func scan() {
-        guard let storageRoot else { return }
+        guard canScan, let storageRoot else { return }
+        resetCandidates()
         isScanning = true
         hasScanned = true
-        errorMessage = nil
-        selectedCandidateID = nil
-        Task {
+        scanTask = Task {
+            defer { isScanning = false }
             do {
-                let candidates = try await model.loadRecoveryCandidates(storageRoot: storageRoot, recoveryKey: key)
+                let candidates = try await model.loadRecoveryCandidates(
+                    storageRoot: storageRoot, recoveryKey: key, knownICloudRoot: knownICloudRoot
+                )
+                try Task.checkCancellation()
                 selectedCandidateID = candidates.first(where: { $0.isRestorable })?.id
                 if selectedCandidateID == nil {
                     selectedV3ID = model.v3RecoveryCandidates.first(where: { $0.restorable })?.id
                 }
-                isScanning = false
-                if candidates.isEmpty && model.v3RecoveryCandidates.isEmpty {
-                    errorMessage = "此目录中没有可用该恢复密钥解密的备份。"
-                }
+            } catch where Task.isCancelled {
+                hasScanned = false
             } catch {
-                isScanning = false
                 errorMessage = error.localizedDescription
             }
         }

@@ -139,8 +139,11 @@ public struct FastCDCChunker: Sendable {
     /// bytes read are from the same file identity that was fstat'ed.
     public func makeIterator(handle: FileHandle) -> ChunkIterator {
         ChunkIterator(chunker: self, reader: {
-            do { return try handle.read(upToCount: 1 << 20) ?? Data() }
-            catch { throw ChunkerError.readFailed(error.localizedDescription) }
+            do {
+                return try autoreleasepool { try handle.read(upToCount: 1 << 20) ?? Data() }
+            } catch {
+                throw ChunkerError.readFailed(error.localizedDescription)
+            }
         })
     }
 

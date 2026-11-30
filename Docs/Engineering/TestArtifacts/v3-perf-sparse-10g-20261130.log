@@ -1,0 +1,22 @@
+V3PERF_RESULT {"backupPeakResidentBytes":438337536,"backupSeconds":121.83379507064819,"cloudBytes":79799975,"committed":true,"createSeconds":0.16327297687530518,"databaseBytes":2070424,"files":1,"firstBytesRead":10737418240,"firstBytesUploaded":78587961,"firstObjectsUploaded":89,"firstRemoteVerificationReads":83,"firstRemoteVerificationReceiptHits":0,"incrementalBytesRead":10737418240,"incrementalBytesUploaded":3779,"incrementalObjectsUploaded":1,"incrementalPeakResidentBytes":352714752,"incrementalRemoteVerificationReads":1,"incrementalRemoteVerificationReceiptHits":166,"incrementalSeconds":54.670796990394592,"logicalBytes":10737418240,"peakMemoryBytes":438337536,"scenario":"single-large-file-sparse-0.01","sourcePhysicalBytes":109068288,"spoolBytesAfter":0}
+V3PERF_WORKROOT /tmp/codetime-v3perf-sparse-10g.9aWp6F
+real 176.70
+user 161.43
+sys 6.85
+           438337536  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              974841  page reclaims
+                 756  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                1776  voluntary context switches
+              148161  involuntary context switches
+       1762128136969  instructions retired
+        515446191724  cycles elapsed
+           425690000  peak memory footprint

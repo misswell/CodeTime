@@ -1,0 +1,7 @@
+probe_size_bytes=2097152
+provider_upload_error=true
+error_domain=NSCocoaErrorDomain
+error_code=4355
+probe_cleanup=removed
+
+probe_process_exit=3

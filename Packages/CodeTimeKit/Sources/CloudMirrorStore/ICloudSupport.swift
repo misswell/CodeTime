@@ -350,7 +350,13 @@ public struct ICloudCoordinatedFileAccess: CloudFileAccess {
             do { result = try body(actual) }
             catch { innerError = error }
         }
-        if let coordinatorError { throw CloudStoreError.coordinationFailed(coordinatorError.localizedDescription) }
+        if let coordinatorError {
+            if coordinatorError.domain == NSCocoaErrorDomain,
+               coordinatorError.code == NSFileNoSuchFileError || coordinatorError.code == NSFileReadNoSuchFileError {
+                throw coordinatorError
+            }
+            throw CloudStoreError.coordinationFailed(coordinatorError.localizedDescription)
+        }
         if let innerError { throw innerError }
         guard let result else { throw CloudStoreError.coordinationFailed("协调读取未返回结果：\(url.lastPathComponent)") }
         return result

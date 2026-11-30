@@ -175,6 +175,18 @@ struct StorageSummaryCard: View {
 
     private var isV3: Bool { model.settings.engineMode == .cloudFirst }
 
+    private var storageLocation: String? {
+        if model.settings.iCloudEnabled { return "iCloud Drive" }
+        if let path = model.settings.localMirrorPath, !path.isEmpty { return "本地镜像" }
+        return nil
+    }
+
+    private var storageDescription: String {
+        guard isV3 else { return "Kopia 仓库保留完整数据副本，用于快速浏览与本地恢复。" }
+        guard let storageLocation else { return "请在设置中选择 iCloud Drive 或本地镜像。" }
+        return "备份历史保存在\(storageLocation)。应用数据目录保留索引、下载缓存和受保护的待上传数据。"
+    }
+
     var body: some View {
         CTCard {
             VStack(alignment: .leading, spacing: 12) {
@@ -187,9 +199,7 @@ struct StorageSummaryCard: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(isV3 ? "云端优先 · 本地只保留必要数据" : "本地加密仓库")
                             .font(.subheadline.weight(.semibold))
-                        Text(isV3
-                             ? "完整历史保存在 iCloud；本地是索引、有限下载缓存和受保护的待上传数据。"
-                             : "Kopia 仓库保留完整数据副本，用于快速浏览与本地恢复。")
+                        Text(storageDescription)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -233,12 +243,12 @@ struct StorageSummaryCard: View {
                         storageItem(
                             "待上传数据",
                             CodeTimeFormat.bytes(storage.pendingBytes),
-                            storage.pendingTasks == 0 ? "云端已确认" : "\(storage.pendingTasks) 个任务 · 不可删除"
+                            storage.pendingTasks == 0 ? "没有待上传任务" : "\(storage.pendingTasks) 个任务 · 不可删除"
                         )
                         storageItem(
-                            "云端数据块",
+                            "备份数据块",
                             CodeTimeFormat.bytes(storage.indexedChunkBytes),
-                            "iCloud 最终恢复来源"
+                            storageLocation ?? "尚未设置存储位置"
                         )
                         Spacer()
                         if storage.cacheBytes > 0 {
@@ -256,7 +266,7 @@ struct StorageSummaryCard: View {
                     }
                     if storage.isSpoolOversized {
                         Label(
-                            "待上传数据已达到软上限，新备份会暂停而不是删除未上传数据。请等待 iCloud 恢复。",
+                            "待上传数据已达到软上限。存储位置恢复可用后，CodeTime 会继续处理待上传数据。",
                             systemImage: "exclamationmark.triangle"
                         )
                         .font(.caption)

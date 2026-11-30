@@ -44,9 +44,12 @@ for scenario in backup_created upload_confirmed app_restart cache_cleared \
 done
 grep -Eq "^-[[:space:]]*结果：PASS$" "$REPORT" || fail "总结论不是 PASS"
 
-if [ -n "$EVIDENCE" ]; then
-  python3 "$ROOT/Scripts/check_single_mac_evidence.py" "$EVIDENCE" "$REPORT_SHA" "${GITHUB_SHA:-}" \
-    || fail "场景证据不一致"
-fi
+[ -n "$EVIDENCE" ] || fail "缺少场景证据目录"
+REPORT_COMMIT="$(sed -n 's/^- 构建 commit：//p' "$REPORT")"
+SINGLE_MAC_ACCEPTANCE_ALLOW_FIXTURE=0 python3 "$ROOT/Scripts/check_single_mac_evidence.py" \
+  "$EVIDENCE" "$REPORT_SHA" "${GITHUB_SHA:-$REPORT_COMMIT}" || fail "场景证据不一致"
+
+EVIDENCE_DIGEST="$(python3 "$ROOT/Scripts/check_single_mac_evidence.py" --hash "$EVIDENCE")"
+grep -Fx -e "- Evidence SHA-256：$EVIDENCE_DIGEST" "$REPORT" >/dev/null || fail "证据包 SHA-256 不一致"
 
 echo "single-Mac iCloud acceptance: PASS ($REPORT)"

@@ -2,15 +2,18 @@
 """Validate single-Mac iCloud acceptance evidence.
 
 Usage:
-    check_single_mac_evidence.py <evidence-dir> <candidate-sha256> [commit]
+    check_single_mac_evidence.py <evidence-dir> <candidate-sha256> <commit>
 
 This is the release gate for the revised scope: one Mac + iCloud Drive. It does
 not require a second Mac and never treats unverified multi-device features as a
 release capability.
 """
 import glob
+import hashlib
 import json
 import os
+from pathlib import Path
+import re
 import sys
 
 REQUIRED = {
@@ -49,14 +52,128 @@ def fail(message: str) -> None:
     sys.exit(1)
 
 
-def main() -> None:
-    if len(sys.argv) < 3:
-        fail("usage: check_single_mac_evidence.py <dir> <candidate-sha256> [commit]")
-    directory, candidate = sys.argv[1], sys.argv[2]
-    commit = sys.argv[3] if len(sys.argv) > 3 else ""
+PREFIX = "CODETIME_SINGLE_MAC_EVIDENCE "
+IDENTITY = ("host", "device_id", "app_version", "app_build", "run_id", "candidate_sha256", "commit")
+
+
+def runtime_events(data: bytes, candidate: str, commit: str) -> dict:
+    events = {}
+    identity = None
+    for line in data.decode("utf-8").splitlines():
+        if not line.startswith(PREFIX):
+            continue
+        event = json.loads(line[len(PREFIX):])
+        scenario = event.get("scenario")
+        if scenario not in REQUIRED or scenario in events:
+            fail(f"invalid or duplicate runtime scenario: {scenario!r}")
+        fields = tuple(event.get(key) for key in IDENTITY)
+        if not all(isinstance(value, str) and value for value in fields):
+            fail(f"{scenario} runtime identity is incomplete")
+        if identity is not None and identity != fields:
+            fail("runtime records must come from one host, build and run")
+        identity = fields
+        if (event["candidate_sha256"] != candidate or event["commit"] != commit
+                or event.get("producer") != "codetime-signed-app-icloud-v1"
+                or event.get("evidence_kind") != "real"):
+            fail(f"{scenario} runtime candidate/source mismatch")
+        events[scenario] = event
+    if not events:
+        fail("runtime log does not contain CodeTime scenario results")
+    return events
+
+
+def validate_measurements(scenario: str, event: dict) -> None:
+    measurements = event.get("measurements")
+    if not isinstance(measurements, dict) or not measurements:
+        fail(f"{scenario} lacks runtime measurements")
+    def valid_hash(value: object) -> bool:
+        return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+    if scenario in ("backup_created", "upload_confirmed"):
+        if (not measurements.get("snapshot_id") or measurements.get("provider_uploaded") is not True
+                or not valid_hash(measurements.get("manifest_sha256"))):
+            fail(f"{scenario} lacks a confirmed provider commit")
+    elif scenario == "redownload_from_icloud":
+        if measurements.get("before") != "notDownloaded" or measurements.get("after") != "current":
+            fail("real iCloud eviction and download were not observed")
+    elif scenario == "sha256_all_files":
+        source = measurements.get("source_sha256")
+        restored = measurements.get("restored_sha256")
+        checked = event.get("assertions", {}).get("checked_files")
+        if (not isinstance(source, dict) or len(source) != checked or source != restored
+                or not all(valid_hash(value) for value in source.values())):
+            fail("runtime source and restored SHA-256 maps differ")
+
+    elif scenario == "app_restart":
+        before = measurements.get("backup_pid")
+        after = measurements.get("restarted_pid")
+        if (type(before) is not int or type(after) is not int or before <= 0 or after <= 0
+                or before == after or not valid_hash(measurements.get("root_node"))):
+            fail("independent restart and readable root were not observed")
+    elif scenario == "cache_cleared":
+        if not positive_counts(measurements, "before_bytes"):
+            fail("download cache was empty before clear")
+    elif scenario == "upload_interruption":
+        if not positive_counts(measurements, "preserved_bytes", "pending_before_retry", "retried_uploads"):
+            fail("upload interruption did not preserve and retry staged work")
+    elif scenario == "upload_crash_recovery":
+        if (measurements.get("previous_uploading"), measurements.get("already_present"),
+                measurements.get("new_uploads")) != (1, 1, 0):
+            fail("crash recovery did not reconcile the confirmed upload")
+    elif scenario == "restore_interruption":
+        if not positive_counts(measurements, "staged_files_reused"):
+            fail("restoration did not reuse verified staging")
+    elif scenario == "restore_to_new_directory":
+        if not positive_counts(measurements, "restored_bytes"):
+            fail("restore did not write data")
+    elif scenario == "metadata_and_symlinks":
+        if not positive_counts(measurements, "mode") or not measurements.get("mtime") or not measurements.get("link_target"):
+            fail("restored metadata measurements are incomplete")
+    elif scenario == "gc_safe_single_device":
+        if (not measurements.get("epoch") or not valid_hash(measurements.get("retained_pack"))
+                or not valid_hash(measurements.get("retained_object"))):
+            fail("GC epoch or retained references missing")
+    elif scenario == "space_management":
+        for name, unit in (("cache", "bytes"), ("spool", "bytes"), ("lock", "files")):
+            used = measurements.get(f"{name}_{unit}")
+            limit = measurements.get(f"{name}_limit")
+            if type(limit) is not int or type(used) is not int or limit <= 0 or not 0 <= used <= limit:
+                fail(f"{name} space measurement is outside its budget")
+
+
+def positive_counts(measurements: dict, *keys: str) -> bool:
+    return all(type(measurements.get(key)) is int and measurements[key] > 0 for key in keys)
+
+
+def evidence_digest(directory: str) -> str:
+    path = Path(directory)
+    files = list(path.glob("*.json"))
+    if (path / "runtime.log").is_file():
+        files.append(path / "runtime.log")
+    digest = hashlib.sha256()
+    for file in sorted(files):
+        digest.update(file.name.encode("utf-8") + b"\0")
+        digest.update(hashlib.sha256(file.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def collect(transcript: str, directory: str, candidate: str, commit: str) -> None:
+    data = Path(transcript).read_bytes()
+    events = runtime_events(data, candidate, commit)
+    path = Path(directory)
+    path.mkdir()
+    (path / "runtime.log").write_bytes(data)
+    digest = hashlib.sha256(data).hexdigest()
+    for scenario, event in events.items():
+        entry = {**event, "runtime_log_sha256": digest}
+        (path / f"{scenario}.json").write_text(json.dumps(entry, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    validate(directory, candidate, commit, allow_fixture=False)
+
+
+def validate(directory: str, candidate: str, commit: str, allow_fixture: bool) -> None:
     if not os.path.isdir(directory):
         fail(f"missing evidence directory: {directory}")
-    allow_fixture = os.environ.get("SINGLE_MAC_ACCEPTANCE_ALLOW_FIXTURE") == "1"
+    if not re.fullmatch(r"[a-f0-9]{64}", candidate) or not re.fullmatch(r"[a-f0-9]{40}", commit):
+        fail("expected candidate SHA-256 and Git commit are required")
     seen = {}
     hosts = set()
     devices = set()
@@ -79,7 +196,7 @@ def main() -> None:
             fail(f"{scenario} is fixture evidence and cannot pass the release gate")
         if entry.get("candidate_sha256") != candidate:
             fail(f"{scenario} candidate hash mismatch")
-        if commit and entry.get("commit") != commit:
+        if entry.get("commit") != commit:
             fail(f"{scenario} commit mismatch")
         host = entry.get("host")
         device = entry.get("device_id")
@@ -91,13 +208,13 @@ def main() -> None:
         if not isinstance(assertions, dict):
             fail(f"{scenario} assertions missing")
         for key, expected in REQUIRED[scenario].items():
-            if key not in assertions or assertions[key] != expected:
+            if type(assertions.get(key)) is not type(expected) or assertions[key] != expected:
                 fail(f"{scenario} assertion {key} must be {expected!r}, got {assertions.get(key)!r}")
         if scenario == "restore_to_new_directory":
-            if assertions.get("restored_files") != assertions.get("expected_files"):
+            if type(assertions.get("expected_files")) is not int or assertions["expected_files"] <= 0 or assertions.get("restored_files") != assertions["expected_files"]:
                 fail("restored_files != expected_files")
         if scenario == "sha256_all_files":
-            if assertions.get("checked_files") != assertions.get("expected_files"):
+            if type(assertions.get("expected_files")) is not int or assertions["expected_files"] <= 0 or assertions.get("checked_files") != assertions["expected_files"]:
                 fail("sha256_all_files did not check every file")
         seen[scenario] = entry
     missing = sorted(set(REQUIRED) - set(seen))
@@ -105,7 +222,38 @@ def main() -> None:
         fail("missing scenarios: " + ", ".join(missing))
     if len(hosts) != 1 or len(devices) != 1:
         fail("single-Mac evidence must come from exactly one host/device")
+    kinds = {entry["evidence_kind"] for entry in seen.values()}
+    if len(kinds) != 1:
+        fail("evidence cannot mix runtime records and fixtures")
+    if kinds == {"real"}:
+        path = Path(directory) / "runtime.log"
+        if not path.is_file():
+            fail("missing CodeTime runtime log")
+        log_data = path.read_bytes()
+        digest = hashlib.sha256(log_data).hexdigest()
+        events = runtime_events(log_data, candidate, commit)
+        for scenario, entry in seen.items():
+            if entry.get("runtime_log_sha256") != digest:
+                fail(f"{scenario} runtime log SHA-256 mismatch")
+            event = events.get(scenario)
+            if event != {k: v for k, v in entry.items() if k != "runtime_log_sha256"}:
+                fail(f"{scenario} differs from the CodeTime runtime log")
+            validate_measurements(scenario, event)
     print(f"single-mac evidence: PASS ({len(seen)} scenarios, host={next(iter(hosts))})")
+
+
+def main() -> None:
+    try:
+        if len(sys.argv) == 6 and sys.argv[1] == "--collect":
+            collect(*sys.argv[2:])
+        elif len(sys.argv) == 3 and sys.argv[1] == "--hash":
+            print(evidence_digest(sys.argv[2]))
+        elif len(sys.argv) == 4:
+            validate(*sys.argv[1:], allow_fixture=os.environ.get("SINGLE_MAC_ACCEPTANCE_ALLOW_FIXTURE") == "1")
+        else:
+            fail("usage: check_single_mac_evidence.py <dir> <candidate-sha256> <commit>")
+    except (OSError, ValueError, TypeError, AttributeError) as error:
+        fail(f"unreadable runtime evidence: {error}")
 
 
 if __name__ == "__main__":

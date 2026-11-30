@@ -373,6 +373,18 @@ public actor SQLiteStore {
                 try exec(db, "PRAGMA user_version=4;")
             }
         }
+        if version < 5 {
+            try transaction(db) {
+                try exec(db, """
+                CREATE TABLE IF NOT EXISTS v3_reuse_verifications (
+                    revision TEXT PRIMARY KEY,
+                    verified_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_v3_reuse_verified_at ON v3_reuse_verifications(verified_at);
+                PRAGMA user_version=5;
+                """)
+            }
+        }
     }
 
     private static func columnExists(_ db: OpaquePointer, table: String, column: String) throws -> Bool {

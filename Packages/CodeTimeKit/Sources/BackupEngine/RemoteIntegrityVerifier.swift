@@ -110,7 +110,7 @@ public struct RemoteIntegrityVerifier: Sendable {
         do {
             let validated = try await validatedPack(packID)
             // Every object in a retained pack must decrypt and match its identity.
-            for entry in validated.entries {
+            for entry in validated.entries.values {
                 let encoded = validated.payload.subdata(
                     in: entry.offset..<(entry.offset + entry.length)
                 )
@@ -162,7 +162,7 @@ public struct RemoteIntegrityVerifier: Sendable {
         if let packID = chunk.packID {
             do {
                 let validated = try await validatedPack(packID)
-                guard let entry = validated.entries.first(where: { $0.objectID == chunk.objectID }) else {
+                guard let entry = validated.entries[chunk.objectID] else {
                     throw RemoteIntegrityError.absent(chunk.objectID)
                 }
                 let encoded = validated.payload.subdata(
@@ -201,7 +201,17 @@ public struct RemoteIntegrityVerifier: Sendable {
 
 struct ValidatedPack {
     var payload: Data
-    var entries: [ObjectPackFormat.Entry]
+    var entries: [String: ObjectPackFormat.Entry]
+
+    init(payload: Data, entries: [ObjectPackFormat.Entry]) {
+        self.payload = payload
+        self.entries = Dictionary(uniqueKeysWithValues: entries.map { ($0.objectID, $0) })
+    }
+
+    func object(_ id: String) throws -> Data {
+        guard let entry = entries[id] else { throw ObjectPackError.objectNotFound(id) }
+        return payload.subdata(in: entry.offset..<(entry.offset + entry.length))
+    }
 }
 
 final class ValidatedPackCache: @unchecked Sendable {

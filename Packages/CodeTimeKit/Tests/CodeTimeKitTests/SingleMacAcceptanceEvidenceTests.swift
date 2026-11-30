@@ -1,5 +1,6 @@
 import XCTest
 import Foundation
+import CryptoKit
 
 /// CT-230…CT-233: the revised release gate is single-Mac only. It must reject
 /// missing evidence, multiple hosts, and hand-written PASS reports.
@@ -71,25 +72,65 @@ final class SingleMacAcceptanceEvidenceTests: XCTestCase {
         omitting: String? = nil,
         host: String = "Mac-A",
         device: String = "device-A",
-        evidenceKind: String = "real"
+        evidenceKind: String = "real",
+        withRuntimeLog: Bool = true
     ) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let expectedHash = String(repeating: "1", count: 64)
+        let files = ["a": expectedHash, "b": expectedHash, "c": expectedHash]
+        var entries: [[String: Any]] = []
+        var log = Data()
         for scenario in scenarios where scenario != omitting {
+            let measurements: [String: Any]
+            switch scenario {
+            case "backup_created", "upload_confirmed":
+                measurements = ["snapshot_id": "sample", "provider_uploaded": true, "manifest_sha256": expectedHash]
+            case "redownload_from_icloud":
+                measurements = ["before": "notDownloaded", "after": "current", "pack_id": expectedHash]
+            case "sha256_all_files":
+                measurements = ["source_sha256": files, "restored_sha256": files]
+            case "app_restart":
+                measurements = ["backup_pid": 24, "restarted_pid": 25, "root_node": expectedHash]
+            case "cache_cleared":
+                measurements = ["before_bytes": 6]
+            case "upload_interruption":
+                measurements = ["preserved_bytes": 11, "pending_before_retry": 1, "retried_uploads": 1]
+            case "upload_crash_recovery":
+                measurements = ["previous_uploading": 1, "already_present": 1, "new_uploads": 0]
+            case "restore_interruption":
+                measurements = ["staged_files_reused": 1]
+            case "restore_to_new_directory":
+                measurements = ["restored_bytes": 100]
+            case "metadata_and_symlinks":
+                measurements = ["mode": 0o755, "mtime": 1_700_000_000, "link_target": "a"]
+            case "gc_safe_single_device":
+                measurements = ["epoch": "test", "retained_pack": expectedHash, "retained_object": expectedHash]
+            case "space_management":
+                measurements = ["cache_bytes": 0, "cache_limit": 10, "spool_bytes": 0,
+                                "spool_limit": 10, "lock_files": 1, "lock_limit": 2]
+            default:
+                XCTFail("unknown fixture scenario \(scenario)")
+                continue
+            }
             let entry: [String: Any] = [
-                "scenario": scenario,
-                "result": "passed",
-                "device_id": device,
-                "host": host,
-                "model": "MacBookPro18,3",
-                "macOS": "27.2.1",
-                "app_version": "1.0.0",
-                "candidate_sha256": candidate,
-                "commit": commit,
-                "evidence_kind": evidenceKind,
-                "started_at": "2026-11-12T00:00:00Z",
-                "finished_at": "2026-11-12T00:01:00Z",
-                "assertions": assertions(scenario),
+                "scenario": scenario, "result": "passed", "device_id": device, "host": host,
+                "app_version": "1.0.0", "app_build": "1", "run_id": "run-A",
+                "candidate_sha256": candidate, "commit": commit, "evidence_kind": evidenceKind,
+                "producer": "codetime-signed-app-icloud-v1",
+                "assertions": assertions(scenario), "measurements": measurements,
             ]
+            entries.append(entry)
+            log.append(Data("CODETIME_SINGLE_MAC_EVIDENCE ".utf8))
+            log.append(try JSONSerialization.data(withJSONObject: entry, options: [.sortedKeys]))
+            log.append(0x0a)
+        }
+        if withRuntimeLog {
+            try log.write(to: directory.appendingPathComponent("runtime.log"))
+        }
+        let digest = SHA256.hash(data: log).map { String(format: "%02x", $0) }.joined()
+        for var entry in entries {
+            let scenario = try XCTUnwrap(entry["scenario"] as? String)
+            if withRuntimeLog { entry["runtime_log_sha256"] = digest }
             try JSONSerialization.data(withJSONObject: entry, options: [.sortedKeys])
                 .write(to: directory.appendingPathComponent("\(scenario).json"))
         }
@@ -172,6 +213,24 @@ final class SingleMacAcceptanceEvidenceTests: XCTestCase {
             ]
         )
         XCTAssertEqual(gate.status, 0, gate.output)
+    }
+
+    func testCT320_HandWrittenScenarioJSONAndAlteredLogAreRejected() throws {
+        let manual = workspace.appendingPathComponent("manual-scenarios")
+        try writeEvidence(into: manual, withRuntimeLog: false)
+        let missingLog = try makeReport(manual)
+        XCTAssertNotEqual(missingLog.status, 0)
+        XCTAssertTrue(missingLog.output.contains("missing CodeTime runtime log"), missingLog.output)
+
+        let altered = workspace.appendingPathComponent("altered-runtime")
+        try writeEvidence(into: altered)
+        let log = altered.appendingPathComponent("runtime.log")
+        var data = try Data(contentsOf: log)
+        data.append(contentsOf: "changed\n".utf8)
+        try data.write(to: log)
+        let changedLog = try makeReport(altered)
+        XCTAssertNotEqual(changedLog.status, 0)
+        XCTAssertTrue(changedLog.output.contains("runtime log SHA-256 mismatch"), changedLog.output)
     }
 
     func testCT257_FixtureEvidenceCannotPassReleaseGate() throws {

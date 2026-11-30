@@ -1,6 +1,6 @@
 # iCloud 单 Mac 验收记录模板
 
-将本文件复制为 `Docs/releases/<tag>-single-mac-acceptance.md`，由实际执行人填写并提交到独立的 `release-acceptance` 分支。没有真实执行记录时不得发布 Stable。
+将本文件复制为 `Docs/releases/<tag>-single-mac-acceptance.md`，用运行证据生成报告并提交到独立的 `release-acceptance` 分支。没有真实执行记录时不得发布 Stable。
 
 本次范围内只验收 **单 Mac + iCloud Drive**；不要求第二台 Mac，也不把多设备能力作为发布阻塞条件。
 
@@ -9,6 +9,7 @@
 - Candidate Artifact：CodeTime-VERSION-macos-universal.zip
 - Candidate Artifact SHA-256：64HEX_PLACEHOLDER
 - Candidate Workflow Run：RUN_ID_PLACEHOLDER
+- Evidence SHA-256：EVIDENCE_HASH_PLACEHOLDER
 - 执行时间：TIME_PLACEHOLDER
 - 执行人：OPERATOR_PLACEHOLDER
 - Mac：HOST_PLACEHOLDER / 设备 DEVICE_PLACEHOLDER / App VERSION_PLACEHOLDER
@@ -19,19 +20,17 @@
 
 ## 场景与结果
 
-每个场景必须有独立 JSON 证据，由 `Scripts/single_mac_acceptance.sh record` 生成：
+下载候选 workflow 生成的 ZIP，并在已登录 iCloud Drive 的 Mac 上执行：
 
 ```bash
-Scripts/single_mac_acceptance.sh record \
-  --scenario backup_created \
-  --result passed \
-  --device-id "<device-id>" \
-  --candidate-sha "<zip sha256>" \
-  --commit "<git sha>" \
-  --evidence-kind real \
-  --assertions '{"commit_published":true}' \
-  --out Docs/releases/<tag>-single-mac-evidence/backup_created.json
+Scripts/single_mac_acceptance.sh run "<candidate.zip>" "<build git sha>" "<new-run-directory>"
 ```
+
+脚本校验候选 App 签名和 ZIP SHA-256。候选 App 使用临时目录与独立 iCloud 夹运行，
+在同一台 Mac 上启动独立进程校验重启，并在上传确认后触发一次受控的进程崩溃。
+原始输出保存在 `runtime.log`。运行成功时，`evidence/` 包含日志副本和从日志生成的
+场景 JSON。报告记录运行日志和场景文件的合并 SHA-256。归档整个 `evidence/` 目录，不要编辑其中的场景或日志。
+失败时保留原始日志用于排查。
 
 必须覆盖：
 
@@ -62,7 +61,7 @@ Scripts/single_mac_acceptance.sh report \
   --out "Docs/releases/<tag>-single-mac-acceptance.md"
 ```
 
-报告生成器和 `Scripts/require_single_mac_acceptance.sh` 会拒绝缺失场景、候选哈希不符、恢复文件未全量校验、占位符、手写 PASS，以及标记为 `fixture` 的模拟证据。
+报告生成器和 `Scripts/require_single_mac_acceptance.sh` 会拒绝缺失场景、候选哈希不符、恢复文件未全量校验、占位符、与原始运行日志不一致的记录，以及标记为 `fixture` 的模拟证据。
 
 ## 原始证据
 

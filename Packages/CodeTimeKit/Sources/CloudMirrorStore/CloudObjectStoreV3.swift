@@ -1,8 +1,9 @@
 import Foundation
+import Darwin
 import SharedModels
 import CodeTimeSecurity
 
-public enum CloudObjectStoreV3Error: Error, Sendable, Equatable {
+public enum CloudObjectStoreV3Error: LocalizedError, Sendable, Equatable {
     case objectMissing(String)
     case nodeMissing(String)
     case manifestMissing(String)
@@ -13,6 +14,19 @@ public enum CloudObjectStoreV3Error: Error, Sendable, Equatable {
     /// Existing bytes are not the object they claim to be. Never overwrite
     /// silently; the caller must report corruption or run an explicit repair.
     case objectCorrupted(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .objectMissing(let id): return "云端数据对象缺失：\(id)"
+        case .nodeMissing(let id): return "云端目录节点缺失：\(id)"
+        case .manifestMissing(let id): return "云端版本清单缺失：\(id)"
+        case .manifestHashMismatch: return "云端版本清单哈希不一致"
+        case .commitBeforeManifest: return "版本清单尚未就绪"
+        case .deviceMismatch(let expected, let found): return "设备命名空间不符：\(found)，应为 \(expected)"
+        case .notConfirmed(let detail): return detail
+        case .objectCorrupted(let id): return "云端数据对象校验失败：\(id)"
+        }
+    }
 
     public var diagnosticCode: String {
         switch self {
@@ -547,10 +561,14 @@ extension CloudObjectStoreV3: CloudGarbageCollectible {
     }
 
     private func listStrict(_ directory: URL, keys: [URLResourceKey]) async throws -> DirectoryEnumerationResult {
-        guard try existsStrict(directory) else { return .notFound }
+        let existed = try existsStrict(directory)
         do {
             return .exists(try await cloudAccess.list(directory, keys: keys))
-        } catch {
+        } catch let error as NSError {
+            let isMissing = (error.domain == NSCocoaErrorDomain
+                && (error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError))
+                || (error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT))
+            if isMissing && !existed { return .notFound }
             throw CloudObjectStoreV3Error.notConfirmed("无法枚举 \(directory.lastPathComponent)：\(error)")
         }
     }
@@ -1101,5 +1119,42 @@ extension CloudObjectStoreV3 {
             }
         }
         return blocked
+    }
+}
+
+extension CloudObjectStoreV3: RemoteReuseRevisionProviding {
+    public func reuseRevision(_ id: String, isPack: Bool) -> String? {
+        let url = isPack ? layout.packURL(id) : layout.objectURL(id)
+        let revision: String
+        if cloudAccess.access is ICloudCoordinatedFileAccess {
+            // The provider's generation identifier changes if the bytes change.
+            // A missing or unsupported token always forfeits the cache hit.
+            let freshURL = URL(fileURLWithPath: url.path)
+            guard let values = try? freshURL.resourceValues(forKeys: [
+                .isUbiquitousItemKey, .generationIdentifierKey, .fileResourceIdentifierKey
+            ]), values.isUbiquitousItem == true,
+                  let generation = Self.revisionToken(values.generationIdentifier),
+                  let identity = Self.revisionToken(values.fileResourceIdentifier) else { return nil }
+            revision = "\(identity)|\(generation)"
+        } else if cloudAccess.access is LocalFileAccess {
+            var info = stat()
+            guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
+            revision = "\(info.st_dev):\(info.st_ino):\(info.st_size):\(info.st_ctimespec.tv_sec):\(info.st_ctimespec.tv_nsec):\(info.st_mtimespec.tv_sec):\(info.st_mtimespec.tv_nsec)"
+        } else {
+            return nil
+        }
+        return CanonicalHashing.hex(of: [
+            "CodeTime v3 reuse verification 1", url.standardizedFileURL.path, revision,
+            CanonicalHashing.sha256Hex(masterKey)
+        ])
+    }
+
+    private static func revisionToken(_ token: Any?) -> String? {
+        switch token {
+        case let data as Data: return "data:\(data.base64EncodedString())"
+        case let number as NSNumber: return "number:\(number.stringValue)"
+        case let string as String: return "string:\(string)"
+        default: return nil
+        }
     }
 }

@@ -127,12 +127,17 @@ private func writeTestFile(
 private func makeProjectFiles(_ root: URL, count: Int, bytesPerFile: Int) throws {
     let fm = FileManager.default
     try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    var directory = root
     for index in 0..<count {
-        let directory = root.appendingPathComponent("d\(index / 1000)", isDirectory: true)
-        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
-        let payload = "file-\(index)-".data(using: .utf8)!
-            + makeRandomBlock(seed: UInt64(index) &+ 1, size: max(0, bytesPerFile - 16))
-        try payload.write(to: directory.appendingPathComponent("f\(index).bin"))
+        if index.isMultiple(of: 1_000) {
+            directory = root.appendingPathComponent("d\(index / 1_000)", isDirectory: true)
+            try fm.createDirectory(at: directory, withIntermediateDirectories: false)
+        }
+        try autoreleasepool {
+            let payload = Data("file-\(index)-".utf8)
+                + makeRandomBlock(seed: UInt64(index) &+ 1, size: max(0, bytesPerFile - 16))
+            try payload.write(to: directory.appendingPathComponent("f\(index).bin"))
+        }
     }
 }
 
@@ -142,8 +147,9 @@ private func runBackup(
     database: SQLiteStore,
     cloudRoot: URL,
     spool: URL,
-    objectCacheLimit: Int64
-) async throws -> (report: BackupRunReport, seconds: Double) {
+    objectCacheLimit: Int64,
+    scanOptions: ScanOptions = .default
+) async throws -> (report: BackupRunReport, seconds: Double, reuseReads: Int, receiptHits: Int) {
     let encoder = ObjectEncoder(masterKey: masterKey)
     let store = CloudObjectStoreV3(
         root: cloudRoot,
@@ -154,30 +160,15 @@ private func runBackup(
         }
     )
     try await store.prepare(deviceName: "V3Acceptance")
-    let queue = UploadQueue(
-        base: store,
+    let queue = UploadQueue.verifyingV3(
+        store: store,
         index: database,
         configuration: UploadQueueConfiguration(
             spoolRoot: spool,
             softLimitBytes: objectCacheLimit,
             uploadConcurrency: 2
         ),
-        validate: { payload, id, isPack in
-            if isPack {
-                guard let entries = try? ObjectPackValidator.validate(payload: payload, packID: id) else {
-                    return false
-                }
-                return entries.allSatisfy { entry in
-                    let (end, overflow) = entry.offset.addingReportingOverflow(entry.length)
-                    guard !overflow, end <= payload.count else { return false }
-                    return (try? encoder.decode(
-                        payload.subdata(in: entry.offset..<end),
-                        objectID: entry.objectID
-                    )) != nil
-                }
-            }
-            return (try? encoder.decode(payload, objectID: id)) != nil
-        }
+        masterKey: masterKey
     )
     let engine = CloudFirstBackupEngine(
         masterKey: masterKey,
@@ -189,9 +180,12 @@ private func runBackup(
     let report = try await engine.run(
         projectID: projectID,
         root: sourceRoot,
-        matcher: ExclusionMatcher(rules: [])
+        matcher: ExclusionMatcher(rules: []),
+        scanOptions: scanOptions
     )
-    return (report, Date().timeIntervalSince(started))
+    let elapsed = Date().timeIntervalSince(started)
+    let reuse = await queue.reuseVerificationCounts()
+    return (report, elapsed, reuse.reads, reuse.hits)
 }
 
 private func commandPerf(_ arguments: [String]) async throws {
@@ -264,6 +258,10 @@ private func commandPerf(_ arguments: [String]) async throws {
             "createSeconds": createSeconds,
             "backupSeconds": first.seconds,
             "firstBytesUploaded": first.report.bytesUploaded,
+            "firstRemoteVerificationReads": first.reuseReads,
+            "firstRemoteVerificationReceiptHits": first.receiptHits,
+            "incrementalRemoteVerificationReads": skipIncremental ? NSNull() as Any : second.reuseReads,
+            "incrementalRemoteVerificationReceiptHits": skipIncremental ? NSNull() as Any : second.receiptHits,
             "firstObjectsUploaded": first.report.objectsUploaded,
             "firstBytesRead": first.report.bytesRead,
             "incrementalSeconds": second.seconds,
@@ -282,29 +280,39 @@ private func commandPerf(_ arguments: [String]) async throws {
     case "small":
         let count = Int(arguments[2]) ?? 100_000
         let bytesPerFile = Int(arguments.count > 3 ? arguments[3] : "1024") ?? 1024
+        guard count > 0, bytesPerFile > 0 else { fail("file count and size must be positive") }
+        let (entries, entryOverflow) = count.addingReportingOverflow(1 + (count - 1) / 1_000)
+        let (bytes, byteOverflow) = count.multipliedReportingOverflow(by: bytesPerFile)
+        guard !entryOverflow, !byteOverflow else { fail("requested fixture is too large") }
+        let scanOptions = ScanOptions(maxFiles: max(ScanOptions.default.maxFiles, entries))
         files = count
-        logicalBytes = Int64(count * bytesPerFile)
+        logicalBytes = Int64(bytes)
         let createStarted = Date()
         try makeProjectFiles(source, count: count, bytesPerFile: bytesPerFile)
         let createSeconds = Date().timeIntervalSince(createStarted)
         let first = try await runBackup(
             projectID: projectID, sourceRoot: source,
             database: database, cloudRoot: cloud, spool: spool,
-            objectCacheLimit: 4 * 1024 * 1024 * 1024
+            objectCacheLimit: 4 * 1024 * 1024 * 1024, scanOptions: scanOptions
         )
         let second = try await runBackup(
             projectID: projectID, sourceRoot: source,
             database: database, cloudRoot: cloud, spool: spool,
-            objectCacheLimit: 4 * 1024 * 1024 * 1024
+            objectCacheLimit: 4 * 1024 * 1024 * 1024, scanOptions: scanOptions
         )
         emit("V3PERF_RESULT", [
             "scenario": "many-small-files",
             "files": count,
+            "scannerEntryLimit": scanOptions.maxFiles,
             "logicalBytes": logicalBytes,
             "sourcePhysicalBytes": directoryBytes(source, physical: true),
             "createSeconds": createSeconds,
             "backupSeconds": first.seconds,
             "firstBytesUploaded": first.report.bytesUploaded,
+            "firstRemoteVerificationReads": first.reuseReads,
+            "firstRemoteVerificationReceiptHits": first.receiptHits,
+            "incrementalRemoteVerificationReads": second.reuseReads,
+            "incrementalRemoteVerificationReceiptHits": second.receiptHits,
             "firstObjectsUploaded": first.report.objectsUploaded,
             "firstPacksUploaded": first.report.packsUploaded,
             "secondSeconds": second.seconds,
@@ -320,6 +328,41 @@ private func commandPerf(_ arguments: [String]) async throws {
         fail("unknown perf kind: \(kind)")
     }
     print("V3PERF_WORKROOT \(workRoot.path)")
+}
+
+private func commandRestorePerf(_ arguments: [String]) async throws {
+    guard arguments.count == 2 else { fail("usage: restore-perf <perf-work-root> <new-destination>") }
+    let workspace = URL(fileURLWithPath: arguments[0], isDirectory: true)
+    let destination = URL(fileURLWithPath: arguments[1], isDirectory: true)
+    let mirror = workspace.appendingPathComponent("cloud", isDirectory: true)
+    let original = workspace.appendingPathComponent("source", isDirectory: true)
+    let store = CloudObjectStoreV3(root: mirror, deviceID: "acceptance-device", masterKey: masterKey)
+    let projects = try await store.strictProjectIDs()
+    guard projects.count == 1, let project = projects.first,
+          let commit = try await store.strictCommits(projectID: project).max(by: { $0.committedAt < $1.committedAt }) else {
+        fail("expected one committed local-mirror performance fixture")
+    }
+    let reader = CloudRestoreEngine(
+        masterKey: masterKey, source: store,
+        options: RestoreOptions(readPolicy: .verifyRemote, sourceRoots: [original], protectedRoots: [mirror])
+    )
+    let sampler = ResidentPeak()
+    sampler.start()
+    let started = Date()
+    let restored = try await reader.restore(
+        projectID: project, snapshotID: commit.snapshotID, target: .project, destination: destination
+    )
+    let seconds = Date().timeIntervalSince(started)
+    let peak = await sampler.stop()
+    guard restored.commited, restored.filesRestored + restored.symlinksRestored == commit.fileCount else {
+        fail("restore did not complete the full fixture")
+    }
+    emit("V3RESTOREPERF_RESULT", [
+        "files": restored.filesRestored, "bytes": restored.bytesWritten,
+        "seconds": seconds, "peakResidentBytes": peak,
+        "packsDownloaded": restored.packsDownloaded, "chunksDownloaded": restored.chunksDownloaded,
+        "metadataFailures": restored.metadataIncompleteCount,
+    ])
 }
 
 private func commandICloud(_ arguments: [String]) async throws {
@@ -367,30 +410,15 @@ private func commandICloud(_ arguments: [String]) async throws {
         }
     )
     try await store.prepare(deviceName: "V3 Acceptance")
-    let queue = UploadQueue(
-        base: store,
+    let queue = UploadQueue.verifyingV3(
+        store: store,
         index: database,
         configuration: UploadQueueConfiguration(
             spoolRoot: spool,
             softLimitBytes: 512 * 1024 * 1024,
             uploadConcurrency: 2
         ),
-        validate: { payload, id, isPack in
-            if isPack {
-                guard let entries = try? ObjectPackValidator.validate(payload: payload, packID: id) else {
-                    return false
-                }
-                return entries.allSatisfy { entry in
-                    let (end, overflow) = entry.offset.addingReportingOverflow(entry.length)
-                    guard !overflow, end <= payload.count else { return false }
-                    return (try? encoder.decode(
-                        payload.subdata(in: entry.offset..<end),
-                        objectID: entry.objectID
-                    )) != nil
-                }
-            }
-            return (try? encoder.decode(payload, objectID: id)) != nil
-        }
+        masterKey: masterKey
     )
     let projectID = UUID()
     let engine = CloudFirstBackupEngine(
@@ -480,7 +508,7 @@ private func commandICloud(_ arguments: [String]) async throws {
 
 let args = CommandLine.arguments.dropFirst()
 guard let command = args.first else {
-    fail("usage: v3acceptance icloud <folder> | perf <workRoot> large <bytes> [ratio] | perf <workRoot> small <count> [bytes]")
+    fail("usage: v3acceptance icloud <folder> | perf <workRoot> large <bytes> [ratio] | perf <workRoot> small <count> [bytes] | restore-perf <perf-work-root> <new-destination>")
 }
 do {
     switch command {
@@ -488,6 +516,8 @@ do {
         try await commandICloud(Array(args.dropFirst()))
     case "perf":
         try await commandPerf(Array(args.dropFirst()))
+    case "restore-perf":
+        try await commandRestorePerf(Array(args.dropFirst()))
     default:
         fail("unknown command: \(command)")
     }

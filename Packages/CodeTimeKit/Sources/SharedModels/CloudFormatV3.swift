@@ -386,7 +386,25 @@ public enum CanonicalHashing {
 
     /// Local SHA-256 helper: SharedModels must not depend on CodeTimeSecurity.
     public static func sha256Hex(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        hexBytes(SHA256.hash(data: data))
+    }
+
+    public static func hexBytes(_ digest: SHA256.Digest) -> String {
+        digest.withUnsafeBytes { hexBytes($0) }
+    }
+
+    public static func hexBytes(_ bytes: some Collection<UInt8>) -> String {
+        String(unsafeUninitializedCapacity: bytes.count * 2) { output in
+            var index = 0
+            for byte in bytes {
+                let high = byte >> 4
+                let low = byte & 0x0f
+                output[index] = high < 10 ? high + 48 : high + 87
+                output[index + 1] = low < 10 ? low + 48 : low + 87
+                index += 2
+            }
+            return index
+        }
     }
 
     private struct CanonicalBox<T: Encodable>: Encodable {
