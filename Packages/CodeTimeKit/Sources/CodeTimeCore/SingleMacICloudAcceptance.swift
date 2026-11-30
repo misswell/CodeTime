@@ -205,7 +205,7 @@ public enum SingleMacICloudAcceptance {
                 state = UbiquitousFiles.state(of: URL(fileURLWithPath: packURL.path))
             }
             guard state == .notDownloaded else { throw Failure("iCloud pack did not become dataless: \(state)") }
-            let candidates = try await CloudRecoveryV3.scan(root: root, masterKey: key, access: ICloudCoordinatedFileAccess())
+            let candidates = try await CloudRecoveryV3.scan(root: root, masterKey: key, access: ICloudCoordinatedFileAccess(), verifyData: true)
             guard candidates.first?.restorable == true,
                   UbiquitousFiles.state(of: URL(fileURLWithPath: packURL.path)) == .current else {
                 throw Failure("iCloud discovery did not finish downloading and verifying the pack")

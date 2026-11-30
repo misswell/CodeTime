@@ -128,9 +128,18 @@ jobs:
       - name: Full regression gate
         env:
           CODETIME_SCALE_TESTS: "1"
+          REGRESSION_REPORT_PATH: ${{ runner.temp }}/codetime-regression.json
         run: ./Scripts/regression_gate.sh
       - name: Validate entitlements
         run: ./Scripts/validate_entitlements.sh
+      - name: Archive commit-bound test evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: codetime-regression-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/codetime-regression.json
+            ${{ runner.temp }}/codetime-regression.log
+          if-no-files-found: error
 
   beta:
     needs: [classify, regression]

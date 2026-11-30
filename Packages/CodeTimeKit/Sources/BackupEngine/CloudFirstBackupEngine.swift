@@ -189,8 +189,11 @@ public struct CloudFirstBackupEngine: Sendable {
             )
         }
 
-        var previousFiles = try await index.fileNodes(projectID: projectID)
-        var previousByPath = Dictionary(previousFiles.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+        var previousByPath: [String: FileNode]
+        do {
+            let previousFiles = try await index.fileNodes(projectID: projectID)
+            previousByPath = Dictionary(previousFiles.lazy.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+        }
         let parent = try await index
             .snapshotRecords(projectID: projectID, limit: 20)
             .first { $0.isCommitted }
@@ -205,7 +208,7 @@ public struct CloudFirstBackupEngine: Sendable {
 
         let encoder = ObjectEncoder(masterKey: masterKey)
         var knownChunks = try await index.knownChunks(
-            previousFiles.flatMap { $0.chunks.map(\.objectID) }
+            Array(previousByPath.values.lazy.flatMap { $0.chunks.lazy.map(\.objectID) })
         )
         // A local SQLite row is not proof that the cloud object still exists.
         // Probe remote metadata before seeding the registry or reusing a file
@@ -250,7 +253,6 @@ public struct CloudFirstBackupEngine: Sendable {
         // The reuse decision is complete. Release the previous index and path map
         // before chunking: holding a second copy of every FileNode through the
         // upload phase is what makes large projects exceed the memory budget.
-        previousFiles.removeAll(keepingCapacity: false)
         previousByPath.removeAll(keepingCapacity: false)
         remoteReadyIDs.removeAll(keepingCapacity: false)
         seen.removeAll(keepingCapacity: false)

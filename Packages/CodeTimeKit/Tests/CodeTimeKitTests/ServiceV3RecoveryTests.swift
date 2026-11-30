@@ -155,19 +155,25 @@ final class ServiceV3RecoveryTests: XCTestCase {
         // provider materializes it when the scanner asks for the pack.
         try Data().write(to: pack)
         let placeholder = RecoveryFileAccess(mode: .placeholder(pack, data))
-        let output = try await CloudRecoveryV3.scan(root: root, masterKey: key, access: placeholder)
+        let output = try await CloudRecoveryV3.scan(root: root, masterKey: key, access: placeholder, verifyData: true)
         let verified = try XCTUnwrap(output.first)
         XCTAssertEqual(verified.verification, .dataVerified, verified.detail)
 
         let interrupted = try await CloudRecoveryV3.scan(
-            root: root, masterKey: key, access: RecoveryFileAccess(mode: .interrupted(pack))
+            root: root, masterKey: key, access: RecoveryFileAccess(mode: .interrupted(pack)), verifyData: true
         )
         XCTAssertEqual(interrupted.first?.verification, .metadataValid)
         XCTAssertTrue(interrupted.first?.detail.contains("download interrupted") == true)
         XCTAssertFalse(interrupted.first?.restorable ?? true)
 
         try Data().write(to: pack)
-        let corrupt = try await CloudRecoveryV3.scan(root: root, masterKey: key)
+        let discovered = try await CloudRecoveryV3.scan(
+            root: root, masterKey: key, access: RecoveryFileAccess(mode: .interrupted(pack))
+        )
+        XCTAssertEqual(discovered.first?.verification, .referencesAvailable)
+        XCTAssertTrue(discovered.first?.restorable == true)
+
+        let corrupt = try await CloudRecoveryV3.scan(root: root, masterKey: key, verifyData: true)
         XCTAssertEqual(corrupt.first?.verification, .metadataValid)
         XCTAssertFalse(corrupt.first?.restorable ?? true)
 

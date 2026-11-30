@@ -774,14 +774,14 @@ final class AppModel: ObservableObject {
     }
 
     /// Re-runs the full environment probe. Safe to call at any time.
-    func refreshCloudSetup() async {
+    func refreshCloudSetup(verifyUpload: Bool = false) async {
         guard let service else { return }
         if !buildSupportsICloud {
             cloudSetup = .unsupported
             return
         }
         cloudSetup = .checking
-        cloudSetup = await service.cloudSetupStatus()
+        cloudSetup = await service.cloudSetupStatus(verifyUpload: verifyUpload)
         cloudDiagnosticSummary = cloudSetup.detail
     }
 
@@ -1372,6 +1372,26 @@ final class AppModel: ObservableObject {
             recoveryImportNotice = detail
         }
         return recoveryCandidates
+    }
+
+    func verifyV3RecoveryCandidate(
+        _ candidate: V3RecoveryProject, storageRoot: URL,
+        recoveryKey: String, knownICloudRoot: Bool
+    ) async throws {
+        guard let service else { throw CodeTimeError.repositoryUnavailable("服务尚未就绪") }
+        let candidates = try await service.v3RecoveryCandidates(
+            storageRoot: storageRoot,
+            recoveryKeyText: recoveryKey.trimmingCharacters(in: .whitespacesAndNewlines),
+            knownICloudRoot: knownICloudRoot,
+            verifyCandidateID: candidate.id
+        )
+        try Task.checkCancellation()
+        guard let verified = candidates.first else {
+            throw CodeTimeError.snapshotNotFound(candidate.latestSnapshotID ?? "")
+        }
+        if let index = v3RecoveryCandidates.firstIndex(where: { $0.id == candidate.id }) {
+            v3RecoveryCandidates[index] = verified
+        }
     }
 
     /// §9.5: restore one v3 project on this Mac. The whole project is restored

@@ -20,8 +20,12 @@ Usage:
 
 Exit codes: 0 = consistent, 1 = inconsistent (must fail the release gate).
 """
+from __future__ import annotations
+
 import argparse
+import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -137,14 +141,59 @@ def check_commit_binding(block: dict, repo_root: Path, use_git: bool) -> None:
         fail(f"门禁结果不是 PASS：{block.get('gate')!r}")
 
 
+def check_live_run(repo_root: Path, transcript: Path, report_path: Path | None) -> None:
+    data = transcript.read_bytes()
+    content = data.decode("utf-8", errors="replace")
+    summary = re.search(
+        r"^Test Suite 'All tests' passed at [^\n]*\n[ \t]*"
+        r"Executed (\d+) tests?, with (?:(\d+) tests? skipped and )?(\d+) failures?\b",
+        content, re.MULTILINE,
+    )
+    if not summary:
+        fail("完整 XCTest 套件没有通过摘要")
+    executed, skipped, failures = (int(value or "0") for value in summary.groups())
+    if failures or not executed or skipped > executed:
+        fail("XCTest 汇总有失败或计数错误")
+    commit = subprocess.check_output(
+        ["git", "-C", str(repo_root), "rev-parse", "HEAD"], text=True
+    ).strip()
+    ci = os.environ.get("GITHUB_ACTIONS") == "true"
+    run = os.environ.get("GITHUB_RUN_ID")
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT")
+    if ci and (os.environ.get("GITHUB_SHA") != commit or not (run or "").isdigit()
+               or not (attempt or "").isdigit()):
+        fail("测试工作树与当前 GitHub SHA、Run ID 或执行轮次不符")
+    skipped_tests = re.findall(r"^Test Case '(-\[.+\])' skipped ", content, re.MULTILINE)
+    if len(skipped_tests) != skipped:
+        fail("XCTest 跳过计数与逐项结果不符")
+    evidence = {
+        "commit": commit, "run_id": run if ci else None, "run_attempt": attempt if ci else None,
+        "environment": "github-actions" if ci else "local-worktree",
+        "executed": executed, "passed": executed - skipped, "skipped": skipped,
+        "failures": failures, "skipped_tests": skipped_tests, "gate": "PASS",
+        "transcript_sha256": hashlib.sha256(data).hexdigest(),
+    }
+    if report_path is not None:
+        report_path.with_suffix(".log").write_bytes(data)
+        report_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print("current regression evidence: " + json.dumps(evidence, ensure_ascii=False))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo-root", default=str(Path(__file__).resolve().parent.parent))
     parser.add_argument("--docs-dir", default=None)
     parser.add_argument("--no-git", action="store_true", help="跳过 commit 祖先校验（临时副本用）")
+    parser.add_argument("--live-transcript", type=Path)
+    parser.add_argument("--report-json", type=Path)
     args = parser.parse_args()
 
     repo_root = Path(args.repo_root).resolve()
+    if args.live_transcript is not None:
+        check_live_run(repo_root, args.live_transcript, args.report_json)
+        return
+    if args.report_json is not None:
+        fail("--report-json 需要实际测试日志")
     docs_dir = Path(args.docs_dir).resolve() if args.docs_dir else repo_root / "Docs" / "Engineering"
     report = read(docs_dir / "TEST_REPORT.md")
 
@@ -154,7 +203,7 @@ def main() -> None:
     check_commit_binding(block, repo_root, use_git=not args.no_git)
 
     print(
-        "test-report check: PASS "
+        "archived test-report check: PASS "
         f"(executed={block['executed']}, failures={block['failures']}, "
         f"skipped={block['skipped']}, commit={block['commit']}, run={block['run']})"
     )

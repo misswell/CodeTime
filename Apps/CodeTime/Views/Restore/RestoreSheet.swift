@@ -2,6 +2,18 @@ import SwiftUI
 import AppKit
 import SharedModels
 
+/// Retain access to the original URLs returned by a file picker while an
+/// asynchronous read, bookmark creation, or staged export is in progress.
+@MainActor
+func withRestoreAccess<T>(
+    _ urls: [URL],
+    operation: () async throws -> T
+) async rethrows -> T {
+    let granted = Set(urls).filter { $0.startAccessingSecurityScopedResource() }
+    defer { granted.forEach { $0.stopAccessingSecurityScopedResource() } }
+    return try await operation()
+}
+
 struct RestoreSheet: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -91,11 +103,9 @@ struct RestoreSheet: View {
                                     .controlSize(.small)
                             }
 
-                            if mode == .wholeProject {
-                                Text("请选择父目录。CodeTime 会创建独立的恢复目录。")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
+                            Text("请选择父目录。CodeTime 会在此位置创建独立导出。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                     }
 
@@ -165,29 +175,20 @@ struct RestoreSheet: View {
     }
 
     private func chooseDestination() {
-        if mode == .wholeProject {
-            let panel = NSOpenPanel()
-            panel.canChooseDirectories = true
-            panel.canChooseFiles = false
-            panel.canCreateDirectories = true
-            panel.prompt = "选择恢复位置"
-            panel.message = "选择父目录，CodeTime 会在其中创建新的恢复目录"
-            if panel.runModal() == .OK, let parent = panel.url {
-                selectedParent = parent
-                copyDestination = parent.appendingPathComponent(
-                    "CodeTime-恢复-\(UUID().uuidString.prefix(8))", isDirectory: true
-                )
-            }
-        } else {
-            let panel = NSSavePanel()
-            panel.nameFieldStringValue = context.entryName
-            panel.canCreateDirectories = true
-            panel.prompt = "恢复副本"
-            panel.message = "选择恢复副本的保存位置"
-            if panel.runModal() == .OK {
-                copyDestination = panel.url
-            }
-        }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "选择恢复位置"
+        panel.message = "选择父目录，CodeTime 会在其中创建独立导出"
+        guard panel.runModal() == .OK, let parent = panel.url else { return }
+        selectedParent = parent
+        let exportID = UUID().uuidString.prefix(8)
+        let name = URL(fileURLWithPath: context.entryName).lastPathComponent
+        let suffix = mode == .copy && !name.isEmpty && name.utf8.count < 160 ? "-\(name)" : ""
+        copyDestination = parent.appendingPathComponent(
+            "CodeTime-恢复-\(exportID)\(suffix)", isDirectory: mode == .wholeProject
+        )
     }
 
     private func performRestore() {
@@ -196,11 +197,9 @@ struct RestoreSheet: View {
         errorMessage = nil
         let parent = selectedParent
         Task {
-            let accessingParent = parent?.startAccessingSecurityScopedResource() == true
-            defer {
-                if accessingParent { parent?.stopAccessingSecurityScopedResource() }
+            let error = await withRestoreAccess([parent ?? destination]) {
+                await model.performRestore(context: context, mode: mode, destination: destination)
             }
-            let error = await model.performRestore(context: context, mode: mode, destination: destination)
             isRestoring = false
             if let error {
                 errorMessage = error

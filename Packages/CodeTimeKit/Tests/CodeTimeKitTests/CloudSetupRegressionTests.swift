@@ -122,6 +122,26 @@ final class CloudSetupRegressionTests: XCTestCase {
         let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: ready.storageRoot!.path))?
             .filter { $0.hasPrefix(".codetime-setup-") } ?? []
         XCTAssertTrue(leftovers.isEmpty)
+        XCTAssertEqual(ready.uploadCheck, .notChecked)
+
+        let confirmed = await CloudSetupService.checkUpload(
+            ready, access: LocalFileAccess(), tracker: NoopUploadTracker()
+        )
+        XCTAssertEqual(confirmed.uploadCheck, .confirmed)
+        XCTAssertTrue(confirmed.passedChecks.contains("上传获 iCloud 确认"))
+
+        struct FailingUpload: CloudUploadTracking {
+            func waitForUpload(_ url: URL, timeout: TimeInterval) async throws {
+                throw CloudStoreError.uploadIncomplete("provider refused upload")
+            }
+        }
+        let failed = await CloudSetupService.checkUpload(
+            ready, access: LocalFileAccess(), tracker: FailingUpload()
+        )
+        guard case .failed = failed.uploadCheck else { return XCTFail("上传失败不能等同本地可写") }
+        XCTAssertTrue(failed.detail.contains("provider refused upload"))
+        let probes = try FileManager.default.contentsOfDirectory(atPath: container.appendingPathComponent("Documents").path)
+        XCTAssertFalse(probes.contains(where: { $0.hasPrefix("CodeTime-UploadProbe-") }))
     }
 
     func testCT130_NotWritableContainerIsReported() async throws {

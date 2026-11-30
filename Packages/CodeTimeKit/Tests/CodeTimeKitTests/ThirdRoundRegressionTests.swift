@@ -819,7 +819,7 @@ final class ThirdRoundRegressionTests: XCTestCase {
         return try runScript(
             packageRoot.appendingPathComponent("Scripts/regression_gate.sh"),
             arguments: [],
-            environment: ["REGRESSION_OUTPUT_FILE": transcript.path]
+            environment: ["REGRESSION_OUTPUT_FILE": transcript.path, "REGRESSION_REPORT_PATH": ""]
         )
     }
 
@@ -851,7 +851,7 @@ final class ThirdRoundRegressionTests: XCTestCase {
         XCTAssertTrue(requiredSkip.output.contains("required test skipped"), requiredSkip.output)
 
         // A failing suite still fails the gate.
-        let failing = try gateTranscript().replacingOccurrences(of: "with 0 failures", with: "with 1 failure")
+        let failing = try gateTranscript() + "Executed 321 tests, with 1 failure (0 unexpected) in 1.0 seconds\n"
         let failedGate = try runGate(output: failing)
         XCTAssertNotEqual(failedGate.status, 0, failedGate.output)
     }

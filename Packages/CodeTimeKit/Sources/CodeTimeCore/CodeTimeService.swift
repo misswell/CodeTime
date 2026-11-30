@@ -2855,8 +2855,9 @@ public actor CodeTimeService {
 
     /// Detection only: no settings change, no side effects beyond creating the
     /// backup folder and a write probe when iCloud is actually available.
-    public func cloudSetupStatus() async -> CloudSetupStatus {
-        let status = await CloudSetupService.detect()
+    public func cloudSetupStatus(verifyUpload: Bool = false) async -> CloudSetupStatus {
+        let setup = await CloudSetupService.detect()
+        let status = verifyUpload ? await CloudSetupService.checkUpload(setup) : setup
         // Stable code + short reason only; no paths of user projects, no secrets.
         await logger.info("iCloud 检测：\(status.diagnosticCode) · \(status.title)")
         return status
@@ -3459,11 +3460,12 @@ public actor CodeTimeService {
         )
     }
 
-    /// Verifies the latest committed version of each discovered v3 project.
+    /// Discovers verified metadata, or checks all data for one selected project.
     public func v3RecoveryCandidates(
         storageRoot: URL,
         recoveryKeyText: String,
-        knownICloudRoot: Bool = false
+        knownICloudRoot: Bool = false,
+        verifyCandidateID: String? = nil
     ) async throws -> [V3RecoveryProject] {
         let key = try RecoveryKey.parse(recoveryKeyText)
         let root = storageRoot.appendingPathComponent(CloudFormatV3.folderName, isDirectory: true)
@@ -3472,7 +3474,8 @@ public actor CodeTimeService {
             root: root, masterKey: key,
             access: coordinated ? ICloudCoordinatedFileAccess() : LocalFileAccess(),
             eviction: coordinated ? ICloudEvictionManager() : nil,
-            leaseManager: v3LeaseManager
+            leaseManager: v3LeaseManager,
+            verifyData: verifyCandidateID != nil, onlyCandidateID: verifyCandidateID
         )
     }
 

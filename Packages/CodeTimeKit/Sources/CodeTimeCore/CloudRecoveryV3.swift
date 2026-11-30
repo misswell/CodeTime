@@ -6,6 +6,7 @@ import CloudMirrorStore
 public enum V3RecoveryVerification: Sendable, Equatable {
     case unreadable
     case metadataValid
+    case referencesAvailable
     case dataVerified
 }
 
@@ -20,7 +21,7 @@ public struct V3RecoveryProject: Sendable, Equatable, Identifiable {
     public var latestFileCount: Int
     public var latestBytes: Int64
     public var verification: V3RecoveryVerification
-    public var restorable: Bool { verification == .dataVerified }
+    public var restorable: Bool { verification == .referencesAvailable || verification == .dataVerified }
     public var detail: String
 
     /// The same project may continue on two devices; both histories stay
@@ -30,15 +31,17 @@ public struct V3RecoveryProject: Sendable, Equatable, Identifiable {
 
 /// New-Mac discovery for Cloud Format v3 (§9.5).
 ///
-/// A candidate is restorable only after its latest committed tree and data
-/// have been read from the selected storage and verified.
+/// Discovery authenticates snapshot metadata and confirms referenced locations.
+/// Payload bytes are read during restore or explicit integrity verification.
 public enum CloudRecoveryV3 {
     public static func scan(
         root: URL,
         masterKey: Data,
         access: any CloudFileAccess = LocalFileAccess(),
         eviction: ICloudEvictionManager? = nil,
-        leaseManager: LocalCopyLeaseManager = LocalCopyLeaseManager()
+        leaseManager: LocalCopyLeaseManager = LocalCopyLeaseManager(),
+        verifyData: Bool = false,
+        onlyCandidateID: String? = nil
     ) async throws -> [V3RecoveryProject] {
         let keys: [URLResourceKey] = [.isDirectoryKey]
         let entries = try await access.list(root.deletingLastPathComponent(), keys: keys)
@@ -55,9 +58,11 @@ public enum CloudRecoveryV3 {
         for deviceURL in devices where !deviceURL.lastPathComponent.hasPrefix(".") {
             try Task.checkCancellation()
             let deviceID = deviceURL.lastPathComponent
+            if let onlyCandidateID, !onlyCandidateID.hasPrefix(deviceID + "-") { continue }
             let store = CloudObjectStoreV3(
                 root: root, deviceID: deviceID, masterKey: masterKey,
-                access: access, eviction: eviction, leaseManager: leaseManager
+                access: access, eviction: eviction, leaseManager: leaseManager,
+                localDurableIsUploaded: !(access is ICloudCoordinatedFileAccess)
             )
             for projectID in try await store.strictProjectIDs() {
                 try Task.checkCancellation()
@@ -66,6 +71,7 @@ public enum CloudRecoveryV3 {
                     latestSnapshotID: nil, latestBackupAt: nil, latestFileCount: 0,
                     latestBytes: 0, verification: .unreadable, detail: ""
                 )
+                if let onlyCandidateID, candidate.id != onlyCandidateID { continue }
                 do {
                     let commits = try await store.strictCommits(projectID: projectID)
                     guard let latest = commits.max(by: { ($0.committedAt, $0.snapshotID) < ($1.committedAt, $1.snapshotID) }) else {
@@ -86,10 +92,14 @@ public enum CloudRecoveryV3 {
                     }
                     candidate.verification = .metadataValid
                     try await requireUnblocked(latest.snapshotID, in: store)
-                    try await reader.verifyRecoveryTree(manifest)
+                    if verifyData {
+                        try await reader.verifyRecoveryTree(manifest)
+                    } else {
+                        try await requirePayloadLocations(manifest, reader: reader, store: store)
+                    }
                     try await requireUnblocked(latest.snapshotID, in: store)
-                    candidate.verification = .dataVerified
-                    candidate.detail = "完整数据已验证"
+                    candidate.verification = verifyData ? .dataVerified : .referencesAvailable
+                    candidate.detail = verifyData ? "完整数据已验证" : "清单及引用位置已验证，恢复时校验数据"
                 } catch {
                     try Task.checkCancellation()
                     let stage = candidate.verification == .metadataValid ? "元数据有效，数据校验失败" : "版本元数据不可读"
@@ -100,6 +110,32 @@ public enum CloudRecoveryV3 {
         }
         return results.sorted {
             ($0.latestBackupAt ?? .distantPast) > ($1.latestBackupAt ?? .distantPast)
+        }
+    }
+
+    private static func requirePayloadLocations(
+        _ manifest: SnapshotManifest,
+        reader: CloudRestoreEngine,
+        store: CloudObjectStoreV3
+    ) async throws {
+        var packs = Set<String>()
+        var objects = Set<String>()
+        try await reader.visitRecoveryFiles(manifest) { file in
+            for chunk in file.chunks {
+                try Task.checkCancellation()
+                if let packID = chunk.packID {
+                    guard packs.insert(packID).inserted else { continue }
+                    let state = try await store.packState(packID)
+                    guard state.isDurablyPresent else {
+                        throw CloudObjectStoreV3Error.notConfirmed("数据包 \(packID)：\(state)")
+                    }
+                } else if objects.insert(chunk.objectID).inserted {
+                    let state = try await store.objectState(chunk.objectID)
+                    guard state.isDurablyPresent else {
+                        throw CloudObjectStoreV3Error.notConfirmed("数据块 \(chunk.objectID)：\(state)")
+                    }
+                }
+            }
         }
     }
 

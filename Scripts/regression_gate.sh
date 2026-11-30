@@ -97,14 +97,15 @@ else
   fi
 fi
 
-grep -q "with 0 failures" "$OUTPUT" \
+SUMMARY="$(grep -E '^[[:space:]]*Executed [0-9]+ tests?, with ' "$OUTPUT" | tail -1 || true)"
+[[ "$SUMMARY" =~ Executed[[:space:]][1-9][0-9]*[[:space:]]tests?,[[:space:]]with[[:space:]]([0-9]+[[:space:]]tests?[[:space:]]skipped[[:space:]]and[[:space:]])?0[[:space:]]failures ]] \
   || { echo "regression gate: FAIL (test summary not clean)" >&2; exit 1; }
 
 # --- 3. Presence of required tests -------------------------------------------
 MISSING=()
 while IFS=$'\t' read -r id test required; do
   [ "$required" = "True" ] || continue
-  if ! grep -q "$test" "$OUTPUT"; then
+  if ! grep -Eq "Test Case '.+ $test\]' (passed|skipped)" "$OUTPUT"; then
     MISSING+=("$id($test)")
   fi
 done < <(python3 -c "
@@ -140,6 +141,19 @@ done
 if [ "${#UNEXPECTED[@]}" -gt 0 ]; then
   echo "regression gate: FAIL (required test skipped: ${UNEXPECTED[*]})" >&2
   exit 1
+fi
+
+# Only the transcript collected by this invocation can be release evidence.
+if [ -n "${REGRESSION_OUTPUT_FILE:-}" ] && [ -n "${REGRESSION_REPORT_PATH:-}" ]; then
+  echo "regression gate: FAIL (test fixture cannot produce release evidence)" >&2
+  exit 1
+fi
+if [ -z "${REGRESSION_OUTPUT_FILE:-}" ]; then
+  REPORT_ARGS=()
+  if [ -n "${REGRESSION_REPORT_PATH:-}" ]; then
+    REPORT_ARGS=(--report-json "$REGRESSION_REPORT_PATH")
+  fi
+  python3 "$ROOT/Scripts/check_test_report.py" --repo-root "$ROOT" --live-transcript "$OUTPUT" "${REPORT_ARGS[@]:+${REPORT_ARGS[@]}}"
 fi
 
 # --- 5. Summary --------------------------------------------------------------

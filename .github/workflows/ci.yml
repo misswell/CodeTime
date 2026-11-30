@@ -10,176 +10,58 @@ env:
   KOPIA_PATH: ${{ github.workspace }}/Resources/Kopia/kopia
 
 jobs:
-  build:
-    runs-on: macos-15
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - name: Cache pinned Kopia
-        uses: actions/cache@v4
-        with:
-          path: Resources/Kopia
-          key: kopia-${{ runner.os }}-${{ env.KOPIA_VERSION }}
-      - name: Fetch and verify Kopia
-        run: ./Scripts/fetch_kopia.sh
-      - name: Swift build
-        run: swift build --package-path Packages/CodeTimeKit
-      - name: Install XcodeGen
-        run: brew install xcodegen
-      - name: Generate Xcode project
-        run: xcodegen generate
-      - name: Build app (unsigned Debug)
-        run: |
-          xcodebuild \
-            -project CodeTime.xcodeproj \
-            -scheme CodeTime \
-            -configuration Debug \
-            -derivedDataPath .build/DerivedData \
-            build CODE_SIGNING_ALLOWED=NO
-
-  unit-tests:
-    needs: build
-    runs-on: macos-15
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        with:
-          path: Resources/Kopia
-          key: kopia-${{ runner.os }}-${{ env.KOPIA_VERSION }}
-      - run: ./Scripts/fetch_kopia.sh
-      - name: Unit tests
-        run: ./Scripts/test.sh --filter 'SmokeTests|ExclusionMatcherTests|SQLiteStoreTests|SchemaMigrationTests'
-
-  integration-tests:
-    needs: unit-tests
-    runs-on: macos-15
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        with:
-          path: Resources/Kopia
-          key: kopia-${{ runner.os }}-${{ env.KOPIA_VERSION }}
-      - run: ./Scripts/fetch_kopia.sh
-      - name: Integration tests
-        run: ./Scripts/test.sh --filter 'KopiaEngineIntegrationTests|RepositoryReplicationTests|ServiceEndToEndTests|ProcessRunnerTests'
-
-  cloud-tests:
-    needs: integration-tests
-    runs-on: macos-15
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        with:
-          path: Resources/Kopia
-          key: kopia-${{ runner.os }}-${{ env.KOPIA_VERSION }}
-      - run: ./Scripts/fetch_kopia.sh
-      - name: CloudMirrorStore + GC tests
-        run: ./Scripts/test.sh --filter 'CloudMirrorStoreTests|CloudMirrorRegressionTests'
-
-  recovery-tests:
-    needs: cloud-tests
-    runs-on: macos-15
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        with:
-          path: Resources/Kopia
-          key: kopia-${{ runner.os }}-${{ env.KOPIA_VERSION }}
-      - run: ./Scripts/fetch_kopia.sh
-      - name: Restore + recovery tests
-        run: ./Scripts/test.sh --filter 'RecoveryRegressionTests|SecondRoundRegressionTests'
-
-  concurrency-tests:
-    needs: recovery-tests
-    runs-on: macos-15
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        with:
-          path: Resources/Kopia
-          key: kopia-${{ runner.os }}-${{ env.KOPIA_VERSION }}
-      - run: ./Scripts/fetch_kopia.sh
-      - name: Lease, retry and persistence tests
-        run: ./Scripts/test.sh --filter 'ConcurrencyPersistenceRegressionTests'
-
-  security-tests:
-    needs: concurrency-tests
-    runs-on: macos-15
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        with:
-          path: Resources/Kopia
-          key: kopia-${{ runner.os }}-${{ env.KOPIA_VERSION }}
-      - run: ./Scripts/fetch_kopia.sh
-      - name: Sandbox, bookmark and capacity tests
-        run: ./Scripts/test.sh --filter 'SandboxMigrationRegressionTests'
-
-  release-build:
-    needs: security-tests
-    runs-on: macos-15
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        with:
-          path: Resources/Kopia
-          key: kopia-${{ runner.os }}-${{ env.KOPIA_VERSION }}
-      - run: ./Scripts/fetch_kopia.sh
-      - run: brew install xcodegen
-      - run: xcodegen generate
-      - name: Build app (unsigned Release)
-        run: |
-          xcodebuild \
-            -project CodeTime.xcodeproj \
-            -scheme CodeTime \
-            -configuration Release \
-            -derivedDataPath .build/ReleaseDerived \
-            build CODE_SIGNING_ALLOWED=NO
-
-  entitlements:
-    needs: release-build
-    runs-on: macos-15
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        with:
-          path: Resources/Kopia
-          key: kopia-${{ runner.os }}-${{ env.KOPIA_VERSION }}
-      - run: ./Scripts/fetch_kopia.sh
-      - name: Validate entitlements and LaunchAgent
-        run: ./Scripts/validate_entitlements.sh
-      - name: Lint plists
-        run: plutil -lint Apps/CodeTime/Info.plist Resources/LaunchAgents/com.codetime.agent.plist
-
   regression-gate:
-    needs: entitlements
+    name: Build and all regression checks
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
-          # CT-127: the report's commit-ancestor check needs real history;
-          # a shallow checkout would fail every merge-base verification.
           fetch-depth: 0
       - uses: actions/cache@v4
         with:
           path: Resources/Kopia
           key: kopia-${{ runner.os }}-${{ env.KOPIA_VERSION }}
-      - run: ./Scripts/fetch_kopia.sh
-      - name: Full suite + index-driven regression gate
+      - name: Fetch and verify Kopia
+        run: ./Scripts/fetch_kopia.sh
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Build
+        run: |
+          swift build --package-path Packages/CodeTimeKit
+          xcodegen generate
+          xcodebuild -project CodeTime.xcodeproj -scheme CodeTime -configuration Debug \
+            -derivedDataPath .build/DerivedData build CODE_SIGNING_ALLOWED=NO
+      - name: Unit tests
+        run: ./Scripts/test.sh --filter 'SmokeTests|ExclusionMatcherTests|SQLiteStoreTests|SchemaMigrationTests'
+      - name: Integration tests
+        run: ./Scripts/test.sh --filter 'KopiaEngineIntegrationTests|RepositoryReplicationTests|ServiceEndToEndTests|ProcessRunnerTests'
+      - name: CloudMirrorStore and GC tests
+        run: ./Scripts/test.sh --filter 'CloudMirrorStoreTests|CloudMirrorRegressionTests'
+      - name: Restore and recovery tests
+        run: ./Scripts/test.sh --filter 'RecoveryRegressionTests|SecondRoundRegressionTests'
+      - name: Concurrency and persistence tests
+        run: ./Scripts/test.sh --filter 'ConcurrencyPersistenceRegressionTests'
+      - name: Sandbox and security tests
+        run: ./Scripts/test.sh --filter 'SandboxMigrationRegressionTests'
+      - name: Release build
+        run: |
+          xcodebuild -project CodeTime.xcodeproj -scheme CodeTime -configuration Release \
+            -derivedDataPath .build/ReleaseDerived build CODE_SIGNING_ALLOWED=NO
+      - name: Validate entitlements and LaunchAgent
+        run: |
+          ./Scripts/validate_entitlements.sh
+          plutil -lint Apps/CodeTime/Info.plist Resources/LaunchAgents/com.codetime.agent.plist
+      - name: Full suite and indexed regression gate
         env:
-          # CT-114: index-driven gate must run the real suite, including the
-          # 100k-file scale preview (CT-036) and the SIGKILL crash matrix (CT-098).
-          # CT-138: the million-file STRESS test stays opt-in
-          # (CODETIME_STRESS_TESTS=1, night runs) — it alone exceeds this job's
-          # timeout and starves the macOS runner queue.
           CODETIME_SCALE_TESTS: "1"
+          REGRESSION_REPORT_PATH: ${{ runner.temp }}/codetime-regression.json
         run: ./Scripts/regression_gate.sh
+      - name: Archive commit-bound test evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: codetime-regression-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/codetime-regression.json
+            ${{ runner.temp }}/codetime-regression.log
+          if-no-files-found: error

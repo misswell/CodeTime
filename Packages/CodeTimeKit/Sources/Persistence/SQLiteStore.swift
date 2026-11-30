@@ -1681,7 +1681,21 @@ public actor SQLiteStore {
         return try Self.query(db, sql, params)
     }
 
+    func forEachRow(_ sql: String, _ params: [SQLValue], _ visit: ([SQLValue]) throws -> Void) throws {
+        guard let db else { throw PersistenceError.statementFailed("database closed") }
+        try Self.forEachRow(db, sql, params, visit)
+    }
+
     private static func query(_ db: OpaquePointer, _ sql: String, _ params: [SQLValue]) throws -> [[SQLValue]] {
+        var result: [[SQLValue]] = []
+        try forEachRow(db, sql, params) { result.append($0) }
+        return result
+    }
+
+    private static func forEachRow(
+        _ db: OpaquePointer, _ sql: String, _ params: [SQLValue],
+        _ visit: ([SQLValue]) throws -> Void
+    ) throws {
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
             throw PersistenceError.statementFailed(String(cString: sqlite3_errmsg(db)))
@@ -1706,7 +1720,6 @@ public actor SQLiteStore {
             }
         }
 
-        var result: [[SQLValue]] = []
         while true {
             let step = sqlite3_step(statement)
             if step == SQLITE_DONE { break }
@@ -1740,9 +1753,8 @@ public actor SQLiteStore {
                     row.append(.null)
                 }
             }
-            result.append(row)
+            try visit(row)
         }
-        return result
     }
 }
 

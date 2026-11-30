@@ -1,6 +1,8 @@
 import Foundation
+import Darwin
 import Security
 import SharedModels
+import CloudMirrorStore
 
 /// CT-129: one place that answers "can this build actually back up to iCloud, and
 /// why not?". The UI never guesses from a toggle: every state has an actionable
@@ -20,7 +22,7 @@ public struct CloudSetupStatus: Sendable, Equatable {
         case containerUnavailable
         /// Container exists but the backup directory is not writable.
         case notWritable
-        /// Everything works; `storageRoot` is ready to receive objects.
+        /// Container setup passed. Upload confirmation is tracked separately.
         case ready
 
         public var isReady: Bool { self == .ready }
@@ -41,6 +43,12 @@ public struct CloudSetupStatus: Sendable, Equatable {
         }
     }
 
+    public enum UploadCheck: Sendable, Equatable {
+        case notChecked
+        case confirmed
+        case failed(String)
+    }
+
     public var state: State
     /// Short user-facing line ("iCloud 已就绪" / "请先登录 Apple 账户" …).
     public var title: String
@@ -53,6 +61,7 @@ public struct CloudSetupStatus: Sendable, Equatable {
     /// Checks that already passed, in order, so the wizard can show a checklist
     /// instead of one opaque status line (goal §3.1 检测项目).
     public var passedChecks: [String]
+    public var uploadCheck: UploadCheck = .notChecked
 
     public init(
         state: State,
@@ -185,8 +194,8 @@ public enum CloudSetupService {
             guard provision else {
                 return CloudSetupStatus(
                     state: .ready,
-                    title: "iCloud 已就绪",
-                    detail: "备份会保存到 iCloud Drive / CodeTime。",
+                    title: "iCloud 容器可访问",
+                    detail: "已找到 iCloud Drive / CodeTime。",
                     containerURL: container,
                     storageRoot: storageRoot,
                     passedChecks: passed
@@ -200,9 +209,9 @@ public enum CloudSetupService {
                     ".codetime-setup-\(UUID().uuidString.prefix(8)).txt"
                 )
                 let payload = Data("codetime-icloud-probe".utf8)
+                defer { try? fileManager.removeItem(at: probeURL) }
                 try payload.write(to: probeURL, options: .atomic)
                 let readBack = try Data(contentsOf: probeURL)
-                try? fileManager.removeItem(at: probeURL)
                 guard readBack == payload else {
                     throw CocoaError(.fileReadCorruptFile)
                 }
@@ -219,12 +228,43 @@ public enum CloudSetupService {
             passed.append("备份目录可读写")
             return CloudSetupStatus(
                 state: .ready,
-                title: "iCloud 已就绪",
-                detail: "备份会保存到 iCloud Drive / CodeTime，并自动同步与校验。",
+                title: "iCloud 目录可读写",
+                detail: "本地读写检查通过。可用上传检测确认 iCloud 同步。",
                 containerURL: container,
                 storageRoot: storageRoot,
                 passedChecks: passed
             )
         }.value
     }
+
+    /// Runs only on an explicit diagnostics action. Use the app container's
+    /// Documents folder so a user-selected project is never the write target.
+    public static func checkUpload(
+        _ setup: CloudSetupStatus,
+        access: any CloudFileAccess = ICloudCoordinatedFileAccess(),
+        tracker: (any CloudUploadTracking)? = nil
+    ) async -> CloudSetupStatus {
+        guard setup.isReady, let container = setup.containerURL else { return setup }
+        let documents = container.appendingPathComponent("Documents", isDirectory: true)
+        let temporary = documents.appendingPathComponent("CodeTime-UploadProbe-\(UUID().uuidString)")
+        var status = setup
+        do {
+            var payload = Data(count: 2 * 1024 * 1024)
+            payload.withUnsafeMutableBytes { (buffer: UnsafeMutableRawBufferPointer) in
+                if let base = buffer.baseAddress { arc4random_buf(base, buffer.count) }
+            }
+            try await access.writeAtomically(payload, to: temporary)
+            try await (tracker ?? UbiquitousUploadTracker(containerURL: documents))
+                .waitForUpload(temporary, timeout: 30)
+            status.uploadCheck = .confirmed
+            status.detail = "iCloud 已确认上传 2 MiB 测试文件。"
+            status.passedChecks.append("上传获 iCloud 确认")
+        } catch {
+            status.uploadCheck = .failed(error.localizedDescription)
+            status.detail = "iCloud 上传检测失败：\(error.localizedDescription)"
+        }
+        try? await access.remove(temporary)
+        return status
+    }
+
 }

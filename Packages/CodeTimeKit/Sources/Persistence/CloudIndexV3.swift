@@ -47,14 +47,15 @@ extension SQLiteStore {
     }
 
     public func fileIndex(projectID: UUID) throws -> [FileNode] {
-        let rows = try query(
+        var files: [FileNode] = []
+        try forEachRow(
             "SELECT payload FROM v3_file_index WHERE project_id = ? ORDER BY relative_path",
             [.text(projectID.uuidString)]
-        )
-        return try rows.compactMap { row in
-            guard case .blob(let data) = row[0] else { return nil }
-            return try decode(FileNode.self, from: data)
+        ) { row in
+            guard case .blob(let data) = row[0] else { return }
+            files.append(try decode(FileNode.self, from: data))
         }
+        return files
     }
 
     public func fileNode(projectID: UUID, path: String) throws -> FileNode? {

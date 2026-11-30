@@ -242,6 +242,13 @@ private struct CloudSettingsView: View {
                         Spacer()
                     }
 
+                    if model.cloudSetup.uploadCheck != .notChecked {
+                        Text(model.cloudSetup.detail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
                     if !model.settings.iCloudEnabled {
                         HStack(spacing: 8) {
                             Button("启用 iCloud 备份") {
@@ -253,10 +260,11 @@ private struct CloudSettingsView: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .disabled(isWorking || !model.cloudSetup.isReady)
-                            Button("重新检测") {
-                                Task { await model.refreshCloudSetup() }
+                            Button("检测 iCloud 上传") {
+                                Task { await model.refreshCloudSetup(verifyUpload: true) }
                             }
                             .buttonStyle(.bordered)
+                            .disabled(model.cloudSetup.isChecking)
                             if model.cloudSetup.requiresSystemSettings {
                                 Button("打开系统设置") { model.openICloudSystemSettings() }
                                     .buttonStyle(.bordered)
@@ -275,10 +283,11 @@ private struct CloudSettingsView: View {
                                 Task { await model.retryCloudSyncNow() }
                             }
                             .buttonStyle(.bordered)
-                            Button("重新检测") {
-                                Task { await model.refreshCloudSetup() }
+                            Button("检测 iCloud 上传") {
+                                Task { await model.refreshCloudSetup(verifyUpload: true) }
                             }
                             .buttonStyle(.bordered)
+                            .disabled(model.cloudSetup.isChecking)
                             if !model.cloudSetup.isReady, model.cloudSetup.requiresSystemSettings {
                                 Button("打开系统设置") { model.openICloudSystemSettings() }
                                     .buttonStyle(.bordered)

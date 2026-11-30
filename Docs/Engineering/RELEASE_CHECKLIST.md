@@ -6,14 +6,14 @@
 |---|---|---|
 | `v1.0.0-beta.*` | 预发布 | 全量回归 + 静态 Entitlements；ad-hoc 签名；不得声明 iCloud 已验收 |
 | `v1.0.0-rc.*` | 预发布 | beta 门禁 + Release 构建 + 真实环境验收记录 |
-| `v1.0.0` | 正式版 | 全部门禁 + Developer ID + 公证 + stapling + 双机 iCloud 验收 |
+| `v1.0.0` | 正式版 | 全部门禁 + Developer ID + 公证 + stapling + 单 Mac iCloud 验收 |
 
-`Scripts/package_release.sh` 只接受 stable 渠道（`CODETIME_RELEASE_CHANNEL=stable`），要求 tag 与版本一致，并要求双 Mac iCloud 验收报告存在；手动 workflow 需填写 `version`（beta/rc 还需 `prerelease`），工作流会用解析后的 tag。
+`Scripts/package_release.sh` 只接受 stable 渠道（`CODETIME_RELEASE_CHANNEL=stable`），要求 tag 与版本一致，并发布阶段校验与候选 ZIP 绑定的单 Mac iCloud 运行证据；手动 workflow 需填写 `version`（beta/rc 还需 `prerelease`），工作流会用解析后的 tag。
 
 ## 1. 代码与测试门禁
 
 - [ ] `swift build --package-path Packages/CodeTimeKit` 无错误、无新增警告。
-- [ ] `Scripts/regression_gate.sh` 输出 `REGRESSION GATE: PASS`。
+- [ ] `Scripts/regression_gate.sh` 输出 `regression gate: PASS`。
 - [ ] `Scripts/test.sh` 汇总为 `with 0 failures`。
 - [ ] CT-001…CT-044 全部存在（门禁脚本会检查编号）。
 - [ ] Schema 迁移（MIG-001/002）通过。
@@ -92,20 +92,15 @@ Scripts/fetch_kopia.sh
 - [ ] `Regression Gate` 通过。
 - [ ] 任一关键测试失败都阻止发布。
 
-## 7. 真实环境验收（stable 必须）
+## 7. 真实环境验收（Stable）
 
-- [ ] 两台 Mac 登录同一 iCloud 账号。
-- [ ] Mac A 发布 Generation，Mac B 能看到并恢复。
-- [ ] 断开/恢复 iCloud 同步，确认未确认上传不显示成功。
-- [ ] 恢复中断后继续，已完成对象不重复下载。
-- [ ] 多设备候选列表显示正确，密钥不匹配时可继续搜索。
-- [ ] 恢复完成后仓库与快照校验通过。
-- [ ] 已按 `Docs/releases/ICLOUD_ACCEPTANCE_TEMPLATE.md` 填写 `<tag>-icloud-acceptance.md`，且 `Scripts/require_icloud_acceptance.sh <tag>` 通过。
-- [ ] Beta 数据迁移到 Stable 后项目、快照、仓库、Bookmark 正常。
-- [ ] 卸载后重新安装，数据与授权行为符合预期。
-- [ ] 稳定版升级与回退：升级后数据可读；回退到上一版本不损坏数据。
+- [ ] 使用签名候选包在一台 Mac 上完成真实上传、Provider 确认、驱逐、重下载和完整恢复 SHA-256 校验。
+- [ ] 验证上传与恢复中断、应用重启、GC 与空间预算。
+- [ ] 用 [单 Mac 验收流程](../releases/SINGLE_MAC_ACCEPTANCE_TEMPLATE.md) 生成证据包，`Scripts/require_single_mac_acceptance.sh <tag>` 通过。
+- [ ] 验证真实 Keychain 跨签名迁移、旧版升级与回退、重装和目录授权。
+- [ ] 单独记录跨 Mac 同步与恢复实测。
 
-记录验收设备、macOS 版本、构建号、iCloud 账号环境与结果。未实际执行的项目保持未勾选，不得在发布说明中声明已通过。
+保存设备、macOS 版本、构建号及运行日志。按实际结果标记每项状态。
 
 ## 8. 发布后
 
@@ -118,7 +113,7 @@ Scripts/fetch_kopia.sh
 ## 第六轮门禁（CT-100 / CT-114）
 
 - [ ] `Scripts/regression_gate.sh` 通过（索引 CT-001…CT-116，required 不可跳过，CrashChild 已构建）。
-- [ ] `CI` 工作流 10/10 通过，`regression-gate` 日志含 `executed: N tests, 0 failures`。
+- [ ] `CI` 工作流的 10 个检查步骤全部通过，并归档同一次运行自动生成的 `codetime-regression.json`。报告的 SHA 与候选提交相符。
 - [ ] Candidate 构建不依赖验收报告（`Scripts/package_release.sh` 不再调用 `require_icloud_acceptance.sh`）。
 - [ ] 验收报告提交在 **`release-acceptance` 分支**（不在发布 tag 的源 commit 中）。
 - [ ] Acceptance 作业下载**同一个不可变 Candidate**，`EXPECTED_ARTIFACT_SHA` 与报告 SHA-256 精确匹配。

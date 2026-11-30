@@ -222,11 +222,11 @@ public struct CloudRestoreEngine: Sendable {
         return manifest
     }
 
-    /// Verifies an already authenticated manifest without writing a destination
-    /// or trusting the local chunk cache.
-    public func verifyRecoveryTree(_ manifest: SnapshotManifest) async throws {
-        let verifier = RemoteIntegrityVerifier(masterKey: masterKey, source: source, keyVersion: manifest.keyVersion)
-
+    /// Walk the authenticated directory tree without reading payload objects.
+    public func visitRecoveryFiles(
+        _ manifest: SnapshotManifest,
+        visit: (FileNode) async throws -> Void
+    ) async throws {
         func walk(nodeID: String, path: String) async throws {
             try Task.checkCancellation()
             let node = try await source.readNode(nodeID)
@@ -235,26 +235,33 @@ public struct CloudRestoreEngine: Sendable {
             }
             for file in node.files where file.kind == .file {
                 try Task.checkCancellation()
-                var hash = SHA256()
-                var size: Int64 = 0
-                for chunk in file.chunks {
-                    try Task.checkCancellation()
-                    let data = try await verifier.verifiedChunk(chunk)
-                    hash.update(data: data)
-                    size += Int64(data.count)
-                }
-                let digest = CanonicalHashing.hexBytes(hash.finalize())
-                guard size == file.size, file.contentHash == nil || file.contentHash == digest else {
-                    throw CloudRestoreError.fileHashMismatch(path: file.path)
-                }
+                try await visit(file)
             }
             for child in node.directories {
                 let childPath = path.isEmpty ? child.name : "\(path)/\(child.name)"
                 try await walk(nodeID: child.nodeID, path: childPath)
             }
         }
-
         try await walk(nodeID: manifest.rootNodeID, path: "")
+    }
+
+    /// Verify every file from the store without writing a destination.
+    public func verifyRecoveryTree(_ manifest: SnapshotManifest) async throws {
+        let verifier = RemoteIntegrityVerifier(masterKey: masterKey, source: source, keyVersion: manifest.keyVersion)
+        try await visitRecoveryFiles(manifest) { file in
+            var hash = SHA256()
+            var size: Int64 = 0
+            for chunk in file.chunks {
+                try Task.checkCancellation()
+                let data = try await verifier.verifiedChunk(chunk)
+                hash.update(data: data)
+                size += Int64(data.count)
+            }
+            let digest = CanonicalHashing.hexBytes(hash.finalize())
+            guard size == file.size, file.contentHash == nil || file.contentHash == digest else {
+                throw CloudRestoreError.fileHashMismatch(path: file.path)
+            }
+        }
     }
 
     // MARK: - Restore

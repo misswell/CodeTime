@@ -260,8 +260,8 @@ struct OnboardingView: View {
                         .fixedSize(horizontal: false, vertical: true)
 
                     HStack(spacing: 8) {
-                        Button("重新检测") {
-                            Task { await model.refreshCloudSetup() }
+                        Button("检测 iCloud 上传") {
+                            Task { await model.refreshCloudSetup(verifyUpload: true) }
                         }
                         .controlSize(.small)
                         if status.requiresSystemSettings {
@@ -685,6 +685,7 @@ struct CloudRecoverySheet: View {
     @State private var storageRoot: URL?
     @State private var knownICloudRoot = false
     @State private var scanTask: Task<Void, Never>?
+    @State private var isVerifying = false
     @State private var isDetecting = false
     @State private var detectMessage = ""
     @State private var didAutoDetect = false
@@ -725,9 +726,11 @@ struct CloudRecoverySheet: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("取消") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                    .disabled(isRestoring || isScanning || isDetecting)
+                Button(isScanning ? "停止" : "取消") {
+                    if isScanning { scanTask?.cancel() } else { dismiss() }
+                }
+                .keyboardShortcut(.cancelAction)
+                .disabled(isRestoring || isDetecting)
             }
 
             CTCard {
@@ -774,7 +777,7 @@ struct CloudRecoverySheet: View {
                     TextField("CT1-XXXXX-XXXXX-…", text: $key)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 12, design: .monospaced))
-                        .disabled(isRestoring)
+                        .disabled(isRestoring || isScanning)
                     Text("云端优先备份恢复到独立目录。旧版备份会先重建 Kopia 仓库。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -810,7 +813,7 @@ struct CloudRecoverySheet: View {
             HStack {
                 if isScanning {
                     ProgressView().controlSize(.small)
-                    Text("正在读取云端版本清单…")
+                    Text(isVerifying ? "正在校验数据…" : "正在读取云端版本清单…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -820,6 +823,10 @@ struct CloudRecoverySheet: View {
                         .buttonStyle(.borderedProminent)
                         .disabled(!canScan)
                 } else {
+                    if let candidate = selectedV3Candidate, candidate.verification != .unreadable {
+                        Button("完整性检查") { verify(candidate) }
+                            .disabled(isRestoring || isScanning || isDetecting)
+                    }
                     Button(restoreAttempts > 0 ? "重试恢复（续传已验证对象）" : "恢复所选备份") {
                         restore()
                     }
@@ -860,7 +867,7 @@ struct CloudRecoverySheet: View {
                 if isScanning {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text("正在下载并校验各项目最近的已提交版本…")
+                        Text(isVerifying ? "正在下载并校验所选版本…" : "正在校验目录树和数据引用…")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -1007,7 +1014,7 @@ struct CloudRecoverySheet: View {
             .contentShape(RoundedRectangle(cornerRadius: 8))
         }
         .buttonStyle(.plain)
-        .disabled(isRestoring || !candidate.restorable)
+        .disabled(isRestoring || isScanning || candidate.verification == .unreadable)
         .opacity(candidate.restorable ? 1 : 0.65)
     }
 
@@ -1068,7 +1075,7 @@ struct CloudRecoverySheet: View {
     private func autoDetectStorage() async {
         isDetecting = true
         defer { isDetecting = false }
-        let status = await CloudSetupService.detect()
+        let status = await CloudSetupService.detect(provision: false)
         if status.isReady, let root = status.storageRoot {
             if storageRoot != root || !knownICloudRoot {
                 resetCandidates()
@@ -1087,7 +1094,7 @@ struct CloudRecoverySheet: View {
         panel.canChooseFiles = false
         panel.canCreateDirectories = false
         panel.prompt = "选择 CodeTime 目录"
-        panel.message = "选择 iCloud Drive 中的 CodeTime 文件夹"
+        panel.message = "选择 iCloud Drive 或本地镜像中的 CodeTime 文件夹"
         if panel.runModal() == .OK {
             storageRoot = panel.url
             knownICloudRoot = false
@@ -1119,13 +1126,15 @@ struct CloudRecoverySheet: View {
         errorMessage = nil
         Task {
             do {
-                _ = try await model.recoverV3Project(
-                    candidate: candidate,
-                    storageRoot: storageRoot,
-                    recoveryKey: key,
-                    destination: destination,
-                    knownICloudRoot: knownICloudRoot
-                )
+                try await withRestoreAccess([storageRoot, parent]) {
+                    _ = try await model.recoverV3Project(
+                        candidate: candidate,
+                        storageRoot: storageRoot,
+                        recoveryKey: key,
+                        destination: destination,
+                        knownICloudRoot: knownICloudRoot
+                    )
+                }
                 isRestoring = false
                 dismiss()
             } catch {
@@ -1143,9 +1152,11 @@ struct CloudRecoverySheet: View {
         scanTask = Task {
             defer { isScanning = false }
             do {
-                let candidates = try await model.loadRecoveryCandidates(
-                    storageRoot: storageRoot, recoveryKey: key, knownICloudRoot: knownICloudRoot
-                )
+                let candidates = try await withRestoreAccess([storageRoot]) {
+                    try await model.loadRecoveryCandidates(
+                        storageRoot: storageRoot, recoveryKey: key, knownICloudRoot: knownICloudRoot
+                    )
+                }
                 try Task.checkCancellation()
                 selectedCandidateID = candidates.first(where: { $0.isRestorable })?.id
                 if selectedCandidateID == nil {
@@ -1153,6 +1164,31 @@ struct CloudRecoverySheet: View {
                 }
             } catch where Task.isCancelled {
                 hasScanned = false
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func verify(_ candidate: V3RecoveryProject) {
+        guard canScan, let storageRoot else { return }
+        isScanning = true
+        isVerifying = true
+        errorMessage = nil
+        scanTask = Task {
+            defer {
+                isScanning = false
+                isVerifying = false
+            }
+            do {
+                try await withRestoreAccess([storageRoot]) {
+                    try await model.verifyV3RecoveryCandidate(
+                        candidate, storageRoot: storageRoot, recoveryKey: key,
+                        knownICloudRoot: knownICloudRoot
+                    )
+                }
+            } catch where Task.isCancelled {
+                return
             } catch {
                 errorMessage = error.localizedDescription
             }
@@ -1171,16 +1207,13 @@ struct CloudRecoverySheet: View {
         errorMessage = nil
         Task {
             do {
-                if model.secretRecoveryMode {
-                    try await model.installSecretsFromCloud(
-                        storageRoot: storageRoot,
-                        recoveryKey: key
-                    )
-                    isRestoring = false
-                    dismiss()
-                    return
+                try await withRestoreAccess([storageRoot]) {
+                    if model.secretRecoveryMode {
+                        try await model.installSecretsFromCloud(storageRoot: storageRoot, recoveryKey: key)
+                    } else {
+                        _ = try await model.recoverFromCloud(candidate: candidate, storageRoot: storageRoot, recoveryKey: key)
+                    }
                 }
-                _ = try await model.recoverFromCloud(candidate: candidate, storageRoot: storageRoot, recoveryKey: key)
                 isRestoring = false
                 dismiss()
             } catch {
