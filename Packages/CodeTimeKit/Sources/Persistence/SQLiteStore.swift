@@ -383,12 +383,12 @@ public actor SQLiteStore {
                 """)
             }
         }
-        if version <= 5 {
-            // Retire the unused per-snapshot index without changing the logical
-            // schema version: file-index readers load the payload and key by path.
-            try transaction(db) {
-                try exec(db, "DROP INDEX IF EXISTS idx_v3_file_snapshot;")
-            }
+        // Existing backups can hold a write lock while another process opens
+        // the database. Only take a write lock when the legacy index is present.
+        if version <= 5, try scalarInt(db, """
+            SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_v3_file_snapshot';
+            """) > 0 {
+            try exec(db, "DROP INDEX IF EXISTS idx_v3_file_snapshot;")
         }
     }
 

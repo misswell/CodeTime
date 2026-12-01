@@ -85,6 +85,13 @@ final class CloudIndexV3Tests: XCTestCase {
         XCTAssertTrue(retiredIndexes.isEmpty)
     }
 
+    func testOpeningCurrentFileIndexDoesNotRequireWriteLock() async throws {
+        try await store.exec("BEGIN IMMEDIATE;")
+        let reader = try SQLiteStore(path: directory.appendingPathComponent("codetime.sqlite").path)
+        await reader.close()
+        try await store.exec("ROLLBACK;")
+    }
+
     func testCT152_ChunkIndexAnswersWhatIsAlreadyKnown() async throws {
         let chunks = [
             ChunkRecordV3(objectID: "obj-1", plaintextSize: 100, storedSize: 80, keyVersion: 1),
