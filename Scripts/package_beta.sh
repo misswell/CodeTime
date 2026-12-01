@@ -134,15 +134,27 @@ rm -f "$DIST/$NAME.zip" "$DIST/$NAME.zip.sha256" "$DIST/$NAME.dmg"
 COPYFILE_DISABLE=1 ditto -c -k --norsrc --noextattr --keepParent "$STAGE/CodeTime.app" "$DIST/$NAME.zip"
 (cd "$DIST" && shasum -a 256 "$NAME.zip" > "$NAME.zip.sha256")
 
-# DMG for drag-and-drop install, verified by mount check (AgentSpace pattern).
-# No -quiet here: a silent hdiutil failure is undiagnosable on CI.
-hdiutil create -volname "CodeTime ${VERSION} ${PRERELEASE_ID}" \
-  -srcfolder "$STAGE/CodeTime.app" -ov -format UDZO "$DIST/$NAME.dmg"
+create_beta_dmg() {
+  local app_kib image_kib
+  # APFS can report fewer allocated blocks than the bundle needs when copied.
+  # Allow room for the copied files and HFS+ metadata, including the large Kopia binary.
+  app_kib="$(/usr/bin/du -skA "$STAGE/CodeTime.app" | awk '{print $1}')"
+  image_kib=$((app_kib + app_kib / 4 + 64 * 1024))
+  hdiutil create -size "${image_kib}k" -fs HFS+ \
+    -volname "CodeTime ${VERSION} ${PRERELEASE_ID}" \
+    -srcfolder "$STAGE/CodeTime.app" -ov -format UDZO "$DIST/$NAME.dmg"
+}
+
+# DMG for drag-and-drop install, verified by a read-only mount.
+create_beta_dmg
 hdiutil verify "$DIST/$NAME.dmg"
 MOUNT_CHECK="$(mktemp -d /tmp/codetime-dmg.XXXXXX)"
-if diskutil image attach --readOnly --mountOptions nobrowse --mountPoint "$MOUNT_CHECK" "$DIST/$NAME.dmg" >/dev/null 2>&1; then
+if diskutil image attach --readOnly --mountOptions nobrowse --mountPoint "$MOUNT_CHECK" "$DIST/$NAME.dmg"; then
   [ -d "$MOUNT_CHECK/CodeTime.app" ] || { echo "DMG does not contain CodeTime.app" >&2; hdiutil detach "$MOUNT_CHECK" -quiet || true; exit 1; }
-  codesign --verify --strict "$MOUNT_CHECK/CodeTime.app"
+  if ! codesign --verify --deep --strict "$MOUNT_CHECK/CodeTime.app"; then
+    hdiutil detach "$MOUNT_CHECK" -quiet || true
+    exit 1
+  fi
   hdiutil detach "$MOUNT_CHECK" -quiet
   echo "  ok  DMG contains a signature-valid CodeTime.app"
 else
@@ -171,8 +183,7 @@ if [ -n "$DEVID" ]; then
     xcrun stapler validate "$STAGE/CodeTime.app"
     echo "==> re-building DMG from stapled app and notarizing it"
     rm -f "$DIST/$NAME.dmg"
-    hdiutil create -quiet -volname "CodeTime ${VERSION} ${PRERELEASE_ID}" \
-      -srcfolder "$STAGE/CodeTime.app" -ov -format UDZO "$DIST/$NAME.dmg"
+    create_beta_dmg
     hdiutil verify -quiet "$DIST/$NAME.dmg"
     xcrun notarytool submit "$DIST/$NAME.dmg" "${NOTARY_ARGS[@]}" --team-id "$NOTARY_TEAM" --wait
     xcrun stapler staple "$DIST/$NAME.dmg"
@@ -187,4 +198,4 @@ echo "artifact: $DIST/$NAME.dmg"
 echo "sha256:   $(cat "$DIST/$NAME.zip.sha256")"
 echo "tag:      $TAG"
 echo "verify:"
-unzip -l "$DIST/$NAME.zip" | head -12
+unzip -l "$DIST/$NAME.zip" | sed -n '1,12p'
