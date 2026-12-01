@@ -63,6 +63,28 @@ final class CloudIndexV3Tests: XCTestCase {
         XCTAssertNil(missing)
     }
 
+    func testFileIndexUpgradeRetainsLegacyPayloads() async throws {
+        let expected = node("legacy.txt", size: 16, hash: "legacy-hash")
+        try await store.replaceFileIndex(projectID: projectID, files: [expected], snapshotID: "legacy-snap")
+        try await store.upsert(
+            "UPDATE v3_file_index SET file_identity = ?, file_hash = ? WHERE project_id = ?",
+            [.text("legacy-hash"), .text("legacy-hash"), .text(projectID.uuidString)]
+        )
+        try await store.exec("""
+            CREATE INDEX idx_v3_file_snapshot ON v3_file_index(project_id, last_snapshot_id);
+            PRAGMA user_version=5;
+            """)
+        await store.close()
+        store = try SQLiteStore(path: directory.appendingPathComponent("codetime.sqlite").path)
+
+        let upgraded = try await store.fileIndex(projectID: projectID)
+        XCTAssertEqual(upgraded, [expected])
+        let retiredIndexes = try await store.query(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_v3_file_snapshot'", []
+        )
+        XCTAssertTrue(retiredIndexes.isEmpty)
+    }
+
     func testCT152_ChunkIndexAnswersWhatIsAlreadyKnown() async throws {
         let chunks = [
             ChunkRecordV3(objectID: "obj-1", plaintextSize: 100, storedSize: 80, keyVersion: 1),

@@ -6,7 +6,7 @@
 
 | 项目 | 原因 | 如何执行 |
 |---|---|---|
-| 单 Mac + iCloud Drive（Stable 门禁） | 当前环境的 provider 上传返回 4355，且缺匹配的 iCloud 开发描述文件 | 用候选包执行 [单 Mac 验收流程](../releases/SINGLE_MAC_ACCEPTANCE_TEMPLATE.md) |
+| 单 Mac + iCloud Drive（Stable 门禁） | 已签名的 BetaICloud 可以访问容器，Provider 上传返回 4355 | 用候选包执行 [单 Mac 验收流程](../releases/SINGLE_MAC_ACCEPTANCE_TEMPLATE.md) |
 | 真实双 Mac 同步与恢复 | 需要第二台 Mac 和同一 iCloud 账号 | 使用 [双 Mac 验收模板](../releases/ICLOUD_ACCEPTANCE_TEMPLATE.md) 独立记录 |
 | 10 万文件排除预览（CT-036） | 默认门禁关闭，避免 CI 资源消耗 | `CODETIME_SCALE_TESTS=1 Scripts/test.sh --filter testCT036` |
 | 100 万文件扫描上限（CT-037） | 创建 100 万文件耗时且占用大量 inode | `CODETIME_STRESS_TESTS=1 Scripts/test.sh --filter testCT037`（建议独立卷；CT-138 起与常规 scale 开关分离） |
@@ -33,9 +33,9 @@ CT-045…CT-057、CT-058…CT-116、CT-117…CT-128、CT-129…CT-146、CT-147�
 - **规模验收部分执行**：全随机 10 GiB 单文件、稀疏 100 GiB 单文件与 10 万小文件已真实执行，
   结果见 `V3_ACCEPTANCE_REPORT.md` §2.2；全随机 100 GB（需约 190 GB 空闲）与 1000 个
   历史版本仍未执行（磁盘空间不足）。
-- **真实 iCloud 被环境阻塞**。2026-11-30 的 2 MiB iCloud Drive 探测再次返回
-  `NSCocoaErrorDomain 4355`，本次签名构建缺少带 CodeTime iCloud 容器的开发描述文件。
-  单 Mac 签名候选包的往返验收未执行。
+- **真实 iCloud 被环境阻塞**。2026-11-30 的 2 MiB 探测返回 `NSCocoaErrorDomain 4355`。
+  2026-12-01 已用匹配的 Apple Development 描述文件签名 BetaICloud。应用取得账户 token 并定位容器，
+  Provider 上传自检仍返回 4355。单 Mac 签名候选包的驱逐、重下载和恢复 SHA-256 尚未验收。
 - **v3 GC 宽限期未真实验证**：两阶段逻辑由注入时钟测试；30 天真实等待与真实 iCloud 枚举完整性未执行。
 - **v3 本地副本驱逐**：`ICloudEvictionManager` 在本地镜像上会跳过非 ubiquitous 文件；真实 iCloud 上的释放结果与
   “等待释放”提示未验收。

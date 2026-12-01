@@ -1,0 +1,36 @@
+name: v3 performance
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 2 * * 0'
+
+permissions:
+  contents: read
+
+jobs:
+  million-files:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build release benchmark
+        run: swift build --package-path Packages/CodeTimeKit -c release --product V3Acceptance
+      - name: Check one million files on a local mirror
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/v3-performance.log"
+          work="$(mktemp -d "$RUNNER_TEMP/codetime-v3.XXXXXX")"
+          trap 'rm -rf "$work"' EXIT
+          printf 'commit=%s\nrun=%s\nattempt=%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$log"
+          binary_dir="$(swift build --package-path Packages/CodeTimeKit -c release --show-bin-path)"
+          "$binary_dir/V3Acceptance" perf "$work" small 1000000 1024 2>&1 | tee -a "$log"
+          python3 Scripts/check_v3_performance.py "$log" 2>&1 | tee -a "$log"
+      - name: Archive benchmark result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: codetime-v3-performance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/v3-performance.log
+          if-no-files-found: ignore

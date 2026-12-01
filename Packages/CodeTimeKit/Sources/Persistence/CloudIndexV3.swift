@@ -21,22 +21,22 @@ extension SQLiteStore {
         try transaction {
             try upsert("DELETE FROM v3_file_index WHERE project_id = ?", [.text(projectKey)])
             for node in files where node.kind != .directory {
+                // File identity and content hash are already in the payload.
+                // Keep the legacy nullable columns for older clients' inserts.
                 let payload = try encode(node)
                 try upsert(
                     """
                     INSERT INTO v3_file_index
-                        (project_id, relative_path, file_identity, size, modified_at, changed_at,
-                         file_hash, last_scanned_at, last_snapshot_id, payload)
-                    VALUES (?,?,?,?,?,?,?,?,?,?)
+                        (project_id, relative_path, size, modified_at, changed_at,
+                         last_scanned_at, last_snapshot_id, payload)
+                    VALUES (?,?,?,?,?,?,?,?)
                     """,
                     [
                         .text(projectKey),
                         .text(node.path),
-                        .text(node.contentHash ?? ""),
                         .int(Int64(node.size)),
                         node.modifiedAt.map { .double($0.timeIntervalSince1970) } ?? .null,
                         .double(date.timeIntervalSince1970),
-                        node.contentHash.map { .text($0) } ?? .null,
                         .double(date.timeIntervalSince1970),
                         .text(snapshotID),
                         .blob(payload),

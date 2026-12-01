@@ -67,26 +67,46 @@ public struct MerkleTreeBuilder: Sendable {
         return buildInPlace(files: &copy, directoryMetadata: directoryMetadata)
     }
 
-    /// In-place variant used by the backup engine: sorting and consuming the
-    /// scanner output directly avoids a second full array of `ScannedFile`
-    /// values while the tree is being constructed. The input array is empty on
-    /// return; callers must not use it afterwards.
+    /// Consumes scan records. The input array is empty on return.
     public func buildInPlace(
         files: inout [ScannedFile],
         directoryMetadata: [String: DirectoryMetadata] = [:]
     ) -> BuiltTree {
-        // Deterministic order and one node per path. Sorting in place is the
-        // single largest memory saving for 100k+ file projects.
-        files.sort { $0.path < $1.path }
+        var fileNodes = files.map { scanned in
+            FileNode(
+                path: scanned.path,
+                kind: scanned.kind,
+                size: scanned.size,
+                modifiedAt: scanned.modifiedAt,
+                mode: scanned.mode,
+                linkTarget: scanned.linkTarget,
+                contentHash: scanned.contentHash,
+                chunks: scanned.chunks,
+                identity: scanned.identity
+            )
+        }
+        files.removeAll(keepingCapacity: false)
+        return buildInPlace(fileNodes: &fileNodes, directoryMetadata: directoryMetadata)
+    }
+
+    /// Chunking already produces file nodes. Reuse that buffer for the sorted
+    /// leaves instead of converting the entire project back to scan records.
+    func buildInPlace(
+        fileNodes: inout [FileNode],
+        directoryMetadata: [String: DirectoryMetadata]
+    ) -> BuiltTree {
+        // Deterministic order and one node per path.
+        fileNodes.sort { $0.path < $1.path }
 
         // Leaf nodes first.
         var fileNodesByParent: [String: [FileNode]] = [:]
-        var allFiles: [FileNode] = []
         var childDirectories: [String: Set<String>] = [:]
         var allDirectoryPaths: Set<String> = [""]
         var previousPath: String?
+        var leafCount = 0
 
-        for scanned in files {
+        for offset in fileNodes.indices {
+            let scanned = fileNodes[offset]
             guard !scanned.path.isEmpty else { continue }
             // One node per path; if a caller passes duplicates, keep the first.
             if scanned.path == previousPath { continue }
@@ -108,24 +128,13 @@ public struct MerkleTreeBuilder: Sendable {
             }
 
             if scanned.kind != .directory {
-                let node = FileNode(
-                    path: scanned.path,
-                    kind: scanned.kind,
-                    size: scanned.size,
-                    modifiedAt: scanned.modifiedAt,
-                    mode: scanned.mode,
-                    linkTarget: scanned.linkTarget,
-                    contentHash: scanned.contentHash,
-                    chunks: scanned.chunks,
-                    identity: scanned.identity
-                ).withComputedID()
+                let node = scanned.withComputedID()
                 fileNodesByParent[parent, default: []].append(node)
-                allFiles.append(node)
+                fileNodes[leafCount] = node
+                leafCount += 1
             }
         }
-        // The tree nodes own their chunk arrays; the scanner values are no longer
-        // needed while directories are assembled.
-        files.removeAll(keepingCapacity: false)
+        fileNodes.removeSubrange(leafCount...)
 
         for path in allDirectoryPaths where path != "" {
             childDirectories[Self.parentPath(of: path), default: []].insert(Self.lastComponent(of: path))
@@ -167,7 +176,9 @@ public struct MerkleTreeBuilder: Sendable {
         let directories = ordered
             .filter { !$0.isEmpty }
             .compactMap { built[$0] }
-        return BuiltTree(root: root, directories: directories, files: allFiles)
+        let result = BuiltTree(root: root, directories: directories, files: fileNodes)
+        fileNodes.removeAll(keepingCapacity: false)
+        return result
     }
 
     static func parentPath(of path: String) -> String {

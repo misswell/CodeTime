@@ -95,8 +95,8 @@ public actor SQLiteStore {
     // MARK: - Migration
 
     /// Migrations run on the raw handle before the actor is fully initialized, so
-    /// every helper here is static. Each step is additive and re-runnable: a crash
-    /// between `ALTER TABLE` statements must not wedge the next launch.
+    /// every helper here is static. Each step records its version in the same
+    /// transaction so an interrupted migration can be retried.
     private static func migrate(_ db: OpaquePointer) throws {
         let version = try scalarInt(db, "PRAGMA user_version;")
         if version < 1 {
@@ -276,8 +276,6 @@ public actor SQLiteStore {
                     payload BLOB NOT NULL,
                     PRIMARY KEY(project_id, relative_path)
                 );
-                CREATE INDEX IF NOT EXISTS idx_v3_file_snapshot ON v3_file_index(project_id, last_snapshot_id);
-
                 CREATE TABLE IF NOT EXISTS v3_chunk_index (
                     object_id TEXT PRIMARY KEY,
                     plaintext_size INTEGER NOT NULL,
@@ -383,6 +381,13 @@ public actor SQLiteStore {
                 CREATE INDEX IF NOT EXISTS idx_v3_reuse_verified_at ON v3_reuse_verifications(verified_at);
                 PRAGMA user_version=5;
                 """)
+            }
+        }
+        if version < 6 {
+            // The current file index is keyed by project and path. No reader
+            // uses the secondary per-snapshot index; let SQLite reuse its pages.
+            try transaction(db) {
+                try exec(db, "DROP INDEX IF EXISTS idx_v3_file_snapshot; PRAGMA user_version=6;")
             }
         }
     }

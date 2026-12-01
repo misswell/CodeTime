@@ -189,11 +189,17 @@ public struct CloudFirstBackupEngine: Sendable {
             )
         }
 
-        var previousByPath: [String: FileNode]
-        do {
-            let previousFiles = try await index.fileNodes(projectID: projectID)
-            previousByPath = Dictionary(previousFiles.lazy.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+        var previousFiles = try await index.fileNodes(projectID: projectID)
+        // The previous index and live scan must use the same path ordering.
+        // SQLite's default collation and Swift's Unicode ordering can differ.
+        previousFiles.sort { $0.path < $1.path }
+        var uniqueCount = 0
+        for offset in previousFiles.indices {
+            if uniqueCount > 0, previousFiles[uniqueCount - 1].path == previousFiles[offset].path { continue }
+            if offset != uniqueCount { previousFiles[uniqueCount] = previousFiles[offset] }
+            uniqueCount += 1
         }
+        previousFiles.removeSubrange(uniqueCount...)
         let parent = try await index
             .snapshotRecords(projectID: projectID, limit: 20)
             .first { $0.isCommitted }
@@ -208,7 +214,7 @@ public struct CloudFirstBackupEngine: Sendable {
 
         let encoder = ObjectEncoder(masterKey: masterKey)
         var knownChunks = try await index.knownChunks(
-            Array(previousByPath.values.lazy.flatMap { $0.chunks.lazy.map(\.objectID) })
+            Array(previousFiles.lazy.flatMap { $0.chunks.lazy.map(\.objectID) })
         )
         // A local SQLite row is not proof that the cloud object still exists.
         // Probe remote metadata before seeding the registry or reusing a file
@@ -233,34 +239,37 @@ public struct CloudFirstBackupEngine: Sendable {
         let now = clock()
         let forceFullRead = options.verifyUnchangedContentDaily
             && parent.map { !Calendar.current.isDate($0.createdAt, inSameDayAs: now) } == true
-        var pending: [ScannedEntry] = []
-        var reused: [FileNode] = []
-        var seen = Set<String>()
-        for entry in scan.entries where entry.kind != .directory {
-            seen.insert(entry.path)
-            if !forceFullRead,
-               let previous = previousByPath[entry.path],
+        var pending: [Int] = []
+        var produced: [FileNode] = []
+        var previousOffset = 0
+        var lastMatched: FileNode?
+        for offset in scan.entries.indices where scan.entries[offset].kind != .directory {
+            let entry = scan.entries[offset]
+            while previousOffset < previousFiles.count, previousFiles[previousOffset].path < entry.path {
+                report.filesRemoved += 1
+                previousOffset += 1
+            }
+
+            if previousOffset < previousFiles.count, previousFiles[previousOffset].path == entry.path {
+                lastMatched = previousFiles[previousOffset]
+                previousOffset += 1
+            }
+            if let previous = lastMatched, previous.path == entry.path, !forceFullRead,
                Self.looksUnchanged(entry: entry, previous: previous),
                previous.chunks.allSatisfy({ remoteReadyIDs.contains($0.objectID) }) {
-                reused.append(previous)
+                produced.append(previous)
                 report.filesReused += 1
             } else {
-                pending.append(entry)
+                pending.append(offset)
             }
         }
-        report.filesRemoved = previousByPath.keys.filter { !seen.contains($0) }.count
+        report.filesRemoved += previousFiles.count - previousOffset
         report.filesChanged = pending.count
-        // The reuse decision is complete. Release the previous index and path map
-        // before chunking: holding a second copy of every FileNode through the
-        // upload phase is what makes large projects exceed the memory budget.
-        previousByPath.removeAll(keepingCapacity: false)
+        previousFiles.removeAll(keepingCapacity: false)
         remoteReadyIDs.removeAll(keepingCapacity: false)
-        seen.removeAll(keepingCapacity: false)
 
         if isCancelled() { throw CloudFirstEngineError.cancelled }
 
-        var produced = reused
-        reused.removeAll(keepingCapacity: false)
         if !pending.isEmpty {
             produced.reserveCapacity(produced.count + pending.count)
             try await withThrowingTaskGroup(of: (FileNode, FileOutcome).self) { group in
@@ -273,7 +282,7 @@ public struct CloudFirstBackupEngine: Sendable {
                     // to settle before the snapshot is abandoned.
                     guard !isCancelled() else { return }
                     guard nextOffset < pending.count else { return }
-                    let entry = pending[nextOffset]
+                    let entry = scan.entries[pending[nextOffset]]
                     nextOffset += 1
                     group.addTask { [packBuffer] in
                         try await self.buildFileNode(
@@ -327,57 +336,24 @@ public struct CloudFirstBackupEngine: Sendable {
         packBuffer = nil
         await registry.discardFinishedRun()
 
-        // Structural entries (empty directories) must survive a restore. Build
-        // the ScannedFile array in place and release the FileNode array so the
-        // two full representations do not coexist longer than necessary.
-        var scannedFiles: [ScannedFile] = []
-        scannedFiles.reserveCapacity(scan.entries.count)
-        for node in produced {
-            scannedFiles.append(
-                ScannedFile(
-                    path: node.path,
-                    kind: node.kind,
-                    size: node.size,
-                    modifiedAt: node.modifiedAt,
-                    mode: node.mode,
-                    linkTarget: node.linkTarget,
-                    contentHash: node.contentHash,
-                    chunks: node.chunks,
-                    identity: node.identity
-                )
-            )
-        }
-        produced.removeAll(keepingCapacity: false)
-        for entry in scan.entries where entry.kind == .directory {
-            scannedFiles.append(
-                ScannedFile(
-                    path: entry.path,
-                    kind: .directory,
-                    size: 0,
-                    modifiedAt: entry.modifiedAt,
-                    mode: entry.mode
-                )
-            )
-        }
-
+        // Structural entries (including empty directories) must survive a restore.
         var directoryMetadata: [String: DirectoryMetadata] = [:]
         for entry in scan.entries where entry.kind == .directory {
+            produced.append(FileNode(path: entry.path, kind: .directory, size: 0))
             directoryMetadata[entry.path] = DirectoryMetadata(
                 path: entry.path, mode: entry.mode, modifiedAt: entry.modifiedAt
             )
         }
+        scan.entries.removeAll(keepingCapacity: false)
         // From here on the run publishes metadata. A cancelled run must leave the
         // version invisible: uploaded objects stay reusable, but no nodes,
         // manifest or commit marker are published.
         if isCancelled() { throw CloudFirstEngineError.cancelled }
         let tree = MerkleTreeBuilder().buildInPlace(
-            files: &scannedFiles,
+            fileNodes: &produced,
             directoryMetadata: directoryMetadata
         )
-        // The scanner entries are no longer needed once the tree owns the
-        // metadata; drop them before node/manifest publication.
         directoryMetadata.removeAll(keepingCapacity: false)
-        scan.entries.removeAll(keepingCapacity: false)
 
         // Nodes are content addressed: unchanged subtrees upload nothing.
         var nodesUploaded = 0
