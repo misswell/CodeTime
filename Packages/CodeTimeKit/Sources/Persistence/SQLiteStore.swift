@@ -383,11 +383,11 @@ public actor SQLiteStore {
                 """)
             }
         }
-        if version < 6 {
-            // The current file index is keyed by project and path. No reader
-            // uses the secondary per-snapshot index; let SQLite reuse its pages.
+        if version <= 5 {
+            // Retire the unused per-snapshot index without changing the logical
+            // schema version: file-index readers load the payload and key by path.
             try transaction(db) {
-                try exec(db, "DROP INDEX IF EXISTS idx_v3_file_snapshot; PRAGMA user_version=6;")
+                try exec(db, "DROP INDEX IF EXISTS idx_v3_file_snapshot;")
             }
         }
     }
