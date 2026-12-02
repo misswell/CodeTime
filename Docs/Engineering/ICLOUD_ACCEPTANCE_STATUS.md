@@ -1,13 +1,22 @@
 # 真实 iCloud 验收状态
 
-最近一次实测为 2026-12-02。**开发签名已验证，单 Mac 上传受阻。**
+最近一次实测为 2026-12-02 22:50。**开发签名已验证，单 Mac 上传受阻。**
 
 | 单 Mac 检查 | 最新实测 |
 |---|---|
 | BetaICloud 开发签名 | 使用匹配的 Apple Development 描述文件，App 包含 `iCloud.com.codetime.app` 与 `CloudDocuments` 权限 |
 | 账户与容器 | `ubiquityIdentityToken=true`，容器路径可解析 |
-| Provider 上传 | `--icloud-selftest` 返回 `NSCocoaErrorDomain 4355`，探针已清理 |
+| Provider 上传 | 22:10 和 22:45 两次复测（含 `icloud-container-environment=Development` 构建）均在首次状态轮询返回 `NSCocoaErrorDomain 4355`；1 KiB、256 KiB、1 MiB、2 MiB 探针结果相同，探针已清理 |
 | 驱逐、重新下载与恢复 SHA-256 | 等待上传确认，未执行候选包往返验收 |
+
+## 2026-12-02 22:10–22:50 复测
+
+- 原签名包：2 MiB 探针在首次 `ubiquitousItemUploadingError` 读取时即为 `NSCocoaErrorDomain 4355`，未进入上传等待。
+- 在隔离源码副本中加入 `com.apple.developer.icloud-container-environment=Development` 后重新签名，`codesign --verify --deep --strict` 通过，但 2 MiB 探针仍为 4355，排除环境键缺失。
+- 用同一签名包分别写入 1 KiB、256 KiB、1 MiB、2 MiB，四种大小全部在首次轮询返回 4355，排除文件大小或上传限流。
+- `brctl status`/`brctl dump iCloud.com.codetime.app` 显示 CloudDocs 已 caught-up（最后同步 20:42），可用配额 1,665,958,728,875 B，无待上传项，`uploadError`/`syncUpError` 均为 none。系统 iCloud Drive 正常，失败发生在第三方 App ubiquity 容器的上传受理阶段。
+- 结论：本地代码、签名、容器路径和账户令牌均已验证；剩余阻塞只能由账户持有人处理，不能通过修改代码绕过。
+- 原始日志：`TestArtifacts/stage3-icloud-selftest-retry-20261202T2210.log`、`TestArtifacts/stage3-icloud-selftest-dev-env-20261202T2245.log`、`TestArtifacts/icloud-selftest-size-sweep-20261202T2255.log`。
 
 Beta 6 和 Stable 按[单 Mac 验收模板](../releases/SINGLE_MAC_ACCEPTANCE_TEMPLATE.md)验证实际签名候选包。跨 Mac 验收单独记录，可在单 Mac 闭环后执行。本地镜像测试作为独立结果归档。 [开发签名与探测记录](KNOWN_LIMITATIONS.md)
 
@@ -70,7 +79,7 @@ Scripts/icloud_preflight.sh
 
 1. 修复本机 iCloud 账户状态（系统设置 → Apple ID → iCloud Drive），
    确认 iCloud Drive 已开启、没有待接受条款/账户警告；必要时退出并重新登录
-   iCloud。该操作需要密码/2FA，只能由用户完成。
+   iCloud。由账户持有人直接在系统设置中完成认证。
 2. 验证签名 App：
    ```bash
    .build/DerivedData/Build/Products/BetaICloud/CodeTime.app/Contents/MacOS/CodeTime --icloud-selftest

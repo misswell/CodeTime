@@ -201,7 +201,14 @@ public struct CloudRestoreEngine: Sendable {
         guard let commit = try await source.readCommit(projectID: projectID, snapshotID: snapshotID) else {
             throw CloudRestoreError.commitMissing(snapshotID)
         }
-        let payload = try await source.readManifestPayload(projectID: projectID, snapshotID: snapshotID)
+        guard commit.projectID == projectID, commit.snapshotID == snapshotID else {
+            throw CloudRestoreError.manifestCorrupt
+        }
+        return try await loadManifest(for: commit)
+    }
+
+    func loadManifest(for commit: SnapshotCommit) async throws -> SnapshotManifest {
+        let payload = try await source.readManifestPayload(projectID: commit.projectID, snapshotID: commit.snapshotID)
         guard CanonicalHashing.sha256Hex(payload) == commit.manifestPayloadHash else {
             throw CloudRestoreError.manifestHashMismatch
         }
@@ -210,7 +217,7 @@ public struct CloudRestoreEngine: Sendable {
             plaintext = try CryptoBox.open(
                 payload,
                 masterKey: masterKey,
-                context: Self.manifestContext(projectID: projectID, snapshotID: snapshotID)
+                context: Self.manifestContext(projectID: commit.projectID, snapshotID: commit.snapshotID)
             )
         } catch {
             throw CloudRestoreError.manifestCorrupt
@@ -225,6 +232,7 @@ public struct CloudRestoreEngine: Sendable {
     /// Walk the authenticated directory tree without reading payload objects.
     public func visitRecoveryFiles(
         _ manifest: SnapshotManifest,
+        includeSymbolicLinks: Bool = false,
         visit: (FileNode) async throws -> Void
     ) async throws {
         func walk(nodeID: String, path: String) async throws {
@@ -233,7 +241,7 @@ public struct CloudRestoreEngine: Sendable {
             guard node.path == path, node.nodeID == nodeID, node.computedNodeID == nodeID else {
                 throw CloudRestoreError.invalidPath("节点校验失败：\(path)（\(nodeID)）")
             }
-            for file in node.files where file.kind == .file {
+            for file in node.files where file.kind == .file || (includeSymbolicLinks && file.kind == .symlink) {
                 try Task.checkCancellation()
                 try await visit(file)
             }

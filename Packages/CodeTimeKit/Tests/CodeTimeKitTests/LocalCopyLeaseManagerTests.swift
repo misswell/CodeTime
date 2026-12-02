@@ -120,6 +120,9 @@ final class LocalCopyLeaseManagerTests: XCTestCase {
             private let lock = NSLock()
             func isUploaded(_ url: URL) async -> Bool { true }
             func isUbiquitous(_ url: URL) async -> Bool { true }
+            func downloadState(_ url: URL) async -> CloudItemState {
+                snapshot().contains(url) ? .notDownloaded : .current
+            }
             func evict(_ url: URL) async throws {
                 lock.lock(); evicted.append(url); lock.unlock()
             }

@@ -10,6 +10,7 @@ public enum CloudFirstEngineError: Error, Sendable, Equatable {
     case uploadFailed(path: String, detail: String)
     case spoolFull(pendingBytes: Int64, limitBytes: Int64)
     case referenceNotDurable(objectID: String, detail: String)
+    case directoryMetadataLimit(path: String, entries: Int, bytes: Int64)
     case cancelled
 
     public var diagnosticCode: String {
@@ -19,6 +20,7 @@ public enum CloudFirstEngineError: Error, Sendable, Equatable {
         case .uploadFailed: return "ICLOUD_UPLOAD_FAILED"
         case .spoolFull: return "ICLOUD_UPLOAD_TIMEOUT"
         case .referenceNotDurable: return "ICLOUD_UPLOAD_FAILED"
+        case .directoryMetadataLimit: return "V3_DIRECTORY_METADATA_LIMIT"
         case .cancelled: return "ICLOUD_UPLOAD_TIMEOUT"
         }
     }
@@ -40,6 +42,7 @@ public struct BackupRunOptions: Sendable {
     /// performance heuristic, never a guarantee; this is the periodic full
     /// content verification §7.2 requires.
     public var verifyUnchangedContentDaily: Bool
+    public var phaseObserver: (@Sendable (BackupPhaseSample) -> Void)?
 
     public init(
         chunker: ChunkerConfig = .default,
@@ -47,7 +50,8 @@ public struct BackupRunOptions: Sendable {
         maxReadAttempts: Int = 3,
         allowIncompleteScan: Bool = false,
         packObjectsUpTo: Int? = 128 * 1024,
-        verifyUnchangedContentDaily: Bool = true
+        verifyUnchangedContentDaily: Bool = true,
+        phaseObserver: (@Sendable (BackupPhaseSample) -> Void)? = nil
     ) {
         self.chunker = chunker
         self.uploadConcurrency = max(1, uploadConcurrency)
@@ -55,9 +59,20 @@ public struct BackupRunOptions: Sendable {
         self.allowIncompleteScan = allowIncompleteScan
         self.packObjectsUpTo = packObjectsUpTo
         self.verifyUnchangedContentDaily = verifyUnchangedContentDaily
+        self.phaseObserver = phaseObserver
     }
 
     public static let `default` = BackupRunOptions()
+}
+
+public struct BackupPhaseSample: Sendable {
+    public enum Phase: String, Sendable {
+        case scan, reusePreflight, upload, merkle, verifyReferences, commitMarker, localIndex
+    }
+
+    public let phase: Phase
+    public let temporaryIndexBytes: Int64
+    public let peakPackPayloadBytes: Int
 }
 
 public struct BackupRunReport: Sendable, Equatable {
@@ -189,6 +204,7 @@ public struct CloudFirstBackupEngine: Sendable {
                 paths: Array(scan.permissionErrors.prefix(20))
             )
         }
+        options.phaseObserver?(BackupPhaseSample(phase: .scan, temporaryIndexBytes: staging.diskBytes, peakPackPayloadBytes: 0))
 
         let parent = try await index
             .snapshotRecords(projectID: projectID, limit: 20)
@@ -227,6 +243,10 @@ public struct CloudFirstBackupEngine: Sendable {
             let chunks = try await index.knownChunks(ids)
             let readyIDs = try await verifiedRemoteObjectIDs(in: chunks, staging: staging)
             try await registry.seedConfirmed(chunks, readyIDs: readyIDs)
+        }
+        let observer = options.phaseObserver
+        if let observer {
+            observer(BackupPhaseSample(phase: .reusePreflight, temporaryIndexBytes: staging.diskBytes + (await registry.diskBytes), peakPackPayloadBytes: 0))
         }
         var packBuffer = options.packObjectsUpTo.map {
             PackBuffer(
@@ -341,8 +361,16 @@ public struct CloudFirstBackupEngine: Sendable {
             }
         }
 
+        let packPeak = observer == nil ? 0 : (await packBuffer?.peakPayloadBytes ?? 0)
         packBuffer = nil
         await registry.discardFinishedRun()
+        let registryBytes = observer == nil ? 0 : (await registry.diskBytes)
+        func observe(_ phase: BackupPhaseSample.Phase) {
+            observer?(BackupPhaseSample(
+                phase: phase, temporaryIndexBytes: staging.diskBytes + registryBytes, peakPackPayloadBytes: packPeak
+            ))
+        }
+        observe(.upload)
 
         // Build and publish one directory at a time. Its parents need only the
         // resulting directory entry, which stays in the run's scratch database.
@@ -352,6 +380,7 @@ public struct CloudFirstBackupEngine: Sendable {
         while let directory = try staging.nextDirectory(after: cursor) {
             if isCancelled() { throw CloudFirstEngineError.cancelled }
             cursor = directory
+            try staging.checkDirectoryBudget(directory)
             var files = try staging.files(in: directory)
             let packLocations = try await registry.newPackLocations(for: files)
             for index in files.indices {
@@ -376,12 +405,14 @@ public struct CloudFirstBackupEngine: Sendable {
                 report.totalBytes = node.totalBytes
             }
         }
+        observe(.merkle)
 
         // Final barrier before publishing metadata: every chunk the tree will
         // reference must be durably present and, where the production sink
         // supports it, content-validated. A deletion/corruption between upload
         // and commit must not produce an unrecoverable snapshot.
         try await assertAllReferencesDurable(staging, isCancelled: isCancelled)
+        observe(.verifyReferences)
 
         if isCancelled() { throw CloudFirstEngineError.cancelled }
         let manifest = SnapshotManifest(
@@ -443,22 +474,25 @@ public struct CloudFirstBackupEngine: Sendable {
             formatVersion: CloudFormatV3.version
         )
         try await sink.putCommit(commit)
+        observe(.commitMarker)
         record.commitState = .committed
-        try await index.upsertSnapshot(record)
-
-        // Index the committed tree. A crash here costs a rescan, never a false
-        // "backed up", because the commit is already the source of truth.
-        if let index = index as? any StagedSnapshotIndex {
-            try await index.importCommittedIndex(
-                projectID: projectID, snapshotID: snapshotID, from: staging.databaseURL
-            )
-        } else {
-            try await index.replaceFileIndex(projectID: projectID, files: staging.filesForSmallIndex(), snapshotID: snapshotID)
-            try await index.upsertChunks(staging.chunksForSmallIndex())
-        }
-
         report.committed = true
         report.manifestPayloadHash = manifestHash
+        // The remote commit is already durable. An SQLite failure must leave
+        // the pre-commit row intact for reconciliation, without retrying the
+        // entire backup or reporting a remote failure to the caller.
+        do {
+            if let index = index as? any StagedSnapshotIndex {
+                try await index.importCommittedIndex(record, from: staging.databaseURL)
+            } else {
+                try await index.replaceFileIndex(projectID: projectID, files: staging.filesForSmallIndex(), snapshotID: snapshotID)
+                try await index.upsertChunks(staging.chunksForSmallIndex())
+                try await index.upsertSnapshot(record)
+            }
+        } catch {
+            report.notes.append("远端快照已提交，本地索引待恢复：\(error.localizedDescription)")
+        }
+        observe(.localIndex)
         if !scan.isComplete {
             report.notes.append("扫描不完整（allowIncompleteScan）：部分文件未纳入本快照")
         }
@@ -626,10 +660,12 @@ public struct CloudFirstBackupEngine: Sendable {
                         // Small objects go into an immutable pack. The reference is
                         // a placeholder until finalize() confirms the pack; the
                         // pack buffer deduplicates the same object ID across files.
-                        let staged = try await packBuffer.append(
-                            objectID: objectID,
-                            payload: encoded.payload
-                        )
+                        let staged: Bool
+                        do {
+                            staged = try await packBuffer.append(objectID: objectID, payload: encoded.payload)
+                        } catch {
+                            throw Self.uploadFailure(error, path: entry.path)
+                        }
                         if staged {
                             outcome.bytesUploaded += Int64(encoded.storedSize)
                             outcome.objectsUploaded += 1
@@ -683,8 +719,9 @@ public struct CloudFirstBackupEngine: Sendable {
                                 )
                             )
                         } catch {
-                            await registry.fail(objectID, error: error)
-                            throw error
+                            let failure = Self.uploadFailure(error, path: entry.path)
+                            await registry.fail(objectID, error: failure)
+                            throw failure
                         }
                     }
                 }
@@ -747,6 +784,13 @@ public struct CloudFirstBackupEngine: Sendable {
         default:
             return .uploadFailed(path: "spool", detail: "\(error)")
         }
+    }
+
+    private static func uploadFailure(_ error: Error, path: String) -> CloudFirstEngineError {
+        if error is CancellationError { return .cancelled }
+        if let error = error as? CloudFirstEngineError { return error }
+        if let error = error as? UploadQueueError { return mapUploadError(error) }
+        return .uploadFailed(path: path, detail: String(describing: error))
     }
 
     private func assertAllReferencesDurable(

@@ -38,7 +38,7 @@ public struct UbiquitousUploadTracker: CloudUploadTracking {
                 throw CloudStoreError.cloudContainerMismatch(url.path)
             }
             if let uploadError = values.ubiquitousItemUploadingError {
-                throw CloudStoreError.uploadIncomplete("\(url.lastPathComponent)：\(uploadError.localizedDescription)")
+                throw CloudStoreError.uploadIncomplete("\(url.lastPathComponent)：\(providerErrorDetail(uploadError))")
             }
             if values.ubiquitousItemIsUploaded == true {
                 // Re-confirm after a short interval so a transient "uploaded"
@@ -46,10 +46,10 @@ public struct UbiquitousUploadTracker: CloudUploadTracking {
                 if let first = confirmedAt, Date().timeIntervalSince(first) >= 0.2 {
                     try Task.checkCancellation()
                     let again = try Self.values(of: url)
+                    if let uploadError = again.ubiquitousItemUploadingError {
+                        throw CloudStoreError.uploadIncomplete("\(url.lastPathComponent)：\(providerErrorDetail(uploadError))")
+                    }
                     guard again.isUbiquitousItem == true, again.ubiquitousItemIsUploaded == true else {
-                        if let uploadError = again.ubiquitousItemUploadingError {
-                            throw CloudStoreError.uploadIncomplete("\(url.lastPathComponent)：\(uploadError.localizedDescription)")
-                        }
                         confirmedAt = nil
                         try await Task.sleep(nanoseconds: 200_000_000)
                         continue
@@ -85,6 +85,13 @@ public struct UbiquitousUploadTracker: CloudUploadTracking {
             throw CloudStoreError.metadataUnavailable("\(url.lastPathComponent)：\(error.localizedDescription)")
         }
     }
+}
+
+func providerErrorDetail(_ error: Error) -> String {
+    let value = error as NSError
+    let detail = "\(value.domain) \(value.code)：\(value.localizedDescription)"
+    guard let underlying = value.userInfo[NSUnderlyingErrorKey] as? NSError else { return detail }
+    return detail + "（\(underlying.domain) \(underlying.code)：\(underlying.localizedDescription)）"
 }
 
 // MARK: - iCloud file state

@@ -46,6 +46,10 @@ if [ -n "$DEVID" ]; then
 else
   echo "==> no Developer ID identity; ad-hoc build（未公证）"
 fi
+if [ "${CODETIME_REQUIRE_NOTARIZATION:-0}" = "1" ] && [ -z "$DEVID" ]; then
+  echo "Beta 候选必须使用 Developer ID 签名并公证" >&2
+  exit 1
+fi
 
 # CT-140: a beta package that can actually exercise iCloud. The Beta config ships
 # EMPTY entitlements on purpose (ad-hoc builds must not claim iCloud), so real
@@ -61,11 +65,10 @@ if [ "${CODETIME_BETA_ICLOUD:-0}" = "1" ]; then
     echo "  先运行 Scripts/setup_apple_provisioning.sh 并把描述文件安装到本机。" >&2
     exit 1
   fi
-  # The entitlement switch lives in the BetaICloud configuration: passing
-  # CODE_SIGN_ENTITLEMENTS on the command line would also apply to the SwiftPM
-  # package targets and break the build.
+  # BetaICloud resolves this custom setting only on the app target. Global
+  # entitlements or provisioning settings would also affect SwiftPM targets.
   SIGN_OVERRIDE+=(
-    PROVISIONING_PROFILE_SPECIFIER="$PROVISIONING_PROFILE_SPECIFIER"
+    CODETIME_PROVISIONING_PROFILE="$PROVISIONING_PROFILE_SPECIFIER"
   )
   SIGNED_NOTE="$SIGNED_NOTE · iCloud 已启用（验收构建）"
   STORAGE_NOTE="本候选包启用了 App Sandbox 和 iCloud 容器权限。真实上传及恢复结果见候选包验收报告。"
@@ -134,7 +137,7 @@ README
 rm -f "$DIST/$NAME.zip" "$DIST/$NAME.zip.sha256" "$DIST/$NAME.dmg"
 create_beta_zip() {
   rm -f "$DIST/$NAME.zip"
-  COPYFILE_DISABLE=1 ditto -c -k --norsrc --noextattr --keepParent "$STAGE/CodeTime.app" "$DIST/$NAME.zip"
+  ditto -c -k --keepParent "$STAGE/CodeTime.app" "$DIST/$NAME.zip"
   (cd "$DIST" && shasum -a 256 "$NAME.zip" > "$NAME.zip.sha256")
 }
 
@@ -172,6 +175,8 @@ rmdir "$MOUNT_CHECK" 2>/dev/null || true
 # Notarize + staple when Developer ID signed; notarytool credential must be
 # configured (keychain profile codetime-notary or APPLE_ID/NOTARY_PASSWORD).
 if [ -n "$DEVID" ]; then
+  # Do not include notary credentials in diagnostic traces.
+  { set +x; } 2>/dev/null
   NOTARY_ARGS=()
   NOTARY_PROFILE="${NOTARY_PROFILE:-codetime-notary}"
   if xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null 2>&1; then
@@ -179,6 +184,10 @@ if [ -n "$DEVID" ]; then
   elif [ -n "${APPLE_ID:-}" ] && [ -n "${NOTARY_PASSWORD:-}" ]; then
     NOTARY_ARGS=(--apple-id "$APPLE_ID" --password "$NOTARY_PASSWORD")
   else
+    if [ "${CODETIME_REQUIRE_NOTARIZATION:-0}" = "1" ]; then
+      echo "Beta 候选缺少公证凭据，无法生成候选安装包" >&2
+      exit 1
+    fi
     echo "未找到公证凭据，跳过公证（产物为 Developer ID 签名但未公证）" >&2
   fi
   if [ ${#NOTARY_ARGS[@]} -gt 0 ]; then
@@ -192,6 +201,8 @@ if [ -n "$DEVID" ]; then
     rm -f "$DIST/$NAME.dmg"
     create_beta_dmg
     hdiutil verify -quiet "$DIST/$NAME.dmg"
+    codesign --force --sign "$DEVID" --timestamp "$DIST/$NAME.dmg"
+    codesign --verify --strict "$DIST/$NAME.dmg"
     xcrun notarytool submit "$DIST/$NAME.dmg" "${NOTARY_ARGS[@]}" --team-id "$NOTARY_TEAM" --wait
     xcrun stapler staple "$DIST/$NAME.dmg"
     xcrun stapler validate "$DIST/$NAME.dmg"

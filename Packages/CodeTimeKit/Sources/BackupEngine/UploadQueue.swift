@@ -171,6 +171,7 @@ public actor UploadQueue: CloudObjectSink {
     private var verificationReads = 0
     private var verificationHits = 0
     private var spoolBytes: Int64?
+    public private(set) var peakSpoolPayloadBytes: Int64 = 0
 
     public init(
         base: CloudObjectSink,
@@ -525,6 +526,7 @@ public actor UploadQueue: CloudObjectSink {
                 throw UploadQueueError.spoolWriteFailed(error.localizedDescription)
             }
             spoolBytes = projected
+            peakSpoolPayloadBytes = max(peakSpoolPayloadBytes, projected)
         }
         try await index.enqueueUploads([
             PendingUploadV3(

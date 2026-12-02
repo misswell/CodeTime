@@ -39,7 +39,7 @@ let package = Package(
         // a test harness, not a product.
         .executableTarget(
             name: "CodeTimeCrashChild",
-            dependencies: ["CodeTimeCore", "SharedModels", "BackupEngine", "CodeTimeSecurity"]
+            dependencies: ["CodeTimeCore", "SharedModels", "BackupEngine", "CodeTimeSecurity", "Persistence", "CloudMirrorStore"]
         ),
         // §16.H/§17 acceptance harness: real-iCloud round trip and large-dataset
         // performance measurements. Not part of the product or the regression gate.

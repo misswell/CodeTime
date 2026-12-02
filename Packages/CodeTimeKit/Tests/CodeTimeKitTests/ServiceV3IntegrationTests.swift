@@ -4,6 +4,7 @@ import Foundation
 @testable import SharedModels
 @testable import CodeTimeSecurity
 @testable import BackupEngine
+@testable import Persistence
 
 /// CT-161: the service actually drives the cloud-first engine.
 ///
@@ -56,6 +57,38 @@ final class ServiceV3IntegrationTests: XCTestCase {
         let project = try await service.addProject(url: projectRoot, name: "v3")
         _ = settings
         return (project, mirror)
+    }
+
+    func testConfirmedCommitRepairsFailedSQLiteImportAtStartup() async throws {
+        let (project, _) = try await configureV3()
+        let link = URL(fileURLWithPath: project.rootPath).appendingPathComponent("readme-link")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "README.md")
+        try await service.database.exec("""
+            CREATE TEMP TRIGGER fail_file_index BEFORE INSERT ON v3_file_index
+            BEGIN SELECT RAISE(ABORT, 'injected index write failure'); END;
+            """)
+
+        let outcome = try await service.createSnapshot(projectID: project.id, trigger: .manual)
+        XCTAssertEqual(outcome.snapshot.cloudState, .synced)
+        let store = try await service.currentV3Store()
+        let published = try await store.commits(projectID: project.id)
+        XCTAssertEqual(published.map(\.snapshotID), [outcome.snapshot.id])
+        let unfinished = try await service.database.pendingCommitIndexRecords(after: "")
+        XCTAssertEqual(unfinished.map(\.snapshotID), [outcome.snapshot.id])
+        let failedImport = try await service.database.fileIndex(projectID: project.id)
+        XCTAssertTrue(failedImport.isEmpty)
+        try await service.database.exec("DROP TRIGGER fail_file_index;")
+
+        let restarted = try CodeTimeService(paths: paths, keychain: keychain)
+        _ = try await restarted.bootstrap()
+        let rebuilt = try await restarted.database.fileIndex(projectID: project.id)
+        XCTAssertEqual(rebuilt.map(\.path), ["README.md", "readme-link", "src/data.txt"])
+        XCTAssertEqual(rebuilt.first { $0.kind == .symlink }?.linkTarget, "README.md")
+        let recovered = try await restarted.database.snapshotRecord(outcome.snapshot.id)
+        XCTAssertEqual(recovered?.isCommitted, true)
+        await restarted.reconcileV3CommittedIndexes()
+        let committed = try await store.commits(projectID: project.id)
+        XCTAssertEqual(committed, published)
     }
 
     func testCT161_ServiceBacksUpBrowsesRestoresAndReportsSpace() async throws {        let (project, mirror) = try await configureV3()

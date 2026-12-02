@@ -86,7 +86,7 @@ final class SingleMacAcceptanceEvidenceTests: XCTestCase {
             case "backup_created", "upload_confirmed":
                 measurements = ["snapshot_id": "sample", "provider_uploaded": true, "manifest_sha256": expectedHash]
             case "redownload_from_icloud":
-                measurements = ["before": "notDownloaded", "after": "current", "pack_id": expectedHash]
+                measurements = ["before_eviction": "current", "before": "notDownloaded", "after": "current", "pack_id": expectedHash]
             case "sha256_all_files":
                 measurements = ["source_sha256": files, "restored_sha256": files]
             case "app_restart":
@@ -102,7 +102,7 @@ final class SingleMacAcceptanceEvidenceTests: XCTestCase {
             case "restore_to_new_directory":
                 measurements = ["restored_bytes": 100]
             case "metadata_and_symlinks":
-                measurements = ["mode": 0o755, "mtime": 1_700_000_000, "link_target": "a"]
+                measurements = ["mode": 0o755, "mtime": 1_700_000_000, "link_target": "a", "empty_directory": true, "hidden_file": true]
             case "gc_safe_single_device":
                 measurements = ["epoch": "test", "retained_pack": expectedHash, "retained_object": expectedHash]
             case "space_management":

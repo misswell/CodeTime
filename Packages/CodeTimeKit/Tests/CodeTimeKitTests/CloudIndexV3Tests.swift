@@ -2,6 +2,7 @@ import XCTest
 import Foundation
 @testable import Persistence
 @testable import SharedModels
+@testable import BackupEngine
 
 /// CT-152: the v3 local index. It is a rebuildable cache of knowledge — the
 /// tests pin the semantics that matter: replaced scans leave no ghosts, retries
@@ -61,6 +62,40 @@ final class CloudIndexV3Tests: XCTestCase {
         XCTAssertEqual(single?.contentHash, "h1-new")
         let missing = try await store.fileNode(projectID: projectID, path: "b.txt")
         XCTAssertNil(missing)
+    }
+
+    func testFullSQLiteImportPreservesPriorIndexAndPendingRecord() async throws {
+        let previous = node("old.txt", size: 1, hash: "old")
+        try await store.replaceFileIndex(projectID: projectID, files: [previous], snapshotID: "old")
+        var pending = SnapshotRecordV3(
+            snapshotID: "new", projectID: projectID, createdAt: Date(), rootNodeID: "root",
+            fileCount: 3_000, totalBytes: 3_000, uploadState: .uploaded, manifestPayloadHash: "confirmed-manifest"
+        )
+        try await store.upsertSnapshotRecord(pending)
+        let staging = try ProjectScanStaging(excluding: directory)
+        for batch in 0..<6 {
+            let files = (0..<500).map { offset in
+                let value = "\(batch)-\(offset)"
+                return node("folder/\(value).txt", size: 1, hash: value)
+            }
+            try staging.stageCommittedFiles(files, keyVersion: 1)
+        }
+
+        // SQLite returns SQLITE_FULL without filling the test Mac's volume.
+        let pages = try await store.scalarInt("PRAGMA page_count")
+        _ = try await store.scalarInt("PRAGMA max_page_count=\(pages)")
+        pending.commitState = .committed
+        do {
+            try await store.importCommittedIndex(pending, from: staging.databaseURL)
+            XCTFail("The write exceeded the isolated SQLite page allowance")
+        } catch let error as PersistenceError {
+            guard case .statementFailed(let detail) = error else { return XCTFail("unexpected error \(error)") }
+            XCTAssertTrue(detail.localizedCaseInsensitiveContains("full"), detail)
+        }
+        let files = try await store.fileIndex(projectID: projectID)
+        let record = try await store.snapshotRecord(pending.snapshotID)
+        XCTAssertEqual(files, [previous])
+        XCTAssertEqual(record?.commitState, .pending)
     }
 
     func testFileIndexUpgradeRetainsLegacyPayloads() async throws {

@@ -33,7 +33,8 @@ for FILES in 100000 1000000; do
   jq -e --arg sha "$GITHUB_SHA" --arg run "$RUN" --arg attempt "$ATTEMPT" --arg digest "$DIGEST" \
     '.commit == $sha and .run_id == $run and .run_attempt == $attempt and .configuration == "release"
      and .transcript_sha256 == $digest and .gate == "PASS"' "$PERF/v3-performance.json" >/dev/null
-  python3 Scripts/check_v3_performance.py "$PERF/v3-performance.log" --files "$FILES" --require-restore
+  python3 Scripts/check_v3_performance.py "$PERF/v3-performance.log" --files "$FILES" \
+    --require-restore --require-resource-samples
 done
 gh run download "$RUN" --repo "$GITHUB_REPOSITORY" --name "codetime-$TAG" --dir "$WORK"
 NAME="CodeTime-${TAG#v}-macos-universal"
@@ -55,6 +56,11 @@ git archive origin/release-acceptance "$EVIDENCE" \
 ditto -x -k "$ZIP" "$WORK/zip"
 APP="$WORK/zip/CodeTime.app"
 ./Scripts/validate_entitlements.sh "$APP"
+codesign --verify --strict "$DMG"
+xcrun stapler validate "$APP"
+xcrun stapler validate "$DMG"
+spctl --assess --type execute --verbose=2 "$APP"
+spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG"
 lipo -verify_arch arm64 x86_64 "$APP/Contents/MacOS/CodeTime"
 lipo -verify_arch arm64 x86_64 "$APP/Contents/Resources/Kopia/kopia"
 hdiutil verify "$DMG"
@@ -63,16 +69,13 @@ hdiutil attach -readonly -nobrowse -mountpoint "$MOUNT" "$DMG"
 MOUNTED=1
 codesign --verify --deep --strict "$MOUNT/CodeTime.app"
 cmp "$APP/Contents/MacOS/CodeTime" "$MOUNT/CodeTime.app/Contents/MacOS/CodeTime"
+cmp "$APP/Contents/Resources/Kopia/kopia" "$MOUNT/CodeTime.app/Contents/Resources/Kopia/kopia"
 hdiutil detach "$MOUNT" -quiet
 MOUNTED=0
 
-ZIP_TICKET="未验证到离线公证票据"
-DMG_TICKET="未验证到离线公证票据"
-if xcrun stapler validate "$APP"; then ZIP_TICKET="附带有效公证票据"; fi
-if xcrun stapler validate "$DMG"; then DMG_TICKET="附带有效公证票据"; fi
 NOTES="$WORK/release-notes.md"
 cat "Docs/releases/$TAG.md" > "$NOTES"
-printf '\n## 安装包公证状态\n\n- ZIP 中的应用%s。\n- DMG %s。\n' "$ZIP_TICKET" "$DMG_TICKET" | tee -a "$NOTES"
+printf '\nZIP 中的应用与 DMG 均已通过公证票据和 Gatekeeper 校验。\n' | tee -a "$NOTES"
 
 gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
   --target "$GITHUB_SHA" --title "CodeTime $TAG" --notes-file "$NOTES" \

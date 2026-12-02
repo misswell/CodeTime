@@ -221,7 +221,7 @@ jobs:
       - name: Package pre-release
         env:
           TAG: ${{ needs.classify.outputs.tag }}
-          CODETIME_PKG_TRACE: "1"
+          CODETIME_REQUIRE_NOTARIZATION: ${{ needs.classify.outputs.channel == 'beta' && '1' || '0' }}
           CODETIME_BETA_ICLOUD: ${{ (needs.classify.outputs.channel == 'beta' || inputs.icloud_beta) && '1' || '0' }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           NOTARY_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD || secrets.NOTARY_PASSWORD }}

@@ -15,6 +15,12 @@ final class ProjectScanStaging {
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     private(set) var fileCount = 0
     var databaseURL: URL { directory.appendingPathComponent("scan.sqlite") }
+    var diskBytes: Int64 {
+        [databaseURL.path, databaseURL.path + "-journal", databaseURL.path + "-wal"].reduce(0) { sum, path in
+            var info = stat()
+            return sum + (lstat(path, &info) == 0 ? Int64(info.st_blocks) * 512 : 0)
+        }
+    }
 
     init(excluding sourceRoot: URL) throws {
         let temporaryRoot = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().standardizedFileURL
@@ -297,7 +303,8 @@ extension ProjectScanStaging {
         try query("SELECT payload FROM files WHERE parent = ?", [.text(directory.key)]) {
             result.append(try decode(FileNode.self, $0, column: 0))
         }
-        return result.sorted { $0.path < $1.path }
+        result.sort { $0.path < $1.path }
+        return result
     }
 
     func childEntries(in directory: Directory) throws -> [DirectoryEntry] {
@@ -305,7 +312,27 @@ extension ProjectScanStaging {
         try query("SELECT summary FROM directories WHERE parent = ?", [.text(directory.key)]) {
             result.append(try decode(DirectoryEntry.self, $0, column: 0))
         }
-        return result.sorted { $0.name < $1.name }
+        result.sort { $0.name < $1.name }
+        return result
+    }
+
+    /// V3 embeds all direct files and child summaries in a single node. Bound
+    /// both the decoded entry count and serialized bytes before materializing it.
+    func checkDirectoryBudget(_ directory: Directory, maxEntries: Int = 32_768,
+                              maxBytes: Int64 = 16 * 1024 * 1024) throws {
+        var entries = 0
+        var bytes: Int64 = 0
+        try query("""
+            SELECT COUNT(*), COALESCE(SUM(length(payload)), 0) FROM files WHERE parent = ?
+            UNION ALL
+            SELECT COUNT(*), COALESCE(SUM(length(summary)), 0) FROM directories WHERE parent = ?
+            """, [.text(directory.key), .text(directory.key)]) {
+            entries += Int(sqlite3_column_int64($0, 0))
+            bytes += sqlite3_column_int64($0, 1)
+        }
+        guard entries <= maxEntries, bytes <= maxBytes else {
+            throw CloudFirstEngineError.directoryMetadataLimit(path: directory.path, entries: entries, bytes: bytes)
+        }
     }
 
     func finishDirectory(_ directory: Directory, node: DirectoryNode, keyVersion: UInt16) throws {
@@ -314,33 +341,45 @@ extension ProjectScanStaging {
             fileCount: node.fileCount, totalBytes: node.totalBytes
         )
         try transaction {
-            for file in node.files {
-                try query("UPDATE files SET payload = ? WHERE key = ?", [
-                    .blob(indexEncoder.compact(try encoder.encode(file))), .text(treeKey(file.path)),
-                ])
-                for reference in file.chunks {
-                    guard reference.storedSize > 0 || reference.packID != nil else {
-                        throw CloudFirstEngineError.referenceNotDurable(
-                            objectID: reference.objectID, detail: "对象引用缺少有效大小或 Pack"
-                        )
-                    }
-                    try query("""
-                        INSERT OR IGNORE INTO final_chunks (id, plaintext_size, stored_size, key_version, pack_id, pack_offset)
-                        VALUES (?, ?, ?, ?, ?, ?)
-                        """, [
-                            .text(reference.objectID), .integer(Int64(reference.plaintextSize)), .integer(Int64(reference.storedSize)),
-                            .integer(Int64(keyVersion)), reference.packID.map(Value.text) ?? .null,
-                            reference.packOffset.map(Value.integer) ?? .null,
-                        ])
-                    let kind = reference.packID == nil ? "object" : "pack"
-                    let id = reference.packID ?? reference.objectID
-                    try query("INSERT OR IGNORE INTO final_locations (key, kind, id) VALUES (?, ?, ?)", [
-                        .text(kind + ":" + id), .text(kind), .text(id),
-                    ])
-                }
-            }
+            for file in node.files { try finalizeFile(file, keyVersion: keyVersion) }
             try query("UPDATE directories SET summary = ? WHERE key = ?", [
                 .blob(try encoder.encode(summary)), .text(directory.key),
+            ])
+        }
+    }
+
+    func stageCommittedFiles(_ files: [FileNode], keyVersion: UInt16) throws {
+        try transaction {
+            for file in files {
+                try stageFile(file)
+                guard sqlite3_changes(database) == 1 else { throw CloudRestoreError.invalidPath(file.path) }
+                try finalizeFile(file, keyVersion: keyVersion)
+            }
+        }
+    }
+
+    private func finalizeFile(_ file: FileNode, keyVersion: UInt16) throws {
+        try query("UPDATE files SET payload = ? WHERE key = ?", [
+            .blob(indexEncoder.compact(try encoder.encode(file))), .text(treeKey(file.path)),
+        ])
+        for reference in file.chunks {
+            guard reference.storedSize > 0 || reference.packID != nil else {
+                throw CloudFirstEngineError.referenceNotDurable(
+                    objectID: reference.objectID, detail: "对象引用缺少有效大小或 Pack"
+                )
+            }
+            try query("""
+                INSERT OR IGNORE INTO final_chunks (id, plaintext_size, stored_size, key_version, pack_id, pack_offset)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """, [
+                    .text(reference.objectID), .integer(Int64(reference.plaintextSize)), .integer(Int64(reference.storedSize)),
+                    .integer(Int64(keyVersion)), reference.packID.map(Value.text) ?? .null,
+                    reference.packOffset.map(Value.integer) ?? .null,
+                ])
+            let kind = reference.packID == nil ? "object" : "pack"
+            let id = reference.packID ?? reference.objectID
+            try query("INSERT OR IGNORE INTO final_locations (key, kind, id) VALUES (?, ?, ?)", [
+                .text(kind + ":" + id), .text(kind), .text(id),
             ])
         }
     }

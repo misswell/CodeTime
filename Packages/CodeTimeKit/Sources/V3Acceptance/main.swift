@@ -22,12 +22,17 @@ private func directoryBytes(_ url: URL, physical: Bool = false) -> Int64 {
         includingPropertiesForKeys: [.fileSizeKey, .totalFileAllocatedSizeKey, .isRegularFileKey]
     ) else { return 0 }
     var total: Int64 = 0
-    for case let file as URL in enumerator {
-        guard let values = try? file.resourceValues(
-            forKeys: [.fileSizeKey, .totalFileAllocatedSizeKey, .isRegularFileKey]
-        ), values.isRegularFile == true else { continue }
-        total += Int64(physical ? (values.totalFileAllocatedSize ?? values.fileSize ?? 0)
-                                : (values.fileSize ?? 0))
+    while autoreleasepool(invoking: {
+        for _ in 0..<128 {
+            guard let item = enumerator.nextObject() else { return false }
+            guard let file = item as? URL, let values = try? file.resourceValues(
+                forKeys: [.fileSizeKey, .totalFileAllocatedSizeKey, .isRegularFileKey]
+            ), values.isRegularFile == true else { continue }
+            total += Int64(physical ? (values.totalFileAllocatedSize ?? values.fileSize ?? 0)
+                                    : (values.fileSize ?? 0))
+        }
+        return true
+    }) {
     }
     return total
 }
@@ -86,8 +91,33 @@ private func emit(_ prefix: String, _ values: [String: Any]) {
     fflush(stdout)
 }
 
+private func availableBytes(on url: URL) -> Int64? {
+    var info = statfs()
+    guard statfs(url.path, &info) == 0 else { return nil }
+    return Int64(info.f_bavail) * Int64(info.f_bsize)
+}
+
+/// APFS available-space sampling avoids enumerating a million paths during
+/// backup/restore. It includes other activity on the same volume.
+private func measureVolume(_ workRoot: URL) -> Task<Int64?, Never> {
+    let baseline = availableBytes(on: workRoot)
+    return Task.detached(priority: .utility) {
+        guard let baseline else { return nil }
+        var minimum = baseline
+        while !Task.isCancelled {
+            if let available = availableBytes(on: workRoot) { minimum = min(available, minimum) }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        if let available = availableBytes(on: workRoot) { minimum = min(available, minimum) }
+        return baseline - minimum
+    }
+}
+
 private func makeRandomBlock(seed: UInt64, size: Int) -> Data {
-    var state = seed | 1
+    // Seed the LCG directly: `seed | 1` mapped consecutive seeds onto the same
+    // value, so adjacent 4 MiB fixture blocks were byte-identical and the
+    // large-file scenario silently deduplicated about a fifth of its content.
+    var state = seed
     var bytes = [UInt8](repeating: 0, count: size)
     for index in 0..<size {
         state = state &* 6364136223846793005 &+ 1442695040888963407
@@ -124,18 +154,20 @@ private func writeTestFile(
     try handle.truncate(atOffset: UInt64(logicalBytes))
 }
 
-private func makeProjectFiles(_ root: URL, count: Int, bytesPerFile: Int) throws {
+private func makeProjectFiles(_ root: URL, count: Int, bytesPerFile: Int, layout: String) throws {
     let fm = FileManager.default
     try fm.createDirectory(at: root, withIntermediateDirectories: true)
     var directory = root
     for index in 0..<count {
-        if index.isMultiple(of: 1_000) {
-            directory = root.appendingPathComponent("d\(index / 1_000)", isDirectory: true)
-            try fm.createDirectory(at: directory, withIntermediateDirectories: false)
+        if layout != "wide", index.isMultiple(of: 1_000) {
+            let branch = root.appendingPathComponent("d\(index / 1_000)", isDirectory: true)
+            let depth = String(repeating: "level/", count: 35) + "leaf"
+            directory = layout == "deep" ? branch.appendingPathComponent(depth, isDirectory: true) : branch
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
         }
         try autoreleasepool {
-            let payload = Data("file-\(index)-".utf8)
-                + makeRandomBlock(seed: UInt64(index) &+ 1, size: max(0, bytesPerFile - 16))
+            let payload = layout == "repeated" ? Data(repeating: 42, count: bytesPerFile) :
+                Data("file-\(index)-".utf8) + makeRandomBlock(seed: UInt64(index) &+ 1, size: max(0, bytesPerFile - 16))
             try payload.write(to: directory.appendingPathComponent("f\(index).bin"))
         }
     }
@@ -148,8 +180,9 @@ private func runBackup(
     cloudRoot: URL,
     spool: URL,
     objectCacheLimit: Int64,
-    scanOptions: ScanOptions = .default
-) async throws -> (report: BackupRunReport, seconds: Double, reuseReads: Int, receiptHits: Int) {
+    scanOptions: ScanOptions = .default,
+    label: String
+) async throws -> (report: BackupRunReport, seconds: Double, reuseReads: Int, receiptHits: Int, spoolPeak: Int64) {
     let encoder = ObjectEncoder(masterKey: masterKey)
     let store = CloudObjectStoreV3(
         root: cloudRoot,
@@ -174,7 +207,21 @@ private func runBackup(
         masterKey: masterKey,
         deviceID: "acceptance-device",
         index: database,
-        sink: queue
+        sink: queue,
+        options: BackupRunOptions(phaseObserver: { sample in
+            let database = spool.deletingLastPathComponent().deletingLastPathComponent()
+            let spoolBytes = directoryBytes(spool, physical: true)
+            let cacheBytes = directoryBytes(database.appendingPathComponent("cache"), physical: true)
+            let databaseBytes = directoryBytes(database, physical: true) - spoolBytes - cacheBytes
+            emit("V3PERF_PHASE", [
+                "run": label, "phase": sample.phase.rawValue, "residentBytes": residentBytes(),
+                "processPeakRSSBytes": peakMemoryBytes(), "temporaryIndexPhysicalBytes": sample.temporaryIndexBytes,
+                "peakPackPayloadBytes": sample.peakPackPayloadBytes, "spoolPhysicalBytes": spoolBytes,
+                "indexDirectoryPhysicalBytes": databaseBytes, "cachePhysicalBytes": cacheBytes,
+                "localMirrorPhysicalBytes": directoryBytes(cloudRoot, physical: true),
+                "volumeAvailableBytes": availableBytes(on: sourceRoot) as Any? ?? NSNull(),
+            ])
+        })
     )
     let started = Date()
     let report = try await engine.run(
@@ -185,7 +232,7 @@ private func runBackup(
     )
     let elapsed = Date().timeIntervalSince(started)
     let reuse = await queue.reuseVerificationCounts()
-    return (report, elapsed, reuse.reads, reuse.hits)
+    return (report, elapsed, reuse.reads, reuse.hits, await queue.peakSpoolPayloadBytes)
 }
 
 private func commandPerf(_ arguments: [String]) async throws {
@@ -194,6 +241,10 @@ private func commandPerf(_ arguments: [String]) async throws {
     let kind = arguments[1]
     let fm = FileManager.default
     try fm.createDirectory(at: workRoot, withIntermediateDirectories: true)
+    let beforeFixture = availableBytes(on: workRoot)
+    emit("V3PERF_STORAGE_BASELINE", ["volumeAvailableBytes": beforeFixture as Any? ?? NSNull()])
+    let volume = measureVolume(workRoot)
+    defer { volume.cancel() }
     let source = workRoot.appendingPathComponent("source", isDirectory: true)
     let cloud = workRoot.appendingPathComponent("cloud", isDirectory: true)
     let appData = workRoot.appendingPathComponent("appdata", isDirectory: true)
@@ -234,7 +285,7 @@ private func commandPerf(_ arguments: [String]) async throws {
         let first = try await runBackup(
             projectID: projectID, sourceRoot: source,
             database: database, cloudRoot: cloud, spool: spool,
-            objectCacheLimit: 32 * 1024 * 1024 * 1024
+            objectCacheLimit: 32 * 1024 * 1024 * 1024, label: "first"
         )
         let firstPeak = await sampler.stop()
         let skipIncremental = arguments.contains("--no-incremental")
@@ -251,11 +302,14 @@ private func commandPerf(_ arguments: [String]) async throws {
             second = try await runBackup(
                 projectID: projectID, sourceRoot: source,
                 database: database, cloudRoot: cloud, spool: spool,
-                objectCacheLimit: 32 * 1024 * 1024 * 1024
+                objectCacheLimit: 32 * 1024 * 1024 * 1024, label: "incremental"
             )
             secondPeak = await incrementalSampler.stop()
         }
         scenario = ratio >= 0.999 ? "single-large-file" : "single-large-file-sparse-\(ratio)"
+        let peakRSS = peakMemoryBytes()
+        volume.cancel()
+        let sampledVolumeGrowth = await volume.value
         emit("V3PERF_RESULT", [
             "scenario": scenario,
             "logicalBytes": size,
@@ -273,13 +327,15 @@ private func commandPerf(_ arguments: [String]) async throws {
             "incrementalBytesUploaded": second.report.bytesUploaded,
             "incrementalObjectsUploaded": second.report.objectsUploaded,
             "incrementalBytesRead": second.report.bytesRead,
-            "peakMemoryBytes": peakMemoryBytes(),
+            "peakMemoryBytes": peakRSS,
+            "sampledVolumeGrowthBytes": sampledVolumeGrowth as Any? ?? NSNull(),
             "backupPeakResidentBytes": firstPeak,
             "incrementalPeakResidentBytes": secondPeak,
             "databaseBytes": directoryBytes(appData),
             "sqliteDatabaseBytes": sqliteBytes("codetime.sqlite"),
             "sqliteWALBytes": sqliteBytes("codetime.sqlite-wal"),
             "spoolBytesAfter": directoryBytes(spool),
+            "peakSpoolPayloadBytes": max(first.spoolPeak, second.spoolPeak),
             "cloudBytes": directoryBytes(cloud),
             "files": files,
             "committed": first.report.committed && second.report.committed,
@@ -287,28 +343,35 @@ private func commandPerf(_ arguments: [String]) async throws {
     case "small":
         let count = Int(arguments[2]) ?? 100_000
         let bytesPerFile = Int(arguments.count > 3 ? arguments[3] : "1024") ?? 1024
+        let layout = arguments.count > 4 ? arguments[4] : "clustered"
         guard count > 0, bytesPerFile > 0 else { fail("file count and size must be positive") }
-        let (entries, entryOverflow) = count.addingReportingOverflow(1 + (count - 1) / 1_000)
+        guard ["clustered", "wide", "deep", "repeated"].contains(layout) else { fail("unknown file layout: \(layout)") }
+        let directories = layout == "wide" ? 0 : (1 + (count - 1) / 1_000) * (layout == "deep" ? 37 : 1)
+        let (entries, entryOverflow) = count.addingReportingOverflow(directories)
         let (bytes, byteOverflow) = count.multipliedReportingOverflow(by: bytesPerFile)
         guard !entryOverflow, !byteOverflow else { fail("requested fixture is too large") }
         let scanOptions = ScanOptions(maxFiles: max(ScanOptions.default.maxFiles, entries))
         files = count
         logicalBytes = Int64(bytes)
         let createStarted = Date()
-        try makeProjectFiles(source, count: count, bytesPerFile: bytesPerFile)
+        try makeProjectFiles(source, count: count, bytesPerFile: bytesPerFile, layout: layout)
         let createSeconds = Date().timeIntervalSince(createStarted)
         let first = try await runBackup(
             projectID: projectID, sourceRoot: source,
             database: database, cloudRoot: cloud, spool: spool,
-            objectCacheLimit: 4 * 1024 * 1024 * 1024, scanOptions: scanOptions
+            objectCacheLimit: 4 * 1024 * 1024 * 1024, scanOptions: scanOptions, label: "first"
         )
         let second = try await runBackup(
             projectID: projectID, sourceRoot: source,
             database: database, cloudRoot: cloud, spool: spool,
-            objectCacheLimit: 4 * 1024 * 1024 * 1024, scanOptions: scanOptions
+            objectCacheLimit: 4 * 1024 * 1024 * 1024, scanOptions: scanOptions, label: "incremental"
         )
+        let peakRSS = peakMemoryBytes()
+        volume.cancel()
+        let sampledVolumeGrowth = await volume.value
         emit("V3PERF_RESULT", [
             "scenario": "many-small-files",
+            "layout": layout,
             "files": count,
             "scannerEntryLimit": scanOptions.maxFiles,
             "logicalBytes": logicalBytes,
@@ -325,11 +388,13 @@ private func commandPerf(_ arguments: [String]) async throws {
             "secondSeconds": second.seconds,
             "secondBytesUploaded": second.report.bytesUploaded,
             "secondFilesReused": second.report.filesReused,
-            "peakMemoryBytes": peakMemoryBytes(),
+            "peakMemoryBytes": peakRSS,
+            "sampledVolumeGrowthBytes": sampledVolumeGrowth as Any? ?? NSNull(),
             "databaseBytes": directoryBytes(appData),
             "sqliteDatabaseBytes": sqliteBytes("codetime.sqlite"),
             "sqliteWALBytes": sqliteBytes("codetime.sqlite-wal"),
             "spoolBytesAfter": directoryBytes(spool),
+            "peakSpoolPayloadBytes": max(first.spoolPeak, second.spoolPeak),
             "cloudBytes": directoryBytes(cloud),
             "committed": first.report.committed && second.report.committed,
         ])
@@ -343,6 +408,8 @@ private func commandRestorePerf(_ arguments: [String]) async throws {
     guard arguments.count == 2 else { fail("usage: restore-perf <perf-work-root> <new-destination>") }
     let workspace = URL(fileURLWithPath: arguments[0], isDirectory: true)
     let destination = URL(fileURLWithPath: arguments[1], isDirectory: true)
+    let volume = measureVolume(destination.deletingLastPathComponent())
+    defer { volume.cancel() }
     let mirror = workspace.appendingPathComponent("cloud", isDirectory: true)
     let original = workspace.appendingPathComponent("source", isDirectory: true)
     let store = CloudObjectStoreV3(root: mirror, deviceID: "acceptance-device", masterKey: masterKey)
@@ -363,12 +430,15 @@ private func commandRestorePerf(_ arguments: [String]) async throws {
     )
     let seconds = Date().timeIntervalSince(started)
     let peak = await sampler.stop()
+    volume.cancel()
+    let sampledVolumeGrowth = await volume.value
     guard restored.commited, restored.filesRestored + restored.symlinksRestored == commit.fileCount else {
         fail("restore did not complete the full fixture")
     }
     emit("V3RESTOREPERF_RESULT", [
         "files": restored.filesRestored, "bytes": restored.bytesWritten,
         "seconds": seconds, "peakResidentBytes": peak,
+        "sampledVolumeGrowthBytes": sampledVolumeGrowth as Any? ?? NSNull(),
         "packsDownloaded": restored.packsDownloaded, "chunksDownloaded": restored.chunksDownloaded,
         "metadataFailures": restored.metadataIncompleteCount,
     ])

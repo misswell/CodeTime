@@ -75,6 +75,33 @@ final class CloudEngineV3StoreTests: XCTestCase {
         XCTAssertFalse(state.isDurablyPresent, "localDurable 不能被当作已上传")
     }
 
+    func testPendingProviderCommitIsHiddenAndBlocksStrictEnumeration() async throws {
+        let snapshotID = "pending-upload"
+        let hash = try await store.putManifest(manifestPayload(snapshotID), projectID: projectID, snapshotID: snapshotID)
+        let published = commit(snapshotID: snapshotID, hash: hash)
+        try await store.putCommit(published)
+
+        let provider = CloudObjectStoreV3(
+            root: root, deviceID: deviceID, masterKey: Data("store-test-key".utf8),
+            uploadDispositionOverride: { _ in .uploading }, localDurableIsUploaded: false
+        )
+        let listed = try await provider.commits(projectID: projectID)
+        let read = try await provider.readCommit(projectID: projectID, snapshotID: snapshotID)
+        let confirmed = try await provider.confirmedCommitForIndex(projectID: projectID, snapshotID: snapshotID)
+        XCTAssertTrue(listed.isEmpty)
+        XCTAssertNil(read)
+        XCTAssertNil(confirmed)
+        do {
+            _ = try await provider.strictCommits(projectID: projectID)
+            XCTFail("GC must fail closed while a commit is still uploading")
+        } catch CloudObjectStoreV3Error.notConfirmed {
+            // The local marker is not valid evidence for cleanup.
+        }
+
+        let durable = try await store.confirmedCommitForIndex(projectID: projectID, snapshotID: snapshotID)
+        XCTAssertEqual(durable, published)
+    }
+
     func testCT283_FailedUploadResubmitsSuccessfully() async throws {
         let objectID = String(repeating: "ef", count: 32)
         let payload = Data("retry-after-provider-failure".utf8)

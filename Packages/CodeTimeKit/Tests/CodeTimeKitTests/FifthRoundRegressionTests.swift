@@ -881,6 +881,39 @@ final class FifthRoundRegressionTests: XCTestCase {
 
     // MARK: - CT-098 Real SIGKILL crash recovery at every migration phase
 
+    func testV3ConfirmedCommitSurvivesRealProcessDeathBeforeIndexImport() async throws {
+        let projectID = UUID()
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        let fixture = source.appendingPathComponent("fixture.txt")
+        let original = Data("process crash fixture\n".utf8)
+        try original.write(to: fixture)
+        let (output, exitCode) = try runChild(["v3-commit-crash", root.path, projectID.uuidString], timeout: 30)
+        XCTAssertEqual(exitCode, SIGKILL, output)
+
+        let database = try SQLiteStore(path: root.appendingPathComponent("codetime.sqlite").path)
+        let pending = try await database.pendingCommitIndexRecords(after: "")
+        let record = try XCTUnwrap(pending.first)
+        XCTAssertEqual(record.snapshotID, "confirmed-before-crash")
+        let key = Data("v3-commit-crash-fixture".utf8)
+        let store = CloudObjectStoreV3(root: root.appendingPathComponent("mirror"), deviceID: "crash-test", masterKey: key)
+        let storedCommit = try await store.confirmedCommitForIndex(projectID: projectID, snapshotID: record.snapshotID)
+        let commit = try XCTUnwrap(storedCommit)
+        try await CommittedSnapshotIndexRecovery.rebuild(
+            record: record, confirmedCommit: commit, deviceID: "crash-test", masterKey: key,
+            source: store, index: database, excluding: root
+        )
+
+        let index = try await database.fileIndex(projectID: projectID)
+        XCTAssertEqual(index.map(\.path), ["fixture.txt"])
+        XCTAssertEqual(index.first?.contentHash, Hashing.sha256Hex(original))
+        let repaired = try await database.snapshotRecord(record.snapshotID)
+        let history = try await store.commits(projectID: projectID)
+        XCTAssertEqual(repaired?.isCommitted, true)
+        XCTAssertEqual(history, [commit])
+        XCTAssertEqual(try Data(contentsOf: fixture), original)
+    }
+
     func testCT098_MigrationSurvivesRealSIGKILLAtEveryPhase() throws {
         guard FileManager.default.fileExists(atPath: (try? crashChildURL().path) ?? "") else {
             throw XCTSkip("CodeTimeCrashChild 未构建")

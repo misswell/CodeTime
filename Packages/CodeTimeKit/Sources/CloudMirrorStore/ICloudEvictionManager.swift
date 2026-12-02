@@ -13,6 +13,7 @@ public protocol UbiquitousItemProbing: Sendable {
     func isUploaded(_ url: URL) async -> Bool
     func evict(_ url: URL) async throws
     func isUbiquitous(_ url: URL) async -> Bool
+    func downloadState(_ url: URL) async -> CloudItemState
 }
 
 public struct FileManagerUbiquitousProbe: UbiquitousItemProbing {
@@ -23,9 +24,11 @@ public struct FileManagerUbiquitousProbe: UbiquitousItemProbing {
     }
 
     public func isUploaded(_ url: URL) async -> Bool {
-        let values = try? url.resourceValues(forKeys: [.ubiquitousItemIsUploadedKey])
-        return values?.ubiquitousItemIsUploaded ?? false
+        let values = try? url.resourceValues(forKeys: [.ubiquitousItemIsUploadedKey, .ubiquitousItemUploadingErrorKey])
+        return values?.ubiquitousItemIsUploaded == true && values?.ubiquitousItemUploadingError == nil
     }
+
+    public func downloadState(_ url: URL) async -> CloudItemState { UbiquitousFiles.state(of: url) }
 
     public func evict(_ url: URL) async throws {
         try FileManager.default.evictUbiquitousItem(at: url)
@@ -34,17 +37,22 @@ public struct FileManagerUbiquitousProbe: UbiquitousItemProbing {
 
 public struct EvictionOutcome: Sendable, Equatable {
     public var evicted: Int
+    public var alreadyReleased: Int
+    public var awaitingRelease: [URL]
     public var skippedNotUploaded: [URL]
     public var failed: [URL]
 
-    public init(evicted: Int = 0, skippedNotUploaded: [URL] = [], failed: [URL] = []) {
+    public init(evicted: Int = 0, skippedNotUploaded: [URL] = [], failed: [URL] = [],
+                alreadyReleased: Int = 0, awaitingRelease: [URL] = []) {
         self.evicted = evicted
+        self.alreadyReleased = alreadyReleased
+        self.awaitingRelease = awaitingRelease
         self.skippedNotUploaded = skippedNotUploaded
         self.failed = failed
     }
 
     /// True only when everything we intended to release was released.
-    public var isComplete: Bool { failed.isEmpty && skippedNotUploaded.isEmpty }
+    public var isComplete: Bool { failed.isEmpty && skippedNotUploaded.isEmpty && awaitingRelease.isEmpty }
 }
 
 public struct ICloudEvictionManager: Sendable {
@@ -69,9 +77,20 @@ public struct ICloudEvictionManager: Sendable {
                 outcome.skippedNotUploaded.append(url)
                 continue
             }
+            if await probe.downloadState(url) == .notDownloaded {
+                outcome.alreadyReleased += 1
+                continue
+            }
             do {
                 try await probe.evict(url)
-                outcome.evicted += 1
+                // A successful call only requests eviction. Read new metadata
+                // without the original URL's cached resource values.
+                let freshURL = URL(fileURLWithPath: url.path)
+                if await probe.downloadState(freshURL) == .notDownloaded {
+                    outcome.evicted += 1
+                } else {
+                    outcome.awaitingRelease.append(url)
+                }
             } catch {
                 outcome.failed.append(url)
             }

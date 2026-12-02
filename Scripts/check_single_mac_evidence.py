@@ -93,7 +93,8 @@ def validate_measurements(scenario: str, event: dict) -> None:
                 or not valid_hash(measurements.get("manifest_sha256"))):
             fail(f"{scenario} lacks a confirmed provider commit")
     elif scenario == "redownload_from_icloud":
-        if measurements.get("before") != "notDownloaded" or measurements.get("after") != "current":
+        if (measurements.get("before_eviction") != "current" or measurements.get("before") != "notDownloaded"
+                or measurements.get("after") != "current" or not valid_hash(measurements.get("pack_id"))):
             fail("real iCloud eviction and download were not observed")
     elif scenario == "sha256_all_files":
         source = measurements.get("source_sha256")
@@ -126,7 +127,8 @@ def validate_measurements(scenario: str, event: dict) -> None:
         if not positive_counts(measurements, "restored_bytes"):
             fail("restore did not write data")
     elif scenario == "metadata_and_symlinks":
-        if not positive_counts(measurements, "mode") or not measurements.get("mtime") or not measurements.get("link_target"):
+        if (not positive_counts(measurements, "mode") or not measurements.get("mtime") or not measurements.get("link_target")
+                or measurements.get("empty_directory") is not True or measurements.get("hidden_file") is not True):
             fail("restored metadata measurements are incomplete")
     elif scenario == "gc_safe_single_device":
         if (not measurements.get("epoch") or not valid_hash(measurements.get("retained_pack"))

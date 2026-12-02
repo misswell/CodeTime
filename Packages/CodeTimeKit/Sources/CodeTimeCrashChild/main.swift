@@ -3,6 +3,8 @@ import CodeTimeCore
 import BackupEngine
 import SharedModels
 import CodeTimeSecurity
+import Persistence
+import CloudMirrorStore
 
 /// CT-098 / CT-072 regression-test harness. Runs as a REAL child process so the
 /// test suite can exercise true SIGKILL deaths and cross-process flock
@@ -22,6 +24,8 @@ import CodeTimeSecurity
 ///       CT-094/095: runs a REAL backup + restore against a fresh Kopia
 ///       repository in this dedicated process, so RUSAGE_SELF/CHILDREN measure
 ///       exactly this benchmark (no XCTest process history, no accumulated RSS).
+///   v3-commit-crash <workDir> <projectID>
+///       Publishes a local-mirror marker and dies before importing the index.
 
 setvbuf(stdout, nil, _IONBF, 0)
 
@@ -270,6 +274,35 @@ case "hold-agent":
     let seconds = TimeInterval(CommandLine.arguments[3]) ?? 60
     RunLoop.current.run(until: Date().addingTimeInterval(seconds))
     exit(0)
+
+case "v3-commit-crash":
+    guard CommandLine.arguments.count == 4, let projectID = UUID(uuidString: CommandLine.arguments[3]) else {
+        die("v3-commit-crash needs workDir and projectID")
+    }
+    let work = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
+    let key = Data("v3-commit-crash-fixture".utf8)
+    let semaphore = DispatchSemaphore(value: 0)
+    Task {
+        do {
+            let index = try SQLiteStore(path: work.appendingPathComponent("codetime.sqlite").path)
+            let store = CloudObjectStoreV3(root: work.appendingPathComponent("mirror"), deviceID: "crash-test", masterKey: key)
+            try await store.prepare(deviceName: "Crash test")
+            let engine = CloudFirstBackupEngine(
+                masterKey: key, deviceID: "crash-test", index: index, sink: store,
+                options: BackupRunOptions(phaseObserver: { sample in
+                    if sample.phase == .commitMarker { kill(getpid(), SIGKILL) }
+                })
+            )
+            _ = try await engine.run(
+                projectID: projectID, root: work.appendingPathComponent("source"),
+                matcher: ExclusionMatcher(rules: []), snapshotID: "confirmed-before-crash"
+            )
+            die("backup returned without crashing at the confirmed commit")
+        } catch {
+            die("v3 commit crash fixture failed: \(error)")
+        }
+    }
+    semaphore.wait()
 
 case "bench":
     guard CommandLine.arguments.count >= 4 else { die("bench needs workDir fileCount") }

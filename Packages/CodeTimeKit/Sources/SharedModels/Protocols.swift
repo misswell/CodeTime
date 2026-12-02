@@ -208,7 +208,7 @@ public protocol CloudSnapshotIndex: Sendable {
 /// without materializing them in the backup process. The source is owned by
 /// the backup run and remains available until this call returns.
 public protocol StagedSnapshotIndex: CloudSnapshotIndex {
-    func importCommittedIndex(projectID: UUID, snapshotID: String, from stagingDatabase: URL) async throws
+    func importCommittedIndex(_ record: SnapshotRecordV3, from stagingDatabase: URL) async throws
 }
 
 public struct UploadTaskCursor: Sendable, Equatable {

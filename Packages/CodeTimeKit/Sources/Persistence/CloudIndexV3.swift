@@ -249,6 +249,19 @@ extension SQLiteStore {
         try snapshotRecords(projectID: projectID, limit: 1).first
     }
 
+    /// The manifest and its hash were persisted before attempting the marker.
+    /// The remote marker must still be confirmed before any row is repaired.
+    public func pendingCommitIndexRecords(after snapshotID: String, limit: Int = 64) throws -> [SnapshotRecordV3] {
+        try query("""
+            SELECT payload FROM v3_snapshot_index
+            WHERE snapshot_id > ? AND upload_state = 'uploaded' AND commit_state = 'pending'
+            ORDER BY snapshot_id LIMIT ?
+            """, [.text(snapshotID), .int(Int64(limit))]).map { row in
+                guard case .blob(let payload) = row[0] else { throw CocoaError(.fileReadCorruptFile) }
+                return try decode(SnapshotRecordV3.self, from: payload)
+            }
+    }
+
     public func updateSnapshotRecord(
         _ snapshotID: String,
         uploadState: SnapshotUploadState? = nil,
@@ -639,12 +652,27 @@ extension SQLiteStore {
 // MARK: - Engine seam
 
 extension SQLiteStore: StagedSnapshotIndex {
-    public func importCommittedIndex(projectID: UUID, snapshotID _: String, from stagingDatabase: URL) async throws {
+    public func importCommittedIndex(_ record: SnapshotRecordV3, from stagingDatabase: URL) async throws {
+        guard record.isCommitted, record.uploadState == .uploaded, record.manifestPayloadHash != nil else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
         try upsert("ATTACH DATABASE ? AS backup_staging", [.text(stagingDatabase.path)])
         defer { try? exec("DETACH DATABASE backup_staging;") }
-        let projectKey = projectID.uuidString
+        let projectKey = record.projectID.uuidString
         let timestamp = SQLValue.double(Date().timeIntervalSince1970)
         try transaction {
+            let newerCommit = try query("""
+                SELECT 1 FROM v3_snapshot_index
+                WHERE project_id = ? AND commit_state = 'committed' AND snapshot_id != ?
+                AND (created_at > ? OR (created_at = ? AND snapshot_id > ?)) LIMIT 1
+                """, [
+                    .text(projectKey), .text(record.snapshotID), .double(record.createdAt.timeIntervalSince1970),
+                    .double(record.createdAt.timeIntervalSince1970), .text(record.snapshotID),
+                ]).first != nil
+            try upsertSnapshotRecord(record)
+            // Recover the history record even if an intervening backup has
+            // already installed a newer file index for this same project.
+            guard !newerCommit else { return }
             try upsert("""
                 DELETE FROM v3_file_index WHERE project_id = ? AND NOT EXISTS (
                     SELECT 1 FROM backup_staging.files WHERE path = v3_file_index.relative_path

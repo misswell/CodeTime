@@ -39,6 +39,9 @@ final class CloudAccessCoordinatorTests: XCTestCase {
         }
 
         func isUbiquitous(_ url: URL) async -> Bool { true }
+        func downloadState(_ url: URL) async -> CloudItemState {
+            snapshot().contains(url) ? .notDownloaded : .current
+        }
 
         func snapshot() -> [URL] {
             lock.lock(); defer { lock.unlock() }

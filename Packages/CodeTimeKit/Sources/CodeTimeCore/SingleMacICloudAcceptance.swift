@@ -66,7 +66,7 @@ public enum SingleMacICloudAcceptance {
         let config: UploadQueueConfiguration
         let cache: DiskChunkCache
         let snapshot = "release-acceptance"
-        let fixturePaths = ["a.txt", "nested/tool"]
+        let fixturePaths = [".hidden", "a.txt", "nested/tool"]
         let mode = 0o751
         let mtime = Date(timeIntervalSince1970: 1_700_000_000)
 
@@ -115,6 +115,8 @@ public enum SingleMacICloudAcceptance {
             let fm = FileManager.default
             let folder = source.appendingPathComponent("nested")
             try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            try fm.createDirectory(at: folder.appendingPathComponent("empty"), withIntermediateDirectories: false)
+            try Data("hidden file\n".utf8).write(to: source.appendingPathComponent(".hidden"))
             try Data("CodeTime acceptance\n".utf8).write(to: source.appendingPathComponent("a.txt"))
             let tool = folder.appendingPathComponent("tool")
             var bytes = Data(count: 2 * 1024 * 1024)
@@ -198,20 +200,37 @@ public enum SingleMacICloudAcceptance {
                 throw Failure("fixture did not produce a pack and a standalone object")
             }
             let packURL = live.layout.packURL(smallPack)
-            _ = await ICloudEvictionManager().evictLocalCopies(of: [packURL])
-            var state = UbiquitousFiles.state(of: packURL)
-            for _ in 0..<30 where state != .notDownloaded {
-                try await Task.sleep(nanoseconds: 1_000_000_000)
-                state = UbiquitousFiles.state(of: URL(fileURLWithPath: packURL.path))
+            func providerStatus() throws -> URLUbiquitousItemDownloadingStatus? {
+                let fresh = URL(fileURLWithPath: packURL.path)
+                let values = try fresh.resourceValues(forKeys: [
+                    .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey, .ubiquitousItemDownloadingErrorKey,
+                ])
+                guard values.isUbiquitousItem == true else { throw Failure("acceptance pack is not an iCloud item") }
+                if let error = values.ubiquitousItemDownloadingError { throw error }
+                return values.ubiquitousItemDownloadingStatus
             }
-            guard state == .notDownloaded else { throw Failure("iCloud pack did not become dataless: \(state)") }
+            func expectStatus(_ expected: URLUbiquitousItemDownloadingStatus) async throws {
+                for _ in 0..<30 {
+                    if try providerStatus() == expected { return }
+                    try await Task.sleep(nanoseconds: 1_000_000_000)
+                }
+                throw Failure("iCloud pack did not reach status \(expected.rawValue)")
+            }
+            try await UbiquitousFiles.ensureDownloaded(packURL)
+            try await expectStatus(.current)
+            try await tracker.waitForUpload(packURL, timeout: 30)
+            let eviction = await ICloudEvictionManager().evictLocalCopies(of: [packURL])
+            guard eviction.failed.isEmpty, eviction.skippedNotUploaded.isEmpty else {
+                throw Failure("Provider rejected the local copy eviction")
+            }
+            try await expectStatus(.notDownloaded)
             let candidates = try await CloudRecoveryV3.scan(root: root, masterKey: key, access: ICloudCoordinatedFileAccess(), verifyData: true)
-            guard candidates.first?.restorable == true,
-                  UbiquitousFiles.state(of: URL(fileURLWithPath: packURL.path)) == .current else {
+            guard candidates.first?.restorable == true else {
                 throw Failure("iCloud discovery did not finish downloading and verifying the pack")
             }
+            try await expectStatus(.current)
             try emit("redownload_from_icloud", ["redownloaded": true],
-                     ["before": "notDownloaded", "after": "current", "pack_id": smallPack])
+                     ["before_eviction": "current", "before": "notDownloaded", "after": "current", "pack_id": smallPack])
 
             let destination = workspace.appendingPathComponent("restored", isDirectory: true)
             let restoreObject = files.first(where: { $0.path == "nested/tool" })?.chunks.first
@@ -268,12 +287,17 @@ public enum SingleMacICloudAcceptance {
             let tool = destination.appendingPathComponent("nested/tool")
             let attrs = try FileManager.default.attributesOfItem(atPath: tool.path)
             let link = try FileManager.default.destinationOfSymbolicLink(atPath: destination.appendingPathComponent("link").path)
+            let empty = destination.appendingPathComponent("nested/empty", isDirectory: true)
             guard report.metadataIncompleteCount == 0,
                   (attrs[.posixPermissions] as? NSNumber)?.intValue == mode,
                   let actualDate = attrs[.modificationDate] as? Date,
-                  abs(actualDate.timeIntervalSince(mtime)) < 1, link == "a.txt" else { throw Failure("restored metadata mismatch") }
+                  abs(actualDate.timeIntervalSince(mtime)) < 1, link == "a.txt",
+                  try FileManager.default.contentsOfDirectory(atPath: empty.path).isEmpty else {
+                throw Failure("restored metadata mismatch")
+            }
             try emit("metadata_and_symlinks", ["modes": true, "mtimes": true, "symlinks": true],
-                     ["mode": mode, "mtime": actualDate.timeIntervalSince1970, "link_target": link])
+                     ["mode": mode, "mtime": actualDate.timeIntervalSince1970, "link_target": link,
+                      "empty_directory": true, "hidden_file": copy[".hidden"] != nil])
         }
 
         func checkGC(store live: CloudObjectStoreV3, rootNode: String, packID: String, objectID: String) async throws {

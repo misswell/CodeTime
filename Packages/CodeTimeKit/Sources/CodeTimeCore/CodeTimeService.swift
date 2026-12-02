@@ -305,6 +305,7 @@ public actor CodeTimeService {
             if let resumed = await resumeV3Uploads(), resumed.failed > 0 {
                 await logger.warning("启动时仍有 \(resumed.failed) 个待上传任务失败，数据保留在 spool")
             }
+            await reconcileV3CommittedIndexes()
             _ = await processV3GCEpochs()
         } else {
         let engine = try await currentEngine()
@@ -660,7 +661,8 @@ public actor CodeTimeService {
                 Task {
                     await logger.warning(
                         "iCloud 已备份，但本地副本释放未完成："
-                        + "\(outcome.failed.count) 个失败，\(outcome.skippedNotUploaded.count) 个等待上传确认"
+                        + "\(outcome.failed.count) 个失败，\(outcome.skippedNotUploaded.count) 个等待上传确认，"
+                        + "\(outcome.awaitingRelease.count) 个驱逐请求仍待系统释放"
                     )
                 }
             },
@@ -718,6 +720,44 @@ public actor CodeTimeService {
         )
         v3QueueCache = queue
         return queue
+    }
+
+    /// Finish local bookkeeping for a commit produced by this Mac before a
+    /// failed or interrupted SQLite import. The exclusive operation lease keeps
+    /// a running backup from reading a changing file index.
+    func reconcileV3CommittedIndexes() async {
+        do {
+            guard !(try await database.pendingCommitIndexRecords(after: "", limit: 1)).isEmpty else { return }
+            let lease = try operationLeases.acquire(.exclusive)
+            defer { lease.release() }
+            let store = try await currentV3Store()
+            let key = try keychain.masterKey()
+            let deviceID = try currentDevice().id.uuidString
+            var cursor = ""
+            while !Task.isCancelled {
+                let records = try await database.pendingCommitIndexRecords(after: cursor)
+                guard let last = records.last else { return }
+                cursor = last.snapshotID
+                for record in records {
+                    do {
+                        try Task.checkCancellation()
+                        guard let commit = try await store.confirmedCommitForIndex(
+                            projectID: record.projectID, snapshotID: record.snapshotID
+                        ) else { continue }
+                        try await CommittedSnapshotIndexRecovery.rebuild(
+                            record: record, confirmedCommit: commit, deviceID: deviceID,
+                            masterKey: key, source: store, index: database, excluding: paths.root
+                        )
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        await logger.warning("本地快照索引恢复待重试（\(record.snapshotID)）：\(error.localizedDescription)")
+                    }
+                }
+            }
+        } catch {
+            await logger.warning("暂无法恢复已提交的快照索引：\(error.localizedDescription)")
+        }
     }
 
     private func v3RestoreCache(settings: AppSettings) -> DiskChunkCache {

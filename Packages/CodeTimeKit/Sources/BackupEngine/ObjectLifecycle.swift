@@ -23,6 +23,7 @@ actor ObjectRegistry {
 
     private var states: [String: State] = [:]
     private let storage: ProjectScanStaging?
+    var diskBytes: Int64 { storage?.diskBytes ?? 0 }
 
     init(known: [String: ChunkRecordV3]) {
         self.storage = nil
@@ -200,6 +201,8 @@ actor PackBuffer {
     private var uploadedLocations: [String: PackLocation] = [:]
     private var stagedIDs: Set<String> = []
     private var uploadedPacks = 0
+    private var inFlightBytes = 0
+    private(set) var peakPayloadBytes = 0
 
     init(
         threshold: Int,
@@ -245,6 +248,7 @@ actor PackBuffer {
         }
         pending.append((objectID, payload))
         pendingBytes += payload.count
+        peakPayloadBytes = max(peakPayloadBytes, pendingBytes + inFlightBytes)
         if pendingBytes >= builder.options.targetBytes {
             try await flush()
         }
@@ -278,6 +282,8 @@ actor PackBuffer {
 
     private func start(_ batch: FlushBatch) async throws -> [String: PackLocation] {
         inFlight = batch
+        inFlightBytes = batch.entries.reduce(0) { $0 + $1.payload.count }
+        peakPayloadBytes = max(peakPayloadBytes, inFlightBytes + pendingBytes)
         let task = Task { [self] in
             do {
                 let locations = try await perform(batch)
@@ -292,6 +298,7 @@ actor PackBuffer {
         defer {
             inFlight = nil
             inFlightTask = nil
+            inFlightBytes = 0
         }
         return try await task.value
     }

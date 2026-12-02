@@ -13,6 +13,11 @@ final class CloudFirstBackupEngineTests: XCTestCase {
     // MARK: - Doubles
 
     final class FakeSink: CloudObjectSink, @unchecked Sendable {
+        enum WriteStage: String, CaseIterable, Error {
+            case object, pack, node, manifest, commit
+        }
+
+        let failAt: WriteStage?
         var objects: [String: Data] = [:]
         var nodes: [String: DirectoryNode] = [:]
         var manifests: [String: Data] = [:]
@@ -21,6 +26,8 @@ final class CloudFirstBackupEngineTests: XCTestCase {
         private let lock = NSLock()
 
         var packedObjectIDs: Set<String> = []
+
+        init(failAt: WriteStage? = nil) { self.failAt = failAt }
 
         func hasObject(_ objectID: String) async throws -> Bool {
             lock.lock(); defer { lock.unlock() }
@@ -35,6 +42,7 @@ final class CloudFirstBackupEngineTests: XCTestCase {
         @discardableResult
         func putObject(_ payload: Data, objectID: String) async throws -> Bool {
             lock.lock(); defer { lock.unlock() }
+            if failAt == .object { throw WriteStage.object }
             if objects[objectID] != nil { return false }
             objects[objectID] = payload
             events.append("object:\(objectID)")
@@ -44,6 +52,7 @@ final class CloudFirstBackupEngineTests: XCTestCase {
         @discardableResult
         func putNode(_ node: DirectoryNode) async throws -> Bool {
             lock.lock(); defer { lock.unlock() }
+            if failAt == .node { throw WriteStage.node }
             if nodes[node.nodeID] != nil { return false }
             nodes[node.nodeID] = node
             events.append("node:\(node.nodeID)")
@@ -55,6 +64,7 @@ final class CloudFirstBackupEngineTests: XCTestCase {
         @discardableResult
         func putPack(_ payload: Data, packID: String) async throws -> Bool {
             lock.lock(); defer { lock.unlock() }
+            if failAt == .pack { throw WriteStage.pack }
             if packs[packID] != nil { return false }
             packs[packID] = payload
             if let entries = try? ObjectPackReader().entries(in: payload) {
@@ -71,6 +81,7 @@ final class CloudFirstBackupEngineTests: XCTestCase {
 
         func putManifest(_ payload: Data, projectID: UUID, snapshotID: String) async throws -> String {
             lock.lock(); defer { lock.unlock() }
+            if failAt == .manifest { throw WriteStage.manifest }
             manifests[snapshotID] = payload
             events.append("manifest:\(snapshotID)")
             return CanonicalHashing.sha256Hex(payload)
@@ -78,6 +89,7 @@ final class CloudFirstBackupEngineTests: XCTestCase {
 
         func putCommit(_ commit: SnapshotCommit) async throws {
             lock.lock(); defer { lock.unlock() }
+            if failAt == .commit { throw WriteStage.commit }
             guard let payload = manifests[commit.snapshotID],
                   CanonicalHashing.sha256Hex(payload) == commit.manifestPayloadHash else {
                 throw CloudObjectStoreV3ErrorShim.manifestHashMismatch
@@ -442,6 +454,43 @@ final class CloudFirstBackupEngineTests: XCTestCase {
             [],
             "相同内容必须共享同一批对象"
         )
+    }
+
+    func testDirectoryBudgetIncludesBothInlineFilesAndChildSummaries() throws {
+        let staging = try ProjectScanStaging(excluding: root)
+        try staging.stageFile(FileNode(path: "a.txt", kind: .file, size: 0))
+        try staging.stageDirectory("child")
+        let child = try XCTUnwrap(staging.nextDirectory(after: nil))
+        try staging.finishDirectory(child, node: DirectoryNode(path: "child", files: [], directories: []).withComputedID(), keyVersion: 1)
+        let parent = try XCTUnwrap(staging.nextDirectory(after: child))
+
+        XCTAssertNoThrow(try staging.checkDirectoryBudget(parent, maxEntries: 2))
+        XCTAssertThrowsError(try staging.checkDirectoryBudget(parent, maxEntries: 1)) { error in
+            guard case CloudFirstEngineError.directoryMetadataLimit(_, let entries, let bytes) = error else {
+                return XCTFail("unexpected error \(error)")
+            }
+            XCTAssertEqual(entries, 2)
+            XCTAssertGreaterThan(bytes, 0)
+        }
+        XCTAssertThrowsError(try staging.checkDirectoryBudget(parent, maxBytes: 1))
+    }
+
+    func testFailedObjectPackNodeManifestAndMarkerNeverPublishSnapshot() async throws {
+        for stage in FakeSink.WriteStage.allCases {
+            let sink = FakeSink(failAt: stage)
+            let index = FakeIndex()
+            let options = BackupRunOptions(packObjectsUpTo: stage == .object ? nil : 128 * 1024)
+            let engine = makeEngine(sink: sink, index: index, options: options)
+            do {
+                _ = try await engine.run(projectID: projectID, root: root, matcher: matcher())
+                XCTFail("\(stage.rawValue) failure unexpectedly backed up")
+            } catch {
+                XCTAssertTrue(String(describing: error).contains(stage.rawValue), "wrong stage: \(error)")
+            }
+            XCTAssertTrue(sink.commits.isEmpty, stage.rawValue)
+            let records = try await index.snapshotRecords(projectID: projectID, limit: 10)
+            XCTAssertFalse(records.contains(where: \.isCommitted), stage.rawValue)
+        }
     }
 
     func testStagedScanReusesAndRenamesFilesAcrossPages() async throws {

@@ -182,7 +182,7 @@ public struct CloudAccessCoordinator: Sendable {
             return expectsUbiquitous ? .uploading : .localDurable
         }
         if let error = values.ubiquitousItemUploadingError {
-            return .failed(error.localizedDescription)
+            return .failed(providerErrorDetail(error))
         }
         if values.ubiquitousItemIsUploaded == true {
             return .uploaded

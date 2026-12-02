@@ -454,23 +454,52 @@ public struct CloudObjectStoreV3: Sendable {
         guard case .exists(let entries) = listing else { return [] }
         var result: [SnapshotCommit] = []
         for entry in entries where entry.pathExtension == "commit" {
-            let data = try await readStrict(entry)
-            guard let commit = try? JSONDecoder().decode(SnapshotCommit.self, from: data) else {
-                throw CloudObjectStoreV3Error.notConfirmed("提交标记损坏：\(entry.lastPathComponent)")
+            if try await isVisibleCommit(at: entry) {
+                result.append(try await decodeCommit(at: entry))
             }
-            result.append(commit)
         }
         return result.sorted { $0.committedAt < $1.committedAt }
     }
 
     public func readCommit(projectID: UUID, snapshotID: String) async throws -> SnapshotCommit? {
         let url = layout.commitURL(projectID: projectID, snapshotID: snapshotID)
-        guard try existsStrict(url) else { return nil }
+        guard try existsStrict(url), try await isVisibleCommit(at: url) else { return nil }
+        return try await decodeCommit(at: url)
+    }
+
+    private func decodeCommit(at url: URL) async throws -> SnapshotCommit {
         let data = try await readStrict(url)
         do {
             return try JSONDecoder().decode(SnapshotCommit.self, from: data)
         } catch {
-            throw CloudObjectStoreV3Error.notConfirmed("提交标记损坏：\(snapshotID)")
+            throw CloudObjectStoreV3Error.notConfirmed("提交标记损坏：\(url.lastPathComponent)")
+        }
+    }
+
+    private func isVisibleCommit(at url: URL) async throws -> Bool {
+        switch await cloudAccess.uploadDisposition(url) {
+        case .uploaded: return true
+        case .localDurable: return localDurableIsUploaded
+        case .uploading, .missing, .failed: return false
+        case .metadataUnavailable(let detail):
+            throw CloudObjectStoreV3Error.notConfirmed("无法读取提交标记状态：\(detail)")
+        }
+    }
+
+    /// Reconciliation must not infer a published commit from its local file.
+    public func confirmedCommitForIndex(projectID: UUID, snapshotID: String) async throws -> SnapshotCommit? {
+        let url = layout.commitURL(projectID: projectID, snapshotID: snapshotID)
+        guard try existsStrict(url) else { return nil }
+        switch await cloudAccess.uploadDisposition(url) {
+        case .localDurable where !localDurableIsUploaded:
+            return nil
+        case .uploaded, .localDurable:
+            try await cloudAccess.waitForUpload(url)
+            return try await decodeCommit(at: url)
+        case .uploading, .missing:
+            return nil
+        case .failed(let detail), .metadataUnavailable(let detail):
+            throw CloudObjectLifecycleError.uploadNotConfirmed(objectID: snapshotID, detail: detail)
         }
     }
 
@@ -773,9 +802,10 @@ extension CloudObjectStoreV3: CloudGarbageCollectible {
         }
         var commits: [SnapshotCommit] = []
         for entry in entries where entry.pathExtension == "commit" {
-            let data = try await readStrict(entry)
-            do { commits.append(try JSONDecoder().decode(SnapshotCommit.self, from: data)) }
-            catch { throw CloudObjectStoreV3Error.notConfirmed("提交标记损坏：\(entry.lastPathComponent)") }
+            guard try await isVisibleCommit(at: entry) else {
+                throw CloudObjectStoreV3Error.notConfirmed("提交标记尚未获得上传确认：\(entry.lastPathComponent)")
+            }
+            commits.append(try await decodeCommit(at: entry))
         }
         return commits
     }

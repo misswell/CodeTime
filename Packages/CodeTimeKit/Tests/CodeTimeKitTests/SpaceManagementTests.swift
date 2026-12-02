@@ -102,10 +102,14 @@ final class SpaceManagementTests: XCTestCase {
         var uploaded: Set<String> = []
         var evicted: [String] = []
         var failing: Set<String> = []
+        var asynchronous: Set<String> = []
 
         func isUbiquitous(_ url: URL) async -> Bool { ubiquitous.contains(url.path) }
 
         func isUploaded(_ url: URL) async -> Bool { uploaded.contains(url.path) }
+        func downloadState(_ url: URL) async -> CloudItemState {
+            evicted.contains(url.path) && !asynchronous.contains(url.path) ? .notDownloaded : .current
+        }
 
         func evict(_ url: URL) async throws {
             if failing.contains(url.path) { throw NSError(domain: "probe", code: 1) }
@@ -147,5 +151,25 @@ final class SpaceManagementTests: XCTestCase {
         XCTAssertEqual(outcome.evicted, 1)
         XCTAssertEqual(outcome.failed.map(\.path), [second.path])
         XCTAssertFalse(outcome.isComplete)
+    }
+
+    func testEvictionRequestRemainsPendingUntilProviderReportsDataless() async {
+        let probe = FakeProbe()
+        let url = cacheRoot.appendingPathComponent("slow.bin")
+        probe.ubiquitous = [url.path]
+        probe.uploaded = [url.path]
+        probe.asynchronous = [url.path]
+        let manager = ICloudEvictionManager(probe: probe)
+
+        let pending = await manager.evictLocalCopies(of: [url])
+        XCTAssertEqual(pending.evicted, 0)
+        XCTAssertEqual(pending.awaitingRelease, [url])
+        XCTAssertFalse(pending.isComplete)
+
+        probe.asynchronous = []
+        let verified = await manager.evictLocalCopies(of: [url])
+        XCTAssertEqual(verified.alreadyReleased, 1)
+        XCTAssertEqual(probe.evicted, [url.path], "Already dataless data needs no second request")
+        XCTAssertTrue(verified.isComplete)
     }
 }

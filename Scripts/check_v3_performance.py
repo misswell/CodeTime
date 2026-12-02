@@ -75,6 +75,33 @@ def check_large_file(transcript: str, require_restore: bool) -> None:
             raise ValueError("10 GiB restore did not verify the complete file and metadata")
 
 
+def resource_samples(transcript: str, backup: dict, restore: dict | None) -> list[dict]:
+    fields = (
+        "residentBytes", "processPeakRSSBytes", "temporaryIndexPhysicalBytes", "peakPackPayloadBytes",
+        "spoolPhysicalBytes", "indexDirectoryPhysicalBytes", "cachePhysicalBytes",
+        "localMirrorPhysicalBytes", "volumeAvailableBytes",
+    )
+    required = {"scan", "reusePreflight", "upload", "merkle", "verifyReferences", "commitMarker", "localIndex"}
+    prefix = "V3PERF_PHASE "
+    rows = [json.loads(line[len(prefix):]) for line in transcript.splitlines() if line.startswith(prefix)]
+    if not all(isinstance(row, dict) and all(type(row.get(key)) is int and row[key] >= 0 for key in fields)
+               for row in rows):
+        raise ValueError("candidate has invalid RSS or disk samples")
+    for run in ("first", "incremental"):
+        if {row.get("phase") for row in rows if row.get("run") == run} != required:
+            raise ValueError(f"{run} backup is missing resource phases")
+    if restore is None:
+        raise ValueError("candidate resource reporting requires a verified restore")
+    for label, record, keys in (
+        ("backup", backup, ("sampledVolumeGrowthBytes", "peakSpoolPayloadBytes", "sqliteDatabaseBytes", "sqliteWALBytes")),
+        ("restore", restore, ("sampledVolumeGrowthBytes",)),
+    ):
+        for key in keys:
+            if type(record.get(key)) is not int or record[key] < 0:
+                raise ValueError(f"{label} missing a valid {key}")
+    return rows
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
@@ -84,6 +111,7 @@ def main() -> None:
     parser.add_argument("--require-restore", action="store_true")
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--require-resource-samples", action="store_true")
     args = parser.parse_args()
     if args.report and (not args.binary or not args.require_restore):
         parser.error("--report requires --binary and --require-restore")
@@ -97,10 +125,11 @@ def main() -> None:
         print("v3 performance gate (10 GiB file): PASS")
         return
     result, restored = read_metrics(text, args.files, args.require_restore)
+    phases = resource_samples(text, result, restored) if args.report or args.require_resource_samples else []
     if args.report:
         report = {
             **ci_identity(), "configuration": "release", "gate": "PASS", "backup": result,
-            "restore": restored, "transcript_sha256": hashlib.sha256(transcript).hexdigest(),
+            "restore": restored, "resource_phases": phases, "transcript_sha256": hashlib.sha256(transcript).hexdigest(),
             "benchmark_binary_sha256": hashlib.sha256(args.binary.read_bytes()).hexdigest(),
         }
         args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
