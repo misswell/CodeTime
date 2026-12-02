@@ -1,7 +1,15 @@
 name: v3 performance
 
 on:
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_candidate:
+        required: true
+        type: boolean
   schedule:
     - cron: '0 2 * * 0'
 
@@ -9,28 +17,84 @@ permissions:
   contents: read
 
 jobs:
-  million-files:
+  local-mirror:
+    name: v3 local mirror (${{ matrix.files }} files)
     runs-on: macos-15
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        files: ${{ fromJSON(inputs.release_candidate && '[100000,1000000]' || ((github.event_name == 'push' || github.event_name == 'pull_request') && '[100000]') || '[1000000]') }}
     steps:
       - uses: actions/checkout@v4
       - name: Build release benchmark
         run: swift build --package-path Packages/CodeTimeKit -c release --product V3Acceptance
-      - name: Check one million files on a local mirror
+      - name: Verify backup, incremental reuse and full restore
         shell: bash
+        env:
+          FILE_COUNT: ${{ matrix.files }}
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/v3-performance.log"
           work="$(mktemp -d "$RUNNER_TEMP/codetime-v3.XXXXXX")"
           trap 'rm -rf "$work"' EXIT
           printf 'commit=%s\nrun=%s\nattempt=%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$log"
+          sw_vers >> "$log"
+          sysctl hw.model hw.memsize hw.logicalcpu >> "$log"
+          sysctl machdep.cpu.brand_string >> "$log" 2>/dev/null || uname -m >> "$log"
+          swift --version >> "$log"
           binary_dir="$(swift build --package-path Packages/CodeTimeKit -c release --show-bin-path)"
-          "$binary_dir/V3Acceptance" perf "$work" small 1000000 1024 2>&1 | tee -a "$log"
-          python3 Scripts/check_v3_performance.py "$log" 2>&1 | tee -a "$log"
+          binary="$binary_dir/V3Acceptance"
+          "$binary" perf "$work" small "$FILE_COUNT" 1024 2>&1 | tee -a "$log"
+          "$binary" restore-perf "$work" "$work/restored" 2>&1 | tee -a "$log"
+          python3 Scripts/check_v3_performance.py "$log" --files "$FILE_COUNT" --require-restore \
+            --binary "$binary" --report "$RUNNER_TEMP/v3-performance.json"
       - name: Archive benchmark result
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: codetime-v3-performance-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/v3-performance.log
+          name: codetime-v3-performance-${{ matrix.files }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/v3-performance.log
+            ${{ runner.temp }}/v3-performance.json
+          if-no-files-found: ignore
+
+  weekly-large-file:
+    if: github.event_name == 'schedule'
+    name: v3 large file (${{ matrix.fixture.name }})
+    runs-on: macos-15
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        fixture:
+          - { name: regular, ratio: '1.0' }
+          - { name: sparse, ratio: '0.01' }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build release benchmark
+        run: swift build --package-path Packages/CodeTimeKit -c release --product V3Acceptance
+      - name: Check backup and restore of a 10 GiB file
+        shell: bash
+        env:
+          PHYSICAL_RATIO: ${{ matrix.fixture.ratio }}
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/v3-large-file.log"
+          work="$(mktemp -d "$RUNNER_TEMP/codetime-v3.XXXXXX")"
+          trap 'rm -rf "$work"' EXIT
+          printf 'commit=%s\nrun=%s\nattempt=%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$log"
+          sw_vers >> "$log"
+          sysctl hw.model hw.memsize hw.logicalcpu >> "$log"
+          swift --version >> "$log"
+          binary_dir="$(swift build --package-path Packages/CodeTimeKit -c release --show-bin-path)"
+          "$binary_dir/V3Acceptance" perf "$work" large 10737418240 "$PHYSICAL_RATIO" 2>&1 | tee -a "$log"
+          "$binary_dir/V3Acceptance" restore-perf "$work" "$work/restored" 2>&1 | tee -a "$log"
+          python3 Scripts/check_v3_performance.py "$log" --large --require-restore
+      - name: Archive benchmark result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: codetime-v3-large-${{ matrix.fixture.name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/v3-large-file.log
           if-no-files-found: ignore

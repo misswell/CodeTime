@@ -66,5 +66,7 @@ SMALL_FIXTURE="$(mktemp -d)"
 ## 真实环境阻塞
 
 - 2 MiB iCloud Drive 探测在实际 provider 上传时返回 `NSCocoaErrorDomain 4355`。探测文件已清理。 [探测原始输出](TestArtifacts/icloud-provider-probe-4355-20261130.log)
+
+2026-12-02 复测使用带目标容器权限的 Apple Development 签名包。容器可解析且账户 token 存在，实际 Provider 上传仍返回 `4355`。驱逐、重下载和恢复未执行。本文其余结果保留 11 月 30 日的基线口径。 [当前 iCloud 验收状态](ICLOUD_ACCEPTANCE_STATUS.md) · [当前性能验收](PERFORMANCE.md)
 - 本次 BetaICloud 构建缺少匹配 `com.codetime.app` 且含 `iCloud.com.codetime.app` 的 Mac Development provisioning profile，未进入签名 App 上传。签名候选的单 Mac 上传、驱逐、重下载、恢复和中断场景仍为 **BLOCKED**。
 - 全随机 100 GB 全量备份为 **NOT RUN**。内部卷约 28–30 GiB 可用，外接卷约 45 GiB 且根目录 ACL 拒绝新增文件与目录。实际随机数据与备份对象需要更大的可写卷。

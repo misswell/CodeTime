@@ -179,8 +179,9 @@ public struct CloudFirstBackupEngine: Sendable {
     ) async throws -> BackupRunReport {
         if isCancelled() { throw CloudFirstEngineError.cancelled }
 
+        let staging = try ProjectScanStaging(excluding: root)
         let scanner = ProjectScanner(matcher: matcher, options: scanOptions)
-        var scan = scanner.scan(root: root, isCancelled: isCancelled)
+        let scan = try staging.scan(with: scanner, root: root, isCancelled: isCancelled)
         if isCancelled() { throw CloudFirstEngineError.cancelled }
         if !scan.isComplete && !options.allowIncompleteScan {
             throw CloudFirstEngineError.scanIncomplete(
@@ -189,17 +190,6 @@ public struct CloudFirstBackupEngine: Sendable {
             )
         }
 
-        var previousFiles = try await index.fileNodes(projectID: projectID)
-        // The previous index and live scan must use the same path ordering.
-        // SQLite's default collation and Swift's Unicode ordering can differ.
-        previousFiles.sort { $0.path < $1.path }
-        var uniqueCount = 0
-        for offset in previousFiles.indices {
-            if uniqueCount > 0, previousFiles[uniqueCount - 1].path == previousFiles[offset].path { continue }
-            if offset != uniqueCount { previousFiles[uniqueCount] = previousFiles[offset] }
-            uniqueCount += 1
-        }
-        previousFiles.removeSubrange(uniqueCount...)
         let parent = try await index
             .snapshotRecords(projectID: projectID, limit: 20)
             .first { $0.isCommitted }
@@ -207,30 +197,44 @@ public struct CloudFirstBackupEngine: Sendable {
         var report = BackupRunReport(
             snapshotID: snapshotID,
             parentSnapshotID: parent?.snapshotID,
-            filesScanned: scan.fileCount,
+            filesScanned: staging.fileCount,
             excludedFileCount: scan.excludedCount,
             excludedSize: scan.excludedBytes
         )
 
         let encoder = ObjectEncoder(masterKey: masterKey)
-        var knownChunks = try await index.knownChunks(
-            Array(previousFiles.lazy.flatMap { $0.chunks.lazy.map(\.objectID) })
-        )
+        let batchSize = 512
+        var previousPath: String?
+        while true {
+            if isCancelled() { throw CloudFirstEngineError.cancelled }
+            let page = try await index.fileNodes(projectID: projectID, after: previousPath, limit: batchSize)
+            guard let last = page.last else { break }
+            previousPath = last.path
+            try staging.requestChunks(in: page)
+            if page.count < batchSize { break }
+        }
         // A local SQLite row is not proof that the cloud object still exists.
         // Probe remote metadata before seeding the registry or reusing a file
         // node; a stale row must force a re-read/re-upload, never a snapshot that
         // references bytes iCloud no longer has.
-        var remoteReadyIDs = try await verifiedRemoteObjectIDs(in: knownChunks)
-        let registry = ObjectRegistry(
-            known: knownChunks.filter { remoteReadyIDs.contains($0.key) }
-        )
-        knownChunks.removeAll(keepingCapacity: false)
+        let registry = try ObjectRegistry(excluding: root)
+        var lastObjectID = ""
+        while true {
+            if isCancelled() { throw CloudFirstEngineError.cancelled }
+            let ids = try staging.requestedChunkPage(after: lastObjectID, limit: batchSize)
+            guard let last = ids.last else { break }
+            lastObjectID = last
+            let chunks = try await index.knownChunks(ids)
+            let readyIDs = try await verifiedRemoteObjectIDs(in: chunks, staging: staging)
+            try await registry.seedConfirmed(chunks, readyIDs: readyIDs)
+        }
         var packBuffer = options.packObjectsUpTo.map {
             PackBuffer(
                 threshold: $0,
                 sink: sink,
                 builder: ObjectPackBuilder(),
-                registry: registry
+                registry: registry,
+                keepUploadedLocations: false
             )
         }
 
@@ -239,39 +243,43 @@ public struct CloudFirstBackupEngine: Sendable {
         let now = clock()
         let forceFullRead = options.verifyUnchangedContentDaily
             && parent.map { !Calendar.current.isDate($0.createdAt, inSameDayAs: now) } == true
-        var pending: [Int] = []
-        var produced: [FileNode] = []
-        var previousOffset = 0
-        var lastMatched: FileNode?
-        for offset in scan.entries.indices where scan.entries[offset].kind != .directory {
-            let entry = scan.entries[offset]
-            while previousOffset < previousFiles.count, previousFiles[previousOffset].path < entry.path {
-                report.filesRemoved += 1
-                previousOffset += 1
+        try staging.stageDirectory("")
+        var history = FileIndexCursor(index: index, projectID: projectID, pageSize: batchSize)
+        var previous = try await history.next()
+        var lastScanPath: String?
+        while true {
+            if isCancelled() { throw CloudFirstEngineError.cancelled }
+            let entries = try staging.entries(after: lastScanPath, limit: batchSize)
+            guard let last = entries.last else { break }
+            lastScanPath = last.path
+
+            var pending: [ScannedEntry] = []
+            var completed: [FileNode] = []
+            var directories: [ScannedEntry] = []
+            for entry in entries {
+                if entry.kind == .directory {
+                    directories.append(entry)
+                    continue
+                }
+
+                while let file = previous, file.path.utf8.lexicographicallyPrecedes(entry.path.utf8) {
+                    previous = try await history.next()
+                    report.filesRemoved += 1
+                    if isCancelled() { throw CloudFirstEngineError.cancelled }
+                }
+                if let file = previous, file.path.utf8.elementsEqual(entry.path.utf8) {
+                    previous = try await history.next()
+                    if !forceFullRead, Self.looksUnchanged(entry: entry, previous: file),
+                       try await registry.hasConfirmedLocations(for: file.chunks) {
+                        completed.append(file)
+                        report.filesReused += 1
+                        continue
+                    }
+                }
+                pending.append(entry)
             }
 
-            if previousOffset < previousFiles.count, previousFiles[previousOffset].path == entry.path {
-                lastMatched = previousFiles[previousOffset]
-                previousOffset += 1
-            }
-            if let previous = lastMatched, previous.path == entry.path, !forceFullRead,
-               Self.looksUnchanged(entry: entry, previous: previous),
-               previous.chunks.allSatisfy({ remoteReadyIDs.contains($0.objectID) }) {
-                produced.append(previous)
-                report.filesReused += 1
-            } else {
-                pending.append(offset)
-            }
-        }
-        report.filesRemoved += previousFiles.count - previousOffset
-        report.filesChanged = pending.count
-        previousFiles.removeAll(keepingCapacity: false)
-        remoteReadyIDs.removeAll(keepingCapacity: false)
-
-        if isCancelled() { throw CloudFirstEngineError.cancelled }
-
-        if !pending.isEmpty {
-            produced.reserveCapacity(produced.count + pending.count)
+            report.filesChanged += pending.count
             try await withThrowingTaskGroup(of: (FileNode, FileOutcome).self) { group in
                 var nextOffset = 0
                 let window = min(options.uploadConcurrency, pending.count)
@@ -282,7 +290,7 @@ public struct CloudFirstBackupEngine: Sendable {
                     // to settle before the snapshot is abandoned.
                     guard !isCancelled() else { return }
                     guard nextOffset < pending.count else { return }
-                    let entry = scan.entries[pending[nextOffset]]
+                    let entry = pending[nextOffset]
                     nextOffset += 1
                     group.addTask { [packBuffer] in
                         try await self.buildFileNode(
@@ -298,8 +306,7 @@ public struct CloudFirstBackupEngine: Sendable {
 
                 for _ in 0..<window { enqueue() }
                 while let (node, outcome) = try await group.next() {
-                    // MerkleTreeBuilder sorts by path before hashing.
-                    produced.append(node)
+                    completed.append(node)
                     report.bytesRead += outcome.bytesRead
                     report.bytesUploaded += outcome.bytesUploaded
                     report.bytesDeduped += outcome.bytesDeduped
@@ -308,26 +315,27 @@ public struct CloudFirstBackupEngine: Sendable {
                     enqueue()
                 }
             }
+            try staging.transaction {
+                for entry in directories {
+                    try staging.stageDirectory(entry.path, metadata: DirectoryMetadata(
+                        path: entry.path, mode: entry.mode, modifiedAt: entry.modifiedAt
+                    ))
+                }
+                for file in completed { try staging.stageFile(file) }
+            }
         }
-        pending.removeAll(keepingCapacity: false)
-
+        while previous != nil {
+            if isCancelled() { throw CloudFirstEngineError.cancelled }
+            report.filesRemoved += 1
+            previous = try await history.next()
+        }
         // Flush packs and rewrite the references that landed in one. A cancelled
         // run still lets an in-progress pack finish: those bytes are safe to reuse
         // and deleting them would only waste work; it must not publish, though.
         if let packBuffer {
             do {
-                let locations = try await packBuffer.finalize()
+                _ = try await packBuffer.finalize()
                 report.packsUploaded = await packBuffer.uploadedPackCount
-                if !locations.isEmpty {
-                    for file in produced.indices {
-                        for chunk in produced[file].chunks.indices {
-                            let id = produced[file].chunks[chunk].objectID
-                            guard let location = locations[id] else { continue }
-                            produced[file].chunks[chunk].packID = location.packID
-                            produced[file].chunks[chunk].packOffset = location.offset
-                        }
-                    }
-                }
             } catch let error as UploadQueueError {
                 throw Self.mapUploadError(error)
             }
@@ -336,42 +344,44 @@ public struct CloudFirstBackupEngine: Sendable {
         packBuffer = nil
         await registry.discardFinishedRun()
 
-        // Structural entries (including empty directories) must survive a restore.
-        var directoryMetadata: [String: DirectoryMetadata] = [:]
-        for entry in scan.entries where entry.kind == .directory {
-            produced.append(FileNode(path: entry.path, kind: .directory, size: 0))
-            directoryMetadata[entry.path] = DirectoryMetadata(
-                path: entry.path, mode: entry.mode, modifiedAt: entry.modifiedAt
-            )
-        }
-        scan.entries.removeAll(keepingCapacity: false)
-        // From here on the run publishes metadata. A cancelled run must leave the
-        // version invisible: uploaded objects stay reusable, but no nodes,
-        // manifest or commit marker are published.
-        if isCancelled() { throw CloudFirstEngineError.cancelled }
-        let tree = MerkleTreeBuilder().buildInPlace(
-            fileNodes: &produced,
-            directoryMetadata: directoryMetadata
-        )
-        directoryMetadata.removeAll(keepingCapacity: false)
-
-        // Nodes are content addressed: unchanged subtrees upload nothing.
-        var nodesUploaded = 0
-        for node in tree.directories {
+        // Build and publish one directory at a time. Its parents need only the
+        // resulting directory entry, which stays in the run's scratch database.
+        var cursor: ProjectScanStaging.Directory?
+        var rootNodeID = ""
+        var fileCount = 0
+        while let directory = try staging.nextDirectory(after: cursor) {
             if isCancelled() { throw CloudFirstEngineError.cancelled }
-            if try await sink.putNode(node) { nodesUploaded += 1 }
+            cursor = directory
+            var files = try staging.files(in: directory)
+            let packLocations = try await registry.newPackLocations(for: files)
+            for index in files.indices {
+                for offset in files[index].chunks.indices {
+                    let id = files[index].chunks[offset].objectID
+                    guard let location = packLocations[id] else { continue }
+                    files[index].chunks[offset].packID = location.packID
+                    files[index].chunks[offset].packOffset = location.offset
+                }
+                files[index] = files[index].withComputedID()
+            }
+            let node = DirectoryNode(
+                path: directory.path, files: files, directories: try staging.childEntries(in: directory),
+                mode: directory.metadata?.mode, modifiedAt: directory.metadata?.modifiedAt
+            ).withComputedID()
+            if try await sink.putNode(node) { report.nodesUploaded += 1 }
+            try staging.finishDirectory(directory, node: node, keyVersion: encoder.keyVersion)
+            report.nodeCount += 1
+            if directory.path.isEmpty {
+                rootNodeID = node.nodeID
+                fileCount = node.fileCount
+                report.totalBytes = node.totalBytes
+            }
         }
-        if isCancelled() { throw CloudFirstEngineError.cancelled }
-        if try await sink.putNode(tree.root) { nodesUploaded += 1 }
-        report.nodesUploaded = nodesUploaded
-        report.nodeCount = tree.nodeCount
-        report.totalBytes = tree.totalBytes
 
         // Final barrier before publishing metadata: every chunk the tree will
         // reference must be durably present and, where the production sink
         // supports it, content-validated. A deletion/corruption between upload
         // and commit must not produce an unrecoverable snapshot.
-        try await assertAllReferencesDurable(tree.files)
+        try await assertAllReferencesDurable(staging, isCancelled: isCancelled)
 
         if isCancelled() { throw CloudFirstEngineError.cancelled }
         let manifest = SnapshotManifest(
@@ -380,10 +390,10 @@ public struct CloudFirstBackupEngine: Sendable {
             deviceID: deviceID,
             createdAt: clock(),
             parentSnapshotID: parent?.snapshotID,
-            rootNodeID: tree.root.nodeID,
-            fileCount: tree.fileCount,
-            totalBytes: tree.totalBytes,
-            chunkCount: Set(tree.files.lazy.flatMap { $0.chunks.lazy.map(\.objectID) }).count,
+            rootNodeID: rootNodeID,
+            fileCount: fileCount,
+            totalBytes: report.totalBytes,
+            chunkCount: try staging.finalChunkCount(),
             formatVersion: CloudFormatV3.version,
             keyVersion: encoder.keyVersion
         )
@@ -398,7 +408,7 @@ public struct CloudFirstBackupEngine: Sendable {
             projectID: projectID,
             parentSnapshotID: parent?.snapshotID,
             createdAt: manifest.createdAt,
-            rootNodeID: tree.root.nodeID,
+            rootNodeID: rootNodeID,
             fileCount: manifest.fileCount,
             totalBytes: manifest.totalBytes,
             uploadState: .uploading,
@@ -427,7 +437,7 @@ public struct CloudFirstBackupEngine: Sendable {
             parentSnapshotID: parent?.snapshotID,
             committedAt: clock(),
             manifestPayloadHash: manifestHash,
-            nodeCount: tree.nodeCount,
+            nodeCount: report.nodeCount,
             fileCount: manifest.fileCount,
             totalBytes: manifest.totalBytes,
             formatVersion: CloudFormatV3.version
@@ -438,24 +448,14 @@ public struct CloudFirstBackupEngine: Sendable {
 
         // Index the committed tree. A crash here costs a rescan, never a false
         // "backed up", because the commit is already the source of truth.
-        try await index.replaceFileIndex(
-            projectID: projectID,
-            files: tree.files,
-            snapshotID: snapshotID
-        )
-        var chunkRecords: [String: ChunkRecordV3] = [:]
-        for ref in tree.files.lazy.flatMap(\.chunks) where chunkRecords[ref.objectID] == nil {
-            chunkRecords[ref.objectID] = ChunkRecordV3(
-                objectID: ref.objectID,
-                plaintextSize: Int(ref.plaintextSize),
-                storedSize: Int(ref.storedSize),
-                keyVersion: encoder.keyVersion,
-                packID: ref.packID,
-                packOffset: ref.packOffset,
-                verifiedAt: nil // an upload is not a verified download
+        if let index = index as? any StagedSnapshotIndex {
+            try await index.importCommittedIndex(
+                projectID: projectID, snapshotID: snapshotID, from: staging.databaseURL
             )
+        } else {
+            try await index.replaceFileIndex(projectID: projectID, files: staging.filesForSmallIndex(), snapshotID: snapshotID)
+            try await index.upsertChunks(staging.chunksForSmallIndex())
         }
-        try await index.upsertChunks(Array(chunkRecords.values))
 
         report.committed = true
         report.manifestPayloadHash = manifestHash
@@ -466,6 +466,36 @@ public struct CloudFirstBackupEngine: Sendable {
             report.notes.append("已按排除规则跳过 \(scan.excludedCount) 项（\(scan.excludedBytes) 字节）")
         }
         return report
+    }
+
+    private struct FileIndexCursor {
+        let index: CloudSnapshotIndex
+        let projectID: UUID
+        let pageSize: Int
+        private var lastPath: String?
+        private var buffer: [FileNode] = []
+        private var offset = 0
+        private var reachedEnd = false
+
+        init(index: CloudSnapshotIndex, projectID: UUID, pageSize: Int) {
+            self.index = index
+            self.projectID = projectID
+            self.pageSize = pageSize
+        }
+
+        mutating func next() async throws -> FileNode? {
+            if offset == buffer.count {
+                guard !reachedEnd else { return nil }
+                buffer = try await index.fileNodes(projectID: projectID, after: lastPath, limit: pageSize)
+                offset = 0
+                reachedEnd = buffer.count < pageSize
+                lastPath = buffer.last?.path
+            }
+            guard offset < buffer.count else { return nil }
+            let file = buffer[offset]
+            offset += 1
+            return file
+        }
     }
 
     // MARK: - Per file
@@ -554,7 +584,7 @@ public struct CloudFirstBackupEngine: Sendable {
                     outcome.bytesRead += Int64(chunk.size)
 
                     let objectID = encoder.objectID(for: chunk.data)
-                    if let ready = await registry.readyLocation(objectID) {
+                    if let ready = try await registry.readyLocation(objectID) {
                         outcome.bytesDeduped += Int64(chunk.size)
                         outcome.objectsReused += 1
                         // A packed chunk must keep its pack reference: the object
@@ -639,7 +669,7 @@ public struct CloudFirstBackupEngine: Sendable {
                                 payload: encoded.payload,
                                 storedSize: encoded.storedSize
                             )
-                            await registry.complete(objectID, location: location)
+                            try await registry.complete(objectID, location: location)
                             outcome.bytesUploaded += Int64(encoded.storedSize)
                             outcome.objectsUploaded += 1
                             refs.append(
@@ -719,26 +749,29 @@ public struct CloudFirstBackupEngine: Sendable {
         }
     }
 
-    private func assertAllReferencesDurable(_ files: [FileNode]) async throws {
-        var records: [String: ChunkRecordV3] = [:]
-        for file in files {
-            for chunk in file.chunks where records[chunk.objectID] == nil {
-                records[chunk.objectID] = ChunkRecordV3(
-                    objectID: chunk.objectID,
-                    plaintextSize: Int(chunk.plaintextSize),
-                    storedSize: Int(chunk.storedSize),
-                    keyVersion: ObjectEncoder(masterKey: masterKey).keyVersion,
-                    packID: chunk.packID,
-                    packOffset: chunk.packOffset
-                )
+    private func assertAllReferencesDurable(
+        _ staging: ProjectScanStaging,
+        isCancelled: @Sendable () -> Bool
+    ) async throws {
+        var cursor = ""
+        let window = max(1, options.uploadConcurrency)
+        while true {
+            if isCancelled() { throw CloudFirstEngineError.cancelled }
+            let locations = try staging.locationPage(after: cursor, limit: window)
+            guard let last = locations.last else { return }
+            cursor = last.key
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for location in locations {
+                    group.addTask {
+                        guard try await self.probeRemoteDurability(kind: location.kind, id: location.id) else {
+                            throw CloudFirstEngineError.referenceNotDurable(
+                                objectID: location.id, detail: "Commit 前最终一致性检查失败（\(location.kind)）"
+                            )
+                        }
+                    }
+                }
+                try await group.waitForAll()
             }
-        }
-        let ready = try await verifiedRemoteObjectIDs(in: records)
-        if let missing = records.keys.first(where: { !ready.contains($0) }) {
-            throw CloudFirstEngineError.referenceNotDurable(
-                objectID: missing,
-                detail: "Commit 前最终一致性检查失败"
-            )
         }
     }
 
@@ -749,7 +782,8 @@ public struct CloudFirstBackupEngine: Sendable {
     /// `.failed` is treated as not reusable (the caller will re-upload it);
     /// `.inaccessible` aborts because the true state is unknown.
     private func verifiedRemoteObjectIDs(
-        in known: [String: ChunkRecordV3]
+        in known: [String: ChunkRecordV3],
+        staging: ProjectScanStaging
     ) async throws -> Set<String> {
         var packIDs = Set<String>()
         var standaloneIDs = Set<String>()
@@ -765,15 +799,22 @@ public struct CloudFirstBackupEngine: Sendable {
         var probes: [(key: String, kind: String, id: String)] = []
         probes.append(contentsOf: packIDs.map { ("pack:" + $0, "pack", $0) })
         probes.append(contentsOf: standaloneIDs.map { ("object:" + $0, "object", $0) })
-        guard !probes.isEmpty else { return [] }
-
         var ready = Set<String>()
+        var pending: [(key: String, kind: String, id: String)] = []
+        for probe in probes {
+            if let result = try staging.preflightResult(for: probe.key) {
+                if result { ready.insert(probe.key) }
+            } else {
+                pending.append(probe)
+            }
+        }
+        var results: [String: Bool] = [:]
         try await withThrowingTaskGroup(of: (String, Bool).self) { group in
             var next = 0
-            let window = min(max(1, options.uploadConcurrency), probes.count)
+            let window = min(max(1, options.uploadConcurrency), pending.count)
             func enqueue() {
-                guard next < probes.count else { return }
-                let probe = probes[next]
+                guard next < pending.count else { return }
+                let probe = pending[next]
                 next += 1
                 group.addTask {
                     (probe.key, try await self.probeRemoteDurability(kind: probe.kind, id: probe.id))
@@ -782,9 +823,11 @@ public struct CloudFirstBackupEngine: Sendable {
             for _ in 0..<window { enqueue() }
             while let result = try await group.next() {
                 if result.1 { ready.insert(result.0) }
+                results[result.0] = result.1
                 enqueue()
             }
         }
+        try staging.savePreflightResults(results)
 
         var result = Set<String>()
         for (id, record) in known {

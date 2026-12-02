@@ -4,11 +4,13 @@
 
 | 标签 | 渠道 | 要求 |
 |---|---|---|
-| `v1.0.0-beta.*` | 预发布 | 全量回归 + 静态 Entitlements；ad-hoc 签名；不得声明 iCloud 已验收 |
+| `v1.0.0-beta.6` | 预发布 | 全量回归、候选提交性能报告、Developer ID 签名、同一候选包的真实单 Mac iCloud 往返 |
 | `v1.0.0-rc.*` | 预发布 | beta 门禁 + Release 构建 + 真实环境验收记录 |
 | `v1.0.0` | 正式版 | 全部门禁 + Developer ID + 公证 + stapling + 单 Mac iCloud 验收 |
 
 `Scripts/package_release.sh` 只接受 stable 渠道（`CODETIME_RELEASE_CHANNEL=stable`），要求 tag 与版本一致，并发布阶段校验与候选 ZIP 绑定的单 Mac iCloud 运行证据；手动 workflow 需填写 `version`（beta/rc 还需 `prerelease`），工作流会用解析后的 tag。
+
+Beta 构建运行归档候选包。真实单 Mac 验收通过后，在 `release-acceptance` 归档与候选 ZIP 摘要一致的报告和证据。发布运行手动提供候选构建的 `candidate_run_id`，工作流校验同一提交的两份性能报告并下载原候选安装包。
 
 ## 1. 代码与测试门禁
 

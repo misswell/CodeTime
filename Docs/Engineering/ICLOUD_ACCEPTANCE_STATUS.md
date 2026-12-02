@@ -1,12 +1,19 @@
-# 真实 iCloud 双 Mac 验收状态
+# 真实 iCloud 验收状态
 
-状态：**SIGNING READY / UPLOAD BLOCKED**（最近更新：2026-11-11T15:10Z）
+最近一次实测为 2026-12-02。**开发签名已验证，单 Mac 上传受阻。**
 
-已完成：PLA 已接受；`com.codetime.app` Bundle ID 已创建；ICLOUD capability 已启用；
-`iCloud.com.codetime.app` 已在 Developer Portal 注册并关联；Mac Development profile
-已生成；BetaICloud 已用该 profile 构建并验证通过；App entitlement 含
-`iCloud.com.codetime.app` 与 `CloudDocuments`；`ubiquityIdentityToken=true`。
-仍阻塞：真实 iCloud 上传仍报 `NSCocoaErrorDomain 4355`；没有第二台 Mac。
+| 单 Mac 检查 | 最新实测 |
+|---|---|
+| BetaICloud 开发签名 | 使用匹配的 Apple Development 描述文件，App 包含 `iCloud.com.codetime.app` 与 `CloudDocuments` 权限 |
+| 账户与容器 | `ubiquityIdentityToken=true`，容器路径可解析 |
+| Provider 上传 | `--icloud-selftest` 返回 `NSCocoaErrorDomain 4355`，探针已清理 |
+| 驱逐、重新下载与恢复 SHA-256 | 等待上传确认，未执行候选包往返验收 |
+
+Beta 6 和 Stable 按[单 Mac 验收模板](../releases/SINGLE_MAC_ACCEPTANCE_TEMPLATE.md)验证实际签名候选包。跨 Mac 验收单独记录，可在单 Mac 闭环后执行。本地镜像测试作为独立结果归档。 [开发签名与探测记录](KNOWN_LIMITATIONS.md)
+
+## 2026-11-11 历史诊断与双 Mac 流程
+
+以下前置条件表保留当时各次排查的原始结论。签名与上传的当前状态见上表。
 
 > 接受 Apple Developer Program License Agreement 是 Account Holder 的法律行为，
 > Agent 不得代为接受。以下阻塞必须由用户本人完成。

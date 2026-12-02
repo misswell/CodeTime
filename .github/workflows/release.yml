@@ -29,8 +29,12 @@ on:
         type: boolean
         required: false
         default: true
+      candidate_run_id:
+        description: "For Beta publication, the successful Release CodeTime run that built the accepted candidate"
+        type: string
+        required: false
       icloud_beta:
-        description: "Beta with real iCloud entitlements (needs APPLE_PROVISIONING_PROFILE; for two-Mac acceptance)"
+        description: "Enable iCloud for an RC candidate. Beta candidates always enable it."
         type: boolean
         required: false
         default: false
@@ -132,6 +136,11 @@ jobs:
         run: ./Scripts/regression_gate.sh
       - name: Validate entitlements
         run: ./Scripts/validate_entitlements.sh
+      - name: Verify regression report identity and transcript
+        run: >-
+          python3 Scripts/check_test_report.py
+          --live-transcript "$RUNNER_TEMP/codetime-regression.log"
+          --verify-json "$RUNNER_TEMP/codetime-regression.json"
       - name: Archive commit-bound test evidence
         uses: actions/upload-artifact@v4
         with:
@@ -141,9 +150,19 @@ jobs:
             ${{ runner.temp }}/codetime-regression.log
           if-no-files-found: error
 
+  candidate-performance:
+    needs: classify
+    if: needs.classify.outputs.channel == 'beta' && !inputs.candidate_run_id
+    uses: ./.github/workflows/v3-performance.yml
+    with:
+      release_candidate: true
+
   beta:
-    needs: [classify, regression]
-    if: needs.classify.outputs.channel == 'beta' || needs.classify.outputs.channel == 'rc'
+    needs: [classify, regression, candidate-performance]
+    if: >-
+      ${{ !cancelled() && needs.regression.result == 'success' &&
+      ((needs.classify.outputs.channel == 'beta' && needs.candidate-performance.result == 'success' && !inputs.candidate_run_id) ||
+       needs.classify.outputs.channel == 'rc') }}
     runs-on: macos-15
     timeout-minutes: 40
     steps:
@@ -181,7 +200,7 @@ jobs:
           rm -f "$RUNNER_TEMP/cert.p12"
           security find-identity -v -p codesigning "$KEYCHAIN" | head -5
       - name: Install provisioning profile (iCloud beta only)
-        if: ${{ inputs.icloud_beta }}
+        if: ${{ needs.classify.outputs.channel == 'beta' || inputs.icloud_beta }}
         env:
           PROFILE_BASE64: ${{ secrets.APPLE_PROVISIONING_PROFILE }}
         run: |
@@ -203,7 +222,7 @@ jobs:
         env:
           TAG: ${{ needs.classify.outputs.tag }}
           CODETIME_PKG_TRACE: "1"
-          CODETIME_BETA_ICLOUD: ${{ inputs.icloud_beta && '1' || '0' }}
+          CODETIME_BETA_ICLOUD: ${{ (needs.classify.outputs.channel == 'beta' || inputs.icloud_beta) && '1' || '0' }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           NOTARY_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD || secrets.NOTARY_PASSWORD }}
           DEVELOPMENT_TEAM: ${{ secrets.APPLE_TEAM_ID || secrets.DEVELOPMENT_TEAM }}
@@ -214,8 +233,11 @@ jobs:
           name: codetime-${{ needs.classify.outputs.tag }}
           path: dist/*
           if-no-files-found: error
-      - name: Publish pre-release
-        if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+          retention-days: 90
+      - name: Publish release candidate
+        if: >-
+          needs.classify.outputs.channel == 'rc' &&
+          (startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.publish_release))
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.classify.outputs.tag }}
@@ -235,6 +257,27 @@ jobs:
             --title "CodeTime ${TAG}" \
             --notes-file "$NOTES" \
             --prerelease $VERIFY
+
+  publish-beta:
+    needs: [classify, regression]
+    if: >-
+      needs.classify.outputs.channel == 'beta' && github.event_name == 'workflow_dispatch' &&
+      inputs.publish_release && inputs.candidate_run_id != ''
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Download and publish the accepted Beta candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.classify.outputs.tag }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+        run: bash Scripts/publish_verified_beta.sh "$TAG" "$CANDIDATE_RUN_ID"
 
   # Phase 1: Candidate build (Developer ID signed, notarized, stapled)
   candidate:

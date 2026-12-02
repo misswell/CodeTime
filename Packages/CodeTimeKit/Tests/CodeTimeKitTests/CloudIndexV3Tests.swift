@@ -92,6 +92,63 @@ final class CloudIndexV3Tests: XCTestCase {
         try await store.exec("ROLLBACK;")
     }
 
+    func testFileIndexPagesUseAnExclusiveProjectPathCursor() async throws {
+        let paths = ["a.txt", "src/Z.swift", "src/é.swift", "界.txt"]
+        try await store.replaceFileIndex(
+            projectID: projectID,
+            files: paths.reversed().map { node($0, size: 1, hash: "hash") },
+            snapshotID: "current"
+        )
+        try await store.replaceFileIndex(
+            projectID: UUID(), files: [node("b.txt", size: 1, hash: "hash")], snapshotID: "other"
+        )
+
+        let first = try await store.fileNodes(projectID: projectID, after: nil, limit: 2)
+        let second = try await store.fileNodes(projectID: projectID, after: first.last?.path, limit: 2)
+        let end = try await store.fileNodes(projectID: projectID, after: second.last?.path, limit: 2)
+        XCTAssertEqual(first.map(\.path), Array(paths.prefix(2)))
+        XCTAssertEqual(second.map(\.path), Array(paths.suffix(2)))
+        XCTAssertTrue(end.isEmpty)
+    }
+
+    func testCompactFileIndexReadsLegacyAndCompactRowsTogether() async throws {
+        let legacy = node("a-legacy.txt", size: 1, hash: "legacy")
+        let current = node("b-current.txt", size: 2, hash: String(repeating: "A", count: 64))
+        try await store.replaceFileIndex(projectID: projectID, files: [current, legacy], snapshotID: "current")
+        let json = try JSONEncoder().encode(current)
+        let payload = LocalIndexPayload.compact(json)
+        XCTAssertLessThan(payload.count, json.count)
+        XCTAssertEqual(try LocalIndexPayload.json(payload), json)
+        XCTAssertThrowsError(try LocalIndexPayload.json(payload.prefix(8)))
+        try await store.upsert("UPDATE v3_file_index SET payload = ? WHERE project_id = ? AND relative_path = ?", [
+            .blob(payload), .text(projectID.uuidString), .text(current.path),
+        ])
+
+        let full = try await store.fileIndex(projectID: projectID)
+        let page = try await store.fileNodes(projectID: projectID, after: legacy.path, limit: 1)
+        let file = try await store.fileNode(projectID: projectID, path: current.path)
+        XCTAssertEqual(full, [legacy, current])
+        XCTAssertEqual(page, [current])
+        XCTAssertEqual(file, current)
+    }
+
+    func testChunkIndexReadsLegacyPayloadAndColumnBackedRecord() async throws {
+        let legacy = ChunkRecordV3(objectID: "legacy", plaintextSize: 30, storedSize: 41, keyVersion: 1)
+        let current = ChunkRecordV3(
+            objectID: "current", plaintextSize: 50, storedSize: 70, keyVersion: 2,
+            packID: "pack", packOffset: 128, verifiedAt: Date(timeIntervalSince1970: 1234)
+        )
+        try await store.upsertChunks([legacy, current])
+        try await store.upsert("UPDATE v3_chunk_index SET payload = ? WHERE object_id = ?", [
+            .blob(LocalIndexPayload.columnBackedChunk), .text(current.objectID),
+        ])
+
+        let records = try await store.chunkRecords([legacy.objectID, current.objectID])
+        let single = try await store.chunkRecord(current.objectID)
+        XCTAssertEqual(records, [legacy.objectID: legacy, current.objectID: current])
+        XCTAssertEqual(single, current)
+    }
+
     func testCT152_ChunkIndexAnswersWhatIsAlreadyKnown() async throws {
         let chunks = [
             ChunkRecordV3(objectID: "obj-1", plaintextSize: 100, storedSize: 80, keyVersion: 1),

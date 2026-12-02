@@ -65,6 +65,7 @@ public actor SQLiteStore {
         do {
             try Self.execRaw(handle, "PRAGMA journal_mode=WAL;")
             try Self.execRaw(handle, "PRAGMA synchronous=NORMAL;")
+            try Self.execRaw(handle, "PRAGMA journal_size_limit=33554432;")
             try Self.execRaw(handle, "PRAGMA foreign_keys=ON;")
             try Self.execRaw(handle, "PRAGMA busy_timeout=5000;")
             try Self.migrate(handle)

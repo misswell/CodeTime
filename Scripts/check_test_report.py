@@ -141,7 +141,9 @@ def check_commit_binding(block: dict, repo_root: Path, use_git: bool) -> None:
         fail(f"门禁结果不是 PASS：{block.get('gate')!r}")
 
 
-def check_live_run(repo_root: Path, transcript: Path, report_path: Path | None) -> None:
+def check_live_run(
+    repo_root: Path, transcript: Path, report_path: Path | None, verify_path: Path | None = None
+) -> None:
     data = transcript.read_bytes()
     content = data.decode("utf-8", errors="replace")
     summary = re.search(
@@ -173,6 +175,15 @@ def check_live_run(repo_root: Path, transcript: Path, report_path: Path | None) 
         "failures": failures, "skipped_tests": skipped_tests, "gate": "PASS",
         "transcript_sha256": hashlib.sha256(data).hexdigest(),
     }
+    if verify_path is not None:
+        if not ci:
+            fail("候选报告必须在对应的 GitHub Actions 执行中核验")
+        try:
+            expected = json.loads(verify_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            fail(f"无法读取候选报告：{error}")
+        if expected != evidence:
+            fail("候选报告与当前 GitHub SHA、Run ID、执行轮次或测试日志不符")
     if report_path is not None:
         report_path.with_suffix(".log").write_bytes(data)
         report_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -186,14 +197,15 @@ def main() -> None:
     parser.add_argument("--no-git", action="store_true", help="跳过 commit 祖先校验（临时副本用）")
     parser.add_argument("--live-transcript", type=Path)
     parser.add_argument("--report-json", type=Path)
+    parser.add_argument("--verify-json", type=Path)
     args = parser.parse_args()
 
     repo_root = Path(args.repo_root).resolve()
     if args.live_transcript is not None:
-        check_live_run(repo_root, args.live_transcript, args.report_json)
+        check_live_run(repo_root, args.live_transcript, args.report_json, args.verify_json)
         return
-    if args.report_json is not None:
-        fail("--report-json 需要实际测试日志")
+    if args.report_json is not None or args.verify_json is not None:
+        fail("候选报告需要实际测试日志")
     docs_dir = Path(args.docs_dir).resolve() if args.docs_dir else repo_root / "Docs" / "Engineering"
     report = read(docs_dir / "TEST_REPORT.md")
 

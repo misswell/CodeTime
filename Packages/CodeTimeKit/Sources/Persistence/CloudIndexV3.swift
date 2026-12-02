@@ -53,7 +53,7 @@ extension SQLiteStore {
             [.text(projectID.uuidString)]
         ) { row in
             guard case .blob(let data) = row[0] else { return }
-            files.append(try decode(FileNode.self, from: data))
+            files.append(try decode(FileNode.self, from: LocalIndexPayload.json(data)))
         }
         return files
     }
@@ -64,7 +64,7 @@ extension SQLiteStore {
             [.text(projectID.uuidString), .text(path)]
         )
         guard case .blob(let data)? = rows.first?.first else { return nil }
-        return try decode(FileNode.self, from: data)
+        return try decode(FileNode.self, from: LocalIndexPayload.json(data))
     }
 
     public func fileIndexCount(projectID: UUID) throws -> Int {
@@ -127,9 +127,9 @@ extension SQLiteStore {
     }
 
     public func chunkRecord(_ objectID: String) throws -> ChunkRecordV3? {
-        let rows = try query("SELECT payload FROM v3_chunk_index WHERE object_id = ?", [.text(objectID)])
-        guard case .blob(let data)? = rows.first?.first else { return nil }
-        return try decode(ChunkRecordV3.self, from: data)
+        let rows = try query("SELECT \(Self.chunkColumns) FROM v3_chunk_index WHERE object_id = ?", [.text(objectID)])
+        guard let row = rows.first else { return nil }
+        return try decodeChunkRow(row)
     }
 
     public func chunkRecords(_ objectIDs: [String]) throws -> [String: ChunkRecordV3] {
@@ -139,16 +139,37 @@ extension SQLiteStore {
             let batch = Array(objectIDs[slice..<min(slice + 400, objectIDs.count)])
             let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ",")
             let rows = try query(
-                "SELECT payload FROM v3_chunk_index WHERE object_id IN (\(placeholders))",
+                "SELECT \(Self.chunkColumns) FROM v3_chunk_index WHERE object_id IN (\(placeholders))",
                 batch.map { .text($0) }
             )
             for row in rows {
-                guard case .blob(let data) = row[0] else { continue }
-                let record = try decode(ChunkRecordV3.self, from: data)
+                let record = try decodeChunkRow(row)
                 found[record.objectID] = record
             }
         }
         return found
+    }
+
+    private static let chunkColumns = "payload, object_id, plaintext_size, stored_size, key_version, pack_id, pack_offset, verified_at"
+
+    private func decodeChunkRow(_ row: [SQLValue]) throws -> ChunkRecordV3 {
+        guard case .blob(let payload) = row[0] else { throw CocoaError(.fileReadCorruptFile) }
+        if payload != LocalIndexPayload.columnBackedChunk {
+            return try decode(ChunkRecordV3.self, from: LocalIndexPayload.json(payload))
+        }
+        guard case .text(let id) = row[1], case .int(let plaintextSize) = row[2],
+              case .int(let storedSize) = row[3], case .int(let version) = row[4],
+              let keyVersion = UInt16(exactly: version) else { throw CocoaError(.fileReadCorruptFile) }
+        let packID: String?
+        if case .text(let value) = row[5] { packID = value } else { packID = nil }
+        let packOffset: Int64?
+        if case .int(let value) = row[6] { packOffset = value } else { packOffset = nil }
+        let verifiedAt: Date?
+        if case .double(let value) = row[7] { verifiedAt = Date(timeIntervalSince1970: value) } else { verifiedAt = nil }
+        return ChunkRecordV3(
+            objectID: id, plaintextSize: Int(plaintextSize), storedSize: Int(storedSize), keyVersion: keyVersion,
+            packID: packID, packOffset: packOffset, verifiedAt: verifiedAt
+        )
     }
 
     public func recordChunkVerified(_ objectID: String, at date: Date = Date()) throws {
@@ -617,9 +638,66 @@ extension SQLiteStore {
 
 // MARK: - Engine seam
 
-extension SQLiteStore: CloudSnapshotIndex {
+extension SQLiteStore: StagedSnapshotIndex {
+    public func importCommittedIndex(projectID: UUID, snapshotID _: String, from stagingDatabase: URL) async throws {
+        try upsert("ATTACH DATABASE ? AS backup_staging", [.text(stagingDatabase.path)])
+        defer { try? exec("DETACH DATABASE backup_staging;") }
+        let projectKey = projectID.uuidString
+        let timestamp = SQLValue.double(Date().timeIntervalSince1970)
+        try transaction {
+            try upsert("""
+                DELETE FROM v3_file_index WHERE project_id = ? AND NOT EXISTS (
+                    SELECT 1 FROM backup_staging.files WHERE path = v3_file_index.relative_path
+                )
+                """, [.text(projectKey)])
+            try upsert("""
+                INSERT INTO v3_file_index
+                    (project_id, relative_path, size, changed_at, last_scanned_at, payload)
+                SELECT ?, path, size, ?, ?, payload FROM backup_staging.files WHERE true ORDER BY path
+                ON CONFLICT(project_id, relative_path) DO UPDATE SET
+                    file_identity=NULL, file_hash=NULL, size=excluded.size, modified_at=NULL,
+                    changed_at=excluded.changed_at, last_scanned_at=excluded.last_scanned_at,
+                    last_snapshot_id=NULL, payload=excluded.payload
+                WHERE v3_file_index.payload != excluded.payload
+                """, [.text(projectKey), timestamp, timestamp])
+            try upsert("""
+                INSERT INTO v3_chunk_index (object_id, plaintext_size, stored_size, key_version, pack_id, pack_offset, payload)
+                SELECT id, plaintext_size, stored_size, key_version, pack_id, pack_offset, ?
+                FROM backup_staging.final_chunks WHERE true
+                ON CONFLICT(object_id) DO UPDATE SET
+                    verified_at=CASE WHEN v3_chunk_index.key_version=excluded.key_version
+                        AND v3_chunk_index.stored_size=excluded.stored_size
+                        AND v3_chunk_index.pack_id IS excluded.pack_id AND v3_chunk_index.pack_offset IS excluded.pack_offset
+                        THEN v3_chunk_index.verified_at ELSE NULL END,
+                    plaintext_size=excluded.plaintext_size, stored_size=excluded.stored_size,
+                    key_version=excluded.key_version, pack_id=excluded.pack_id,
+                    pack_offset=excluded.pack_offset, payload=excluded.payload
+                WHERE v3_chunk_index.payload != excluded.payload OR v3_chunk_index.plaintext_size != excluded.plaintext_size
+                    OR v3_chunk_index.stored_size != excluded.stored_size OR v3_chunk_index.key_version != excluded.key_version
+                    OR v3_chunk_index.pack_id IS NOT excluded.pack_id OR v3_chunk_index.pack_offset IS NOT excluded.pack_offset;
+                """, [.blob(LocalIndexPayload.columnBackedChunk)])
+        }
+    }
+
     public func fileNodes(projectID: UUID) async throws -> [FileNode] {
         try fileIndex(projectID: projectID)
+    }
+
+    public func fileNodes(projectID: UUID, after path: String?, limit: Int) async throws -> [FileNode] {
+        guard limit > 0 else { return [] }
+        let predicate = path == nil ? "" : " AND relative_path > ?"
+        var parameters: [SQLValue] = [.text(projectID.uuidString)]
+        if let path { parameters.append(.text(path)) }
+        parameters.append(.int(Int64(limit)))
+        var files: [FileNode] = []
+        try forEachRow(
+            "SELECT payload FROM v3_file_index WHERE project_id = ?\(predicate) ORDER BY relative_path LIMIT ?",
+            parameters
+        ) { row in
+            guard case .blob(let data) = row[0] else { return }
+            files.append(try decode(FileNode.self, from: LocalIndexPayload.json(data)))
+        }
+        return files
     }
 
     public func replaceFileIndex(projectID: UUID, files: [FileNode], snapshotID: String) async throws {

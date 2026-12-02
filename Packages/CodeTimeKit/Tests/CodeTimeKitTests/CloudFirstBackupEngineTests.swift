@@ -444,6 +444,48 @@ final class CloudFirstBackupEngineTests: XCTestCase {
         )
     }
 
+    func testStagedScanReusesAndRenamesFilesAcrossPages() async throws {
+        let sink = FakeSink()
+        let index = FakeIndex()
+        let engine = makeEngine(sink: sink, index: index)
+        let paths = (0..<520).map { String(format: "page-%03d.txt", $0) }
+        for path in paths {
+            try Data(path.utf8).write(to: root.appendingPathComponent(path))
+        }
+
+        let first = try await engine.run(projectID: projectID, root: root, matcher: matcher())
+        let oldPath = paths[510]
+        let newPath = "z-renamed.txt"
+        try FileManager.default.moveItem(at: root.appendingPathComponent(oldPath), to: root.appendingPathComponent(newPath))
+        let second = try await engine.run(projectID: projectID, root: root, matcher: matcher())
+
+        XCTAssertEqual(second.filesScanned, first.filesScanned)
+        XCTAssertEqual(second.filesReused, first.filesScanned - 1)
+        XCTAssertEqual(second.filesRemoved, 1)
+        XCTAssertEqual(second.filesChanged, 1)
+        XCTAssertEqual(second.bytesUploaded, 0)
+        let snapshot = try decryptManifest(sink, snapshotID: second.snapshotID)
+        let files = try treeFiles(sink, rootNodeID: snapshot.rootNodeID)
+        XCTAssertNil(files.first { $0.path == oldPath })
+        XCTAssertEqual(files.first { $0.path == newPath }?.contentHash, CanonicalHashing.sha256Hex(Data(oldPath.utf8)))
+
+        let entries = ProjectScanner(matcher: matcher()).scan(root: root).entries
+        let directories = entries.filter { $0.kind == .directory }
+        let metadata = Dictionary(uniqueKeysWithValues: directories.map { entry in
+            (entry.path, DirectoryMetadata(path: entry.path, mode: entry.mode, modifiedAt: entry.modifiedAt))
+        })
+        let leaves = files.map { file in
+            ScannedFile(
+                path: file.path, kind: file.kind, size: file.size, modifiedAt: file.modifiedAt,
+                mode: file.mode, linkTarget: file.linkTarget, contentHash: file.contentHash,
+                chunks: file.chunks, identity: file.identity
+            )
+        }
+        let structure = directories.map { ScannedFile(path: $0.path, kind: .directory, size: 0) }
+        let originalFormat = MerkleTreeBuilder().build(files: leaves + structure, directoryMetadata: metadata)
+        XCTAssertEqual(snapshot.rootNodeID, originalFormat.root.nodeID)
+    }
+
     func testCT154_IncompleteScanRefusesToPublish() async throws {
         let sink = FakeSink()
         let index = FakeIndex()

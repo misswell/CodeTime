@@ -22,8 +22,10 @@ actor ObjectRegistry {
     }
 
     private var states: [String: State] = [:]
+    private let storage: ProjectScanStaging?
 
     init(known: [String: ChunkRecordV3]) {
+        self.storage = nil
         for (id, record) in known {
             guard record.storedSize > 0 || record.packID != nil else { continue }
             if let packID = record.packID {
@@ -38,6 +40,18 @@ actor ObjectRegistry {
         }
     }
 
+    init(excluding sourceRoot: URL) throws {
+        self.storage = try ProjectScanStaging(excluding: sourceRoot)
+    }
+
+    func seedConfirmed(_ records: [String: ChunkRecordV3], readyIDs: Set<String>) throws {
+        let locations = records.compactMapValues { record -> StoredObjectLocation? in
+            guard readyIDs.contains(record.objectID) else { return nil }
+            return StoredObjectLocation(storedSize: record.storedSize, packID: record.packID, packOffset: record.packOffset)
+        }
+        try recordReady(locations, newlyPacked: false)
+    }
+
     /// All build tasks and pack flushes have joined before metadata publication.
     func discardFinishedRun() {
         states.removeAll(keepingCapacity: false)
@@ -45,9 +59,29 @@ actor ObjectRegistry {
 
     /// Non-blocking lookup used by the pack path. Only confirmed locations are
     /// returned; pending pack members are intentionally absent until flush.
-    func readyLocation(_ id: String) -> StoredObjectLocation? {
+    func readyLocation(_ id: String) throws -> StoredObjectLocation? {
         if case .ready(let location) = states[id] { return location }
-        return nil
+        return try storage?.confirmedChunk(id)
+    }
+
+    func hasConfirmedLocations(for chunks: [ChunkRef]) throws -> Bool {
+        try chunks.allSatisfy { chunk in
+            guard let location = try readyLocation(chunk.objectID) else { return false }
+            return location.packID == chunk.packID && location.packOffset == chunk.packOffset
+        }
+    }
+
+    func newPackLocations(for files: [FileNode]) throws -> [String: PackLocation] {
+        guard let storage else { return [:] }
+        var result: [String: PackLocation] = [:]
+        for file in files {
+            for chunk in file.chunks where result[chunk.objectID] == nil {
+                guard let location = try storage.confirmedChunk(chunk.objectID, newlyPackedOnly: true),
+                      let packID = location.packID, let offset = location.packOffset else { continue }
+                result[chunk.objectID] = PackLocation(packID: packID, offset: offset)
+            }
+        }
+        return result
     }
 
     func isUploading(_ id: String) -> Bool {
@@ -70,6 +104,7 @@ actor ObjectRegistry {
             }
             return .ready(location)
         case .idle:
+            if let location = try storage?.confirmedChunk(id) { return .ready(location) }
             states[id] = .uploading([])
             return .upload
         }
@@ -88,19 +123,12 @@ actor ObjectRegistry {
                 states[id] = .uploading(waiters + [continuation])
             }
         case .idle:
-            return nil
+            return try storage?.confirmedChunk(id)
         }
     }
 
-    func complete(_ id: String, location: StoredObjectLocation) {
-        let waiters: [CheckedContinuation<StoredObjectLocation, Error>]
-        if case .uploading(let current) = states[id] {
-            waiters = current
-        } else {
-            waiters = []
-        }
-        states[id] = .ready(location)
-        for waiter in waiters { waiter.resume(returning: location) }
+    func complete(_ id: String, location: StoredObjectLocation) throws {
+        try recordReady([id: location], newlyPacked: false)
     }
 
     func fail(_ id: String, error: Error) {
@@ -119,11 +147,26 @@ actor ObjectRegistry {
     /// Called by PackBuffer only after the whole pack containing the object has
     /// been confirmed uploaded. This is the point where a pack member becomes
     /// referenceable by other files.
-    func rememberPacked(_ id: String, location: StoredObjectLocation) {
-        if case .uploading(let waiters) = states[id] {
-            for waiter in waiters { waiter.resume(returning: location) }
+    func rememberPacked(_ locations: [String: StoredObjectLocation]) throws {
+        try recordReady(locations, newlyPacked: true)
+    }
+
+    private func recordReady(_ locations: [String: StoredObjectLocation], newlyPacked: Bool) throws {
+        guard !locations.isEmpty else { return }
+        if let storage {
+            try storage.transaction {
+                for (id, location) in locations {
+                    try storage.saveConfirmedChunk(id, location: location, newlyPacked: newlyPacked)
+                }
+            }
         }
-        states[id] = .ready(location)
+        for (id, location) in locations {
+            let previous = states[id]
+            states[id] = storage == nil ? .ready(location) : nil
+            if case .uploading(let waiters) = previous {
+                for waiter in waiters { waiter.resume(returning: location) }
+            }
+        }
     }
 }
 
@@ -148,6 +191,7 @@ actor PackBuffer {
     private let sink: CloudObjectSink
     private let builder: ObjectPackBuilder
     private let registry: ObjectRegistry
+    private let keepUploadedLocations: Bool
     private var pending: [(objectID: String, payload: Data)] = []
     private var pendingBytes = 0
     private var inFlight: FlushBatch?
@@ -161,12 +205,14 @@ actor PackBuffer {
         threshold: Int,
         sink: CloudObjectSink,
         builder: ObjectPackBuilder,
-        registry: ObjectRegistry
+        registry: ObjectRegistry,
+        keepUploadedLocations: Bool = true
     ) {
         self.threshold = threshold
         self.sink = sink
         self.builder = builder
         self.registry = registry
+        self.keepUploadedLocations = keepUploadedLocations
     }
 
     /// Only confirmed pack locations are exposed. Pending/failed batch members
@@ -186,6 +232,17 @@ actor PackBuffer {
     func append(objectID: String, payload: Data) async throws -> Bool {
         guard uploadedLocations[objectID] == nil else { return false }
         guard stagedIDs.insert(objectID).inserted else { return false }
+        if !keepUploadedLocations {
+            do {
+                if try await registry.readyLocation(objectID) != nil {
+                    stagedIDs.remove(objectID)
+                    return false
+                }
+            } catch {
+                stagedIDs.remove(objectID)
+                throw error
+            }
+        }
         pending.append((objectID, payload))
         pendingBytes += payload.count
         if pendingBytes >= builder.options.targetBytes {
@@ -245,21 +302,17 @@ actor PackBuffer {
         for pack in packs {
             _ = try await sink.putPack(pack.payload, packID: pack.packID)
             uploadedPacks += 1
+            var confirmed: [String: StoredObjectLocation] = [:]
             for entry in pack.entries {
                 let location = PackLocation(packID: pack.packID, offset: Int64(entry.offset))
                 result[entry.objectID] = location
-                uploadedLocations[entry.objectID] = location
-                // A member becomes referenceable only after its whole pack was
-                // confirmed by the upload layer.
-                await registry.rememberPacked(
-                    entry.objectID,
-                    location: StoredObjectLocation(
-                        storedSize: entry.length,
-                        packID: pack.packID,
-                        packOffset: Int64(entry.offset)
-                    )
+                if keepUploadedLocations { uploadedLocations[entry.objectID] = location }
+                confirmed[entry.objectID] = StoredObjectLocation(
+                    storedSize: entry.length, packID: pack.packID, packOffset: Int64(entry.offset)
                 )
             }
+            // Pack members become referenceable together after Provider confirmation.
+            try await registry.rememberPacked(confirmed)
         }
         return result
     }

@@ -167,6 +167,9 @@ public protocol RemoteReuseVerificationIndex: Sendable {
 /// The rebuildable local index the engine consults before doing work.
 public protocol CloudSnapshotIndex: Sendable {
     func fileNodes(projectID: UUID) async throws -> [FileNode]
+    /// Current files ordered by binary UTF-8 path. `after` is the last path of
+    /// the preceding page and is excluded from the next page.
+    func fileNodes(projectID: UUID, after path: String?, limit: Int) async throws -> [FileNode]
     func replaceFileIndex(projectID: UUID, files: [FileNode], snapshotID: String) async throws
     func knownObjectIDs(_ objectIDs: [String]) async throws -> Set<String>
     /// Full records for known chunks. A packed chunk must be reused through its
@@ -201,6 +204,13 @@ public protocol CloudSnapshotIndex: Sendable {
     func inFlightSnapshotCount() async throws -> Int
 }
 
+/// Production indexes can import a committed backup's staged files and chunks
+/// without materializing them in the backup process. The source is owned by
+/// the backup run and remains available until this call returns.
+public protocol StagedSnapshotIndex: CloudSnapshotIndex {
+    func importCommittedIndex(projectID: UUID, snapshotID: String, from stagingDatabase: URL) async throws
+}
+
 public struct UploadTaskCursor: Sendable, Equatable {
     public var createdAt: Date
     public var taskID: String
@@ -217,6 +227,15 @@ public struct UploadTaskCursor: Sendable, Equatable {
 }
 
 public extension CloudSnapshotIndex {
+    /// Fallback for small indexes. SQLite overrides this with a keyset query.
+    func fileNodes(projectID: UUID, after path: String?, limit: Int) async throws -> [FileNode] {
+        guard limit > 0 else { return [] }
+        let files = try await fileNodes(projectID: projectID)
+        let ordered = files.sorted { $0.path.utf8.lexicographicallyPrecedes($1.path.utf8) }
+        guard let path else { return Array(ordered.prefix(limit)) }
+        return Array(ordered.lazy.filter { path.utf8.lexicographicallyPrecedes($0.path.utf8) }.prefix(limit))
+    }
+
     /// Generic fallback for small/test indexes. Production SQLite overrides this
     /// with a true (created_at, task_id) cursor query.
     func pendingUploads(

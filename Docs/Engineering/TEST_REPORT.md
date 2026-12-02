@@ -1,5 +1,7 @@
 # CodeTime 测试报告 — CodeTime 2.0（Cloud Format v3）
 
+本页保留历史归档。当前候选提交以同次 GitHub Actions 自动生成的 `codetime-regression.json` 和日志为准。发布核验会重算日志摘要、通过与跳过项，并比较 SHA、Run ID 和执行轮次。`ad26ec6` 的 CI 执行了 422 项，其中 419 项通过、3 项跳过。真实 iCloud 单 Mac 往返在该次运行中跳过。 [CI 记录](https://github.com/misswell/CodeTime/actions/runs/46773660760)
+
 本报告绑定具体提交与门禁运行。三份工程文档（TEST_REPORT / IMPLEMENTATION_STATUS /
 KNOWN_LIMITATIONS）的统计以下方机器可读块为唯一事实源，由
 `Scripts/check_test_report.py` 强制校验；跳过项不计入通过。

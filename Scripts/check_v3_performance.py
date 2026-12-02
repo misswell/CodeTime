@@ -1,46 +1,114 @@
 #!/usr/bin/env python3
-"""Check the Cloud Format v3 million-file local mirror benchmark."""
+"""Check Cloud Format v3 local-mirror backup and restore benchmarks."""
 
+import argparse
+import hashlib
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
 
-def main(log: Path) -> None:
-    prefix = "V3PERF_RESULT "
-    rows = [line[len(prefix):] for line in log.read_text().splitlines() if line.startswith(prefix)]
+def result_with_prefix(transcript: str, name: str) -> dict:
+    prefix = name + " "
+    rows = [line[len(prefix):] for line in transcript.splitlines() if line.startswith(prefix)]
     if len(rows) != 1:
-        raise ValueError(f"expected one benchmark result, found {len(rows)}")
+        raise ValueError(f"expected one {name} result, found {len(rows)}")
     result = json.loads(rows[0])
     if not isinstance(result, dict):
         raise ValueError("benchmark result must be a JSON object")
+    return result
+
+
+def read_metrics(transcript: str, files: int, require_restore: bool) -> tuple[dict, dict | None]:
+    result = result_with_prefix(transcript, "V3PERF_RESULT")
     expected = {
         "scenario": "many-small-files",
-        "files": 1_000_000,
-        "logicalBytes": 1_024_000_000,
+        "files": files,
+        "logicalBytes": files * 1024,
         "committed": True,
-        "secondFilesReused": 1_000_000,
+        "secondFilesReused": files,
         "secondBytesUploaded": 0,
+        "spoolBytesAfter": 0,
     }
     for key, value in expected.items():
         actual = result.get(key)
         if type(actual) is not type(value) or actual != value:
             raise ValueError(f"{key} = {actual!r}, expected {value!r}")
 
-    # Keep headroom over the archived million-file baseline for runner variance.
-    limits = {"peakMemoryBytes": 2_800_000_000, "databaseBytes": 3_350_000_000}
+    rss, database = (350_000_000, 250_000_000) if files == 100_000 else (600_000_000, 1_000_000_000)
+    limits = {"peakMemoryBytes": rss, "databaseBytes": database}
     for key, limit in limits.items():
         value = result.get(key)
         if type(value) is not int or not 0 < value <= limit:
             raise ValueError(f"{key} = {value!r}, expected 1 to {limit:,} bytes")
 
-    print("v3 million-file performance gate: PASS")
+    restored = result_with_prefix(transcript, "V3RESTOREPERF_RESULT") if require_restore else None
+    if restored is not None and (restored.get("files") != files or restored.get("metadataFailures") != 0):
+        raise ValueError("restore did not verify all files and metadata")
+    return result, restored
+
+
+def ci_identity() -> dict:
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    run = os.getenv("GITHUB_RUN_ID", "")
+    attempt = os.getenv("GITHUB_RUN_ATTEMPT", "")
+    if (os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("GITHUB_SHA") != commit
+            or not run.isdigit() or not attempt.isdigit()):
+        raise ValueError("performance evidence must come from the current GitHub workflow checkout")
+    return {"commit": commit, "run_id": run, "run_attempt": attempt}
+
+
+def check_large_file(transcript: str, require_restore: bool) -> None:
+    result = result_with_prefix(transcript, "V3PERF_RESULT")
+    bytes_expected = 10 * 1024**3
+    scenario = str(result.get("scenario", ""))
+    if (not scenario.startswith("single-large-file") or result.get("logicalBytes") != bytes_expected
+            or result.get("files") != 1 or result.get("committed") is not True
+            or result.get("spoolBytesAfter") != 0):
+        raise ValueError("10 GiB benchmark did not commit the expected file")
+    if require_restore:
+        restored = result_with_prefix(transcript, "V3RESTOREPERF_RESULT")
+        if (restored.get("files") != 1 or restored.get("bytes") != bytes_expected
+                or restored.get("metadataFailures") != 0):
+            raise ValueError("10 GiB restore did not verify the complete file and metadata")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("log", type=Path)
+    workload = parser.add_mutually_exclusive_group()
+    workload.add_argument("--files", type=int, choices=(100_000, 1_000_000), default=1_000_000)
+    workload.add_argument("--large", action="store_true", help="check the weekly 10 GiB workload")
+    parser.add_argument("--require-restore", action="store_true")
+    parser.add_argument("--binary", type=Path)
+    parser.add_argument("--report", type=Path)
+    args = parser.parse_args()
+    if args.report and (not args.binary or not args.require_restore):
+        parser.error("--report requires --binary and --require-restore")
+
+    transcript = args.log.read_bytes()
+    text = transcript.decode("utf-8")
+    if args.large:
+        if args.report:
+            parser.error("--report is for candidate file-count benchmarks")
+        check_large_file(text, args.require_restore)
+        print("v3 performance gate (10 GiB file): PASS")
+        return
+    result, restored = read_metrics(text, args.files, args.require_restore)
+    if args.report:
+        report = {
+            **ci_identity(), "configuration": "release", "gate": "PASS", "backup": result,
+            "restore": restored, "transcript_sha256": hashlib.sha256(transcript).hexdigest(),
+            "benchmark_binary_sha256": hashlib.sha256(args.binary.read_bytes()).hexdigest(),
+        }
+        args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(f"v3 performance gate ({args.files:,} files): PASS")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.exit("usage: check_v3_performance.py <benchmark-log>")
     try:
-        main(Path(sys.argv[1]))
-    except (OSError, ValueError) as error:
-        sys.exit(f"v3 million-file performance gate: FAIL ({error})")
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f"v3 performance gate: FAIL ({error})")

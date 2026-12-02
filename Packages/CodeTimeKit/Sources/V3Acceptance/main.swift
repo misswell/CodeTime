@@ -201,6 +201,11 @@ private func commandPerf(_ arguments: [String]) async throws {
     try fm.createDirectory(at: appData, withIntermediateDirectories: true)
     try fm.createDirectory(at: spool, withIntermediateDirectories: true)
     let database = try SQLiteStore(path: appData.appendingPathComponent("codetime.sqlite").path)
+    func sqliteBytes(_ name: String) -> Int64 {
+        let path = appData.appendingPathComponent(name).path
+        let attributes = try? fm.attributesOfItem(atPath: path)
+        return (attributes?[.size] as? NSNumber)?.int64Value ?? 0
+    }
 
     var scenario = ""
     var logicalBytes: Int64 = 0
@@ -272,6 +277,8 @@ private func commandPerf(_ arguments: [String]) async throws {
             "backupPeakResidentBytes": firstPeak,
             "incrementalPeakResidentBytes": secondPeak,
             "databaseBytes": directoryBytes(appData),
+            "sqliteDatabaseBytes": sqliteBytes("codetime.sqlite"),
+            "sqliteWALBytes": sqliteBytes("codetime.sqlite-wal"),
             "spoolBytesAfter": directoryBytes(spool),
             "cloudBytes": directoryBytes(cloud),
             "files": files,
@@ -320,6 +327,8 @@ private func commandPerf(_ arguments: [String]) async throws {
             "secondFilesReused": second.report.filesReused,
             "peakMemoryBytes": peakMemoryBytes(),
             "databaseBytes": directoryBytes(appData),
+            "sqliteDatabaseBytes": sqliteBytes("codetime.sqlite"),
+            "sqliteWALBytes": sqliteBytes("codetime.sqlite-wal"),
             "spoolBytesAfter": directoryBytes(spool),
             "cloudBytes": directoryBytes(cloud),
             "committed": first.report.committed && second.report.committed,

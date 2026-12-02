@@ -5,7 +5,7 @@ import SharedModels
 /// trustworthy (a restore can set mtime old, a `touch` changes it with identical
 /// content), so the scanner records device + inode + size + mtime together and
 /// the engine re-checks content when the identity looks suspicious.
-public struct ScannedEntry: Sendable, Hashable {
+public struct ScannedEntry: Codable, Sendable, Hashable {
     public var path: String
     public var kind: NodeKind
     public var size: Int64
@@ -67,7 +67,7 @@ public struct ScanResult: Sendable {
     }
 
     public var totalBytes: Int64 { entries.reduce(0) { $0 + $1.size } }
-    public var fileCount: Int { entries.filter { $0.kind != .directory }.count }
+    public var fileCount: Int { entries.lazy.filter { $0.kind != .directory }.count }
 }
 
 public struct ScanOptions: Sendable {
@@ -101,8 +101,24 @@ public struct ProjectScanner: Sendable {
         root: URL,
         isCancelled: @Sendable () -> Bool = { false }
     ) -> ScanResult {
+        var entries: [ScannedEntry] = []
+        var result = scanEntries(root: root, isCancelled: isCancelled) { entries.append($0) }
+        entries.sort { $0.path < $1.path }
+        result.entries = entries
+        return result
+    }
+
+    /// Visits each record as it is discovered. The result contains scan status
+    /// and diagnostics; entries are owned by the visitor.
+    func scanEntries(
+        root: URL,
+        isCancelled: @Sendable () -> Bool,
+        maxReportedErrors: Int = .max,
+        visit: (ScannedEntry) throws -> Void
+    ) rethrows -> ScanResult {
         let standardizedRoot = root.standardizedFileURL
         let rootPath = standardizedRoot.path
+        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
         let keys: Set<URLResourceKey> = [
             .isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey,
             .fileSizeKey, .contentModificationDateKey, .fileResourceIdentifierKey,
@@ -116,7 +132,9 @@ public struct ProjectScanner: Sendable {
             // project data. Exclusion is the matcher's decision, not the walker's.
             options: [],
             errorHandler: { url, _ in
-                result.permissionErrors.append(url.path)
+                if result.permissionErrors.count < maxReportedErrors {
+                    result.permissionErrors.append(url.path)
+                }
                 result.isComplete = false
                 return true // keep walking: one unreadable subtree must not hide the rest
             }
@@ -128,34 +146,36 @@ public struct ProjectScanner: Sendable {
         }
 
         var visited = 0
-        while let object = enumerator.nextObject() {
+        func visitNext(_ visitEntry: (ScannedEntry) throws -> Void) rethrows -> Bool {
+            guard let object = enumerator.nextObject() else { return false }
             // Scanning a million-file project can take minutes; cancellation must
             // stop scheduling new work instead of running to completion.
             if isCancelled() {
                 result.isComplete = false
                 result.truncatedReason = "扫描已取消"
-                break
+                return false
             }
             if visited >= options.maxFiles {
                 result.isComplete = false
                 result.truncatedReason = "已扫描 \(options.maxFiles) 项，扫描不完整"
-                break
+                return false
             }
-            guard let url = object as? URL else { continue }
+            guard let url = object as? URL else { return true }
             let values: URLResourceValues
             do {
                 values = try url.resourceValues(forKeys: keys)
             } catch {
-                result.permissionErrors.append(url.path)
+                if result.permissionErrors.count < maxReportedErrors {
+                    result.permissionErrors.append(url.path)
+                }
                 result.isComplete = false
-                continue
+                return true
             }
 
             var path = url.standardizedFileURL.path
-            if path == rootPath { continue }
-            guard path.hasPrefix(rootPath + "/") else { continue }
-            path = String(path.dropFirst(rootPath.count + 1))
-            guard !path.isEmpty else { continue }
+            guard path != rootPath, path.hasPrefix(rootPrefix) else { return true }
+            path = String(path.dropFirst(rootPrefix.count))
+            guard !path.isEmpty else { return true }
 
             let isDirectory = values.isDirectory ?? false
             let isSymlink = values.isSymbolicLink ?? false
@@ -168,7 +188,7 @@ public struct ProjectScanner: Sendable {
                 if isDirectory {
                     enumerator.skipDescendants()
                 }
-                continue
+                return true
             }
 
             visited += 1
@@ -181,9 +201,11 @@ public struct ProjectScanner: Sendable {
                     target = try FileManager.default.destinationOfSymbolicLink(atPath: url.path)
                 } catch {
                     // Never synthesize an empty link target.
-                    result.permissionErrors.append(url.path)
+                    if result.permissionErrors.count < maxReportedErrors {
+                        result.permissionErrors.append(url.path)
+                    }
                     result.isComplete = false
-                    continue
+                    return true
                 }
                 let (rawIdentity, mode) = metadata(url: url, size: Int64(target.utf8.count), modified: nil)
                 // A symlink's content IS its target string: mtime/size of whatever
@@ -194,7 +216,7 @@ public struct ProjectScanner: Sendable {
                     size: Int64(target.utf8.count),
                     modified: 0
                 )
-                result.entries.append(
+                try visitEntry(
                     ScannedEntry(
                         path: path,
                         kind: .symlink,
@@ -205,7 +227,7 @@ public struct ProjectScanner: Sendable {
                         identity: linkIdentity
                     )
                 )
-                continue
+                return true
             }
 
             let isRegular = values.isRegularFile ?? false
@@ -216,14 +238,14 @@ public struct ProjectScanner: Sendable {
                 if result.unsupportedFiles.count < 100 {
                     result.unsupportedFiles.append(path)
                 }
-                continue
+                return true
             }
 
             if isDirectory {
                 // Directory entries are structural: they keep empty directories
                 // restorable but carry no content.
                 let (directoryIdentity, mode) = metadata(url: url, size: 0, modified: modified)
-                result.entries.append(
+                try visitEntry(
                     ScannedEntry(
                         path: path,
                         kind: .directory,
@@ -234,11 +256,11 @@ public struct ProjectScanner: Sendable {
                         identity: directoryIdentity
                     )
                 )
-                continue
+                return true
             }
 
             let (fileIdentity, mode) = metadata(url: url, size: size, modified: modified)
-            result.entries.append(
+            try visitEntry(
                 ScannedEntry(
                     path: path,
                     kind: .file,
@@ -249,9 +271,18 @@ public struct ProjectScanner: Sendable {
                     identity: fileIdentity
                 )
             )
+            return true
         }
 
-        result.entries.sort { $0.path < $1.path }
+        // DirectoryEnumerator and URL resource values can create autoreleased
+        // Foundation objects. Drain them regularly during this synchronous scan.
+        while try autoreleasepool(invoking: {
+            for _ in 0..<128 {
+                if try visitNext(visit) == false { return false }
+            }
+            return true
+        }) {}
+
         return result
     }
 

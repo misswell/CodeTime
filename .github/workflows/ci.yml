@@ -57,6 +57,11 @@ jobs:
           CODETIME_SCALE_TESTS: "1"
           REGRESSION_REPORT_PATH: ${{ runner.temp }}/codetime-regression.json
         run: ./Scripts/regression_gate.sh
+      - name: Verify regression report identity and transcript
+        run: >-
+          python3 Scripts/check_test_report.py
+          --live-transcript "$RUNNER_TEMP/codetime-regression.log"
+          --verify-json "$RUNNER_TEMP/codetime-regression.json"
       - name: Archive commit-bound test evidence
         uses: actions/upload-artifact@v4
         with:

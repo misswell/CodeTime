@@ -230,7 +230,7 @@ final class ObjectRegistryConcurrencyTests: XCTestCase {
         let id = String(repeating: "1", count: 64)
         let acquired = try await registry.acquireStandalone(id)
         guard case .upload = acquired else { return XCTFail("首次 acquire 必须取得上传权") }
-        let ready = await registry.readyLocation(id)
+        let ready = try await registry.readyLocation(id)
         XCTAssertNil(ready, "上传中的对象不得出现在 ready 位置")
         let uploading = await registry.isUploading(id)
         XCTAssertTrue(uploading)
@@ -243,7 +243,7 @@ final class ObjectRegistryConcurrencyTests: XCTestCase {
         guard case .upload = first else { return XCTFail("首任务必须上传") }
         let waiter = Task { try await registry.acquireStandalone(id) }
         try await Task.sleep(nanoseconds: 50_000_000)
-        await registry.complete(id, location: location)
+        try await registry.complete(id, location: location)
         let result = try await waiter.value
         guard case .ready(let ready) = result else { return XCTFail("等待者必须得到 ready") }
         XCTAssertEqual(ready, location)
@@ -283,9 +283,9 @@ final class ObjectRegistryConcurrencyTests: XCTestCase {
             packOffset: 128
         )
         let registry = ObjectRegistry(known: [bad.objectID: bad, goodID: good])
-        let invalid = await registry.readyLocation(bad.objectID)
+        let invalid = try await registry.readyLocation(bad.objectID)
         XCTAssertNil(invalid, "零大小索引行不得作为可复用对象")
-        let stored = await registry.readyLocation(goodID)
+        let stored = try await registry.readyLocation(goodID)
         let ready = try XCTUnwrap(stored)
         XCTAssertEqual(ready.packID, good.packID)
         XCTAssertEqual(ready.storedSize, 20)

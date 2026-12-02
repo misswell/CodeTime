@@ -34,7 +34,7 @@ CodeTime 2.0 起默认使用**云端优先引擎（Cloud Format v3）**：
 | 多设备历史发现 | 单机命名空间模拟通过 | 双 Mac 实测独立记录 |
 | FSEvents 实时触发 | 已实现（优化项） | CT-167；事件丢失仍由周期完整扫描兜底 |
 
-最近归档的发布门禁执行了 **416 项测试，0 失败，3 跳过**。对应提交与当前验收记录见 [测试报告](Docs/Engineering/TEST_REPORT.md) 和 [v3 验收报告](Docs/Engineering/V3_ACCEPTANCE_REPORT.md)。
+当前提交的测试数量与跳过项由 GitHub Actions 生成。历史统计和真实验收分别记录在 [测试报告](Docs/Engineering/TEST_REPORT.md) 与 [iCloud 验收状态](Docs/Engineering/ICLOUD_ACCEPTANCE_STATUS.md)。
 
 ## 功能
 
@@ -77,10 +77,7 @@ Kopia 二进制（97 MB）不进入 Git 历史；`build.sh` / CI 会在缺失时
 ./Scripts/package_beta.sh
 ```
 
-生成 `dist/CodeTime-<version>-beta.1-macos-universal.zip` 与 SHA-256。Beta 为
-ad-hoc 签名、未公证、未启用 iCloud entitlement，只适合开发者试用；安装说明和已知
-问题见 `Docs/releases/v1.0.0-beta.1.md`。正式版需要 Developer ID 证书并完成
-`Scripts/package_release.sh` 的签名/公证流程。
+本地脚本生成 ZIP、SHA-256 文件和 DMG，默认开发预览使用本地镜像。Beta 6 发布候选由 GitHub Actions 构建，需要带 iCloud entitlement 的 Developer ID 签名包、同一提交的性能报告及候选 ZIP 的真实单 Mac 往返证据。当前上传预检仍受 `4355` 阻断。 [发布检查清单](Docs/Engineering/RELEASE_CHECKLIST.md)
 
 首次启动会生成恢复密钥并写入 macOS Keychain。**请立即离线保存恢复密钥**；它用于换机后解密 v3 历史。旧版恢复也用它解密 Kopia 仓库密码。
 

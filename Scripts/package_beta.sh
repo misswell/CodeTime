@@ -31,6 +31,7 @@ fi
 # clearly marked UNSIGNED.
 DEVID="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Developer ID Application:.*\)"/\1/p' | head -1)"
 SIGNED_NOTE="UNSIGNED（ad-hoc）"
+STORAGE_NOTE="本构建使用本地镜像。真实 iCloud 同步需要另行签名并注册容器。"
 SIGN_OVERRIDE=()
 if [ -n "$DEVID" ]; then
   echo "==> Developer ID found: ${DEVID}（将签名并公证）"
@@ -67,6 +68,7 @@ if [ "${CODETIME_BETA_ICLOUD:-0}" = "1" ]; then
     PROVISIONING_PROFILE_SPECIFIER="$PROVISIONING_PROFILE_SPECIFIER"
   )
   SIGNED_NOTE="$SIGNED_NOTE · iCloud 已启用（验收构建）"
+  STORAGE_NOTE="本候选包启用了 App Sandbox 和 iCloud 容器权限。真实上传及恢复结果见候选包验收报告。"
   echo "==> iCloud beta：使用 Release entitlements + 描述文件 $PROVISIONING_PROFILE_SPECIFIER"
 fi
 
@@ -124,15 +126,19 @@ CodeTime ${VERSION} ${PRERELEASE_ID}
 本构建的限制
 ------------
 - ${SIGNED_NOTE}
-- 未启用 App Sandbox / iCloud entitlement，只能使用「本地镜像」，
-  真实 iCloud 同步需要另行签名并注册容器。
+- ${STORAGE_NOTE}
 - 云端清理、iCloud 逐出文件、上传确认等仍有已知问题，详见 Release Notes。
 - 不要在没有其他备份的情况下备份唯一副本。
 README
 
 rm -f "$DIST/$NAME.zip" "$DIST/$NAME.zip.sha256" "$DIST/$NAME.dmg"
-COPYFILE_DISABLE=1 ditto -c -k --norsrc --noextattr --keepParent "$STAGE/CodeTime.app" "$DIST/$NAME.zip"
-(cd "$DIST" && shasum -a 256 "$NAME.zip" > "$NAME.zip.sha256")
+create_beta_zip() {
+  rm -f "$DIST/$NAME.zip"
+  COPYFILE_DISABLE=1 ditto -c -k --norsrc --noextattr --keepParent "$STAGE/CodeTime.app" "$DIST/$NAME.zip"
+  (cd "$DIST" && shasum -a 256 "$NAME.zip" > "$NAME.zip.sha256")
+}
+
+create_beta_zip
 
 create_beta_dmg() {
   local app_kib image_kib
@@ -181,6 +187,7 @@ if [ -n "$DEVID" ]; then
     xcrun notarytool submit "$DIST/$NAME.zip" "${NOTARY_ARGS[@]}" --team-id "$NOTARY_TEAM" --wait
     xcrun stapler staple "$STAGE/CodeTime.app"
     xcrun stapler validate "$STAGE/CodeTime.app"
+    create_beta_zip
     echo "==> re-building DMG from stapled app and notarizing it"
     rm -f "$DIST/$NAME.dmg"
     create_beta_dmg

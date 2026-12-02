@@ -1,5 +1,5 @@
 #!/bin/bash
-# iCloud dual-Mac acceptance preflight (fails closed).
+# Real iCloud acceptance preflight for one signed app, with optional peer evidence.
 #
 # This script does NOT accept any Apple agreement and does not create signing
 # assets. It only reports whether this Mac can actually upload to iCloud and
@@ -8,6 +8,7 @@
 #
 # Usage:
 #   Scripts/icloud_preflight.sh
+#   Scripts/icloud_preflight.sh --app /path/to/signed/CodeTime.app
 #   Scripts/icloud_preflight.sh --peer-evidence /path/to/macB-evidence.json
 #
 # Exit codes: 0 = READY, 3 = BLOCKED, 2 = usage/environment error.
@@ -15,9 +16,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 PEER=""
+EXPLICIT_APP=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --peer-evidence) PEER="${2:-}"; shift 2 ;;
+    --peer-evidence) PEER="${2:?--peer-evidence requires a path}"; shift 2 ;;
+    --app) EXPLICIT_APP="${2:?--app requires a path}"; shift 2 ;;
     -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -34,42 +37,61 @@ block() { echo "BLOCKED: $1"; BLOCKED=1; }
 
 # 1. Signing identities. Presence is necessary, not sufficient: iCloud also
 # needs a provisioning profile with the iCloud feature.
-IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
-if echo "$IDENTITIES" | grep -q 'Apple Development\|Apple Distribution'; then
-  echo "signing_identity=present"
-else
-  block "no Apple Development/Distribution signing identity"
-fi
+if [ -z "$EXPLICIT_APP" ]; then
+  IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+  if echo "$IDENTITIES" | grep -q 'Apple Development\|Apple Distribution\|Developer ID Application'; then
+    echo "signing_identity=present"
+  else
+    block "no Apple code signing identity"
+  fi
 
 # 2. App Store Connect access. The ASC API reports PLA state precisely; ignore
 # failures when the tool is not installed, but do not treat "unknown" as ready.
-if command -v asc >/dev/null 2>&1; then
-  ASC_OUT="$(asc bundle-ids list 2>&1 || true)"
-  if echo "$ASC_OUT" | grep -q 'PLA\|Program License Agreement'; then
-    block "Apple Developer Program License Agreement not accepted (Account Holder must accept in App Store Connect)"
-  elif echo "$ASC_OUT" | grep -qi 'bundle\|identifier'; then
-    echo "asc_api=ready"
+  if command -v asc >/dev/null 2>&1; then
+    ASC_OUT="$(asc bundle-ids list 2>&1 || true)"
+    if echo "$ASC_OUT" | grep -q 'PLA\|Program License Agreement'; then
+      block "Apple Developer Program License Agreement not accepted"
+    elif echo "$ASC_OUT" | grep -qi 'bundle\|identifier'; then
+      echo "asc_api=ready"
+    else
+      note "asc_api=not-confirmed"
+    fi
   else
-    block "cannot confirm App Store Connect access: $(echo "$ASC_OUT" | head -1)"
+    note "asc_api=unknown (asc not installed)"
   fi
-else
-  note "asc_api=unknown (asc not installed)"
 fi
 
 # 3. Real iCloud upload. Prefer the signed app: an unsigned CLI probe cannot
 # exercise the embedded iCloud entitlement and would under-report capability.
-APP_BIN="$ROOT/.build/DerivedData/Build/Products/BetaICloud/CodeTime.app/Contents/MacOS/CodeTime"
-if [ -x "$APP_BIN" ]; then
+APP="${EXPLICIT_APP:-$ROOT/.build/DerivedData/Build/Products/BetaICloud/CodeTime.app}"
+APP_BIN="$APP/Contents/MacOS/CodeTime"
+has_cloud_documents() {
+  python3 -c '
+import plistlib, sys
+keys = plistlib.loads(sys.stdin.buffer.read())
+services = keys.get("com.apple.developer.icloud-services", [])
+permitted = "CloudDocuments" in services or (len(sys.argv) > 1 and (services == "*" or "*" in services))
+sys.exit(not ("iCloud.com.codetime.app" in keys.get("com.apple.developer.icloud-container-identifiers", [])
+    and permitted))
+' "$@"
+}
+PROFILE="$APP/Contents/embedded.provisionprofile"
+if [ -x "$APP_BIN" ] && [ -f "$PROFILE" ] && codesign --verify --deep --strict "$APP" && \
+  (codesign -d --entitlements :- "$APP" 2>/dev/null | has_cloud_documents) && \
+  (security cms -D -i "$PROFILE" | plutil -extract Entitlements xml1 -o - - | has_cloud_documents profile); then
+  echo "signed_app=valid,icloud_entitlements=present,profile_container=valid"
   set +e
   SELFTEST_OUT="$("$APP_BIN" --icloud-selftest 2>&1)"
   SELFTEST_STATUS=$?
   set -e
   echo "$SELFTEST_OUT"
-  if [ "$SELFTEST_STATUS" -ne 0 ]; then
+  if [ "$SELFTEST_STATUS" -ne 0 ] || ! grep -q '^ICLOUD_SELFTEST_READY .*uploaded=true$' <<<"$SELFTEST_OUT"; then
     block "signed app iCloud self-test failed (exit $SELFTEST_STATUS)"
   fi
+elif [ -n "$EXPLICIT_APP" ]; then
+  block "candidate app is missing, fails signature verification, or lacks required iCloud entitlements/profile"
 else
-  echo "signed_app=missing (falling back to unsigned iCloud Drive probe)"
+  block "signed app missing or invalid (unsigned iCloud Drive probe is diagnostic only)"
   CLOUD_DOCS="$HOME/Library/Mobile Documents/com~apple~CloudDocs"
   if [ ! -d "$CLOUD_DOCS" ]; then
     block "iCloud Drive directory not found: $CLOUD_DOCS"
