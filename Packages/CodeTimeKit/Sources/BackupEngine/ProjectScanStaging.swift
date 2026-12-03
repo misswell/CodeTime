@@ -13,6 +13,7 @@ final class ProjectScanStaging {
     private let database: OpaquePointer
     private let lease: Int32
     private let encoder = JSONEncoder()
+    private let nodeEncoder = DirectoryNode.v3PayloadEncoder()
     private let decoder = JSONDecoder()
     private var indexEncoder = LocalIndexPayload.Encoder()
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
@@ -61,17 +62,18 @@ final class ProjectScanStaging {
         let schema = """
         CREATE TABLE entries (path TEXT PRIMARY KEY, payload BLOB NOT NULL) WITHOUT ROWID;
         CREATE TABLE directory_budgets (
-            parent TEXT PRIMARY KEY, entry_count INTEGER NOT NULL, estimated_bytes INTEGER NOT NULL
+            parent TEXT PRIMARY KEY, file_count INTEGER NOT NULL, item_bytes INTEGER NOT NULL
         ) WITHOUT ROWID;
         CREATE TABLE files (
             key TEXT PRIMARY KEY, path TEXT NOT NULL, parent TEXT NOT NULL,
-            size INTEGER NOT NULL, modified_at REAL, payload BLOB NOT NULL
+            size INTEGER NOT NULL, modified_at REAL, payload BLOB NOT NULL, json_bytes INTEGER NOT NULL
         ) WITHOUT ROWID;
         CREATE INDEX files_parent ON files(parent, key);
         CREATE UNIQUE INDEX files_path ON files(path);
         CREATE TABLE directories (
             key TEXT PRIMARY KEY, path TEXT NOT NULL, parent TEXT, depth INTEGER NOT NULL,
-            metadata BLOB, summary BLOB
+            metadata BLOB, summary BLOB, header_bytes INTEGER NOT NULL DEFAULT 0,
+            summary_reservation_bytes INTEGER NOT NULL DEFAULT 0
         ) WITHOUT ROWID;
         CREATE INDEX directories_order ON directories(depth, key);
         CREATE INDEX directories_parent ON directories(parent);
@@ -149,17 +151,18 @@ final class ProjectScanStaging {
         defer { sqlite3_finalize(insert) }
         let reserve = try prepare("""
             INSERT INTO directory_budgets VALUES (?, 1, ?)
-            ON CONFLICT(parent) DO UPDATE SET entry_count = entry_count + 1,
-                estimated_bytes = estimated_bytes + excluded.estimated_bytes
+            ON CONFLICT(parent) DO UPDATE SET file_count = file_count + excluded.file_count,
+                item_bytes = item_bytes + excluded.item_bytes
             """)
         defer { sqlite3_finalize(reserve) }
-        let maximumChunkJSONBytes = Int64(try encoder.encode(ChunkRef(
+        let maximumChunkJSONBytes = Int64(try nodeEncoder.encode(ChunkRef(
             objectID: Self.reservedHash, plaintextSize: Int(Int32.max), storedSize: Int(Int32.max),
             compression: UInt8.max, packID: Self.reservedHash, packOffset: Int64.max
-        )).count) + 1
+        )).count)
 
-        return try transaction {
-            try scanner.scanEntries(root: root, isCancelled: isCancelled, maxReportedErrors: 20) { entry in
+        let scan = try transaction {
+            try stageDirectory("")
+            return try scanner.scanEntries(root: root, isCancelled: isCancelled, maxReportedErrors: 20) { entry in
                 try check(sqlite3_bind_text(insert, 1, entry.path, -1, transient), expected: SQLITE_OK)
                 let payload = indexEncoder.compact(try encoder.encode(entry))
                 try payload.withUnsafeBytes { bytes in
@@ -169,19 +172,42 @@ final class ProjectScanStaging {
                 if sqlite3_changes(database) > 0 {
                     if entry.kind != .directory { fileCount += 1 }
                     if !entry.path.isEmpty {
-                        let parent = treeKey(MerkleTreeBuilder.parentPath(of: entry.path))
-                        let estimate = try estimatedNodeBytes(
-                            for: entry, minimumChunkSize: minimumChunkSize, maximumChunkJSONBytes: maximumChunkJSONBytes
-                        )
-                        try check(sqlite3_bind_text(reserve, 1, parent, -1, transient), expected: SQLITE_OK)
-                        try check(sqlite3_bind_int64(reserve, 2, estimate), expected: SQLITE_OK)
-                        try check(sqlite3_step(reserve), expected: SQLITE_DONE)
-                        try check(sqlite3_reset(reserve), expected: SQLITE_OK)
+                        if entry.kind == .directory {
+                            try stageDirectory(entry.path, metadata: DirectoryMetadata(
+                                path: entry.path, mode: entry.mode, modifiedAt: entry.modifiedAt
+                            ))
+                        } else {
+                            let parent = treeKey(MerkleTreeBuilder.parentPath(of: entry.path))
+                            let estimate = try estimatedNodeBytes(
+                                for: entry, minimumChunkSize: minimumChunkSize, maximumChunkJSONBytes: maximumChunkJSONBytes
+                            )
+                            try check(sqlite3_bind_text(reserve, 1, parent, -1, transient), expected: SQLITE_OK)
+                            try check(sqlite3_bind_int64(reserve, 2, estimate), expected: SQLITE_OK)
+                            try check(sqlite3_step(reserve), expected: SQLITE_DONE)
+                            try check(sqlite3_reset(reserve), expected: SQLITE_OK)
+                        }
                     }
                 }
                 try check(sqlite3_reset(insert), expected: SQLITE_OK)
             }
         }
+        // A caller can explicitly accept a partial scan. Materialize implied
+        // ancestors in that case too, without collecting them in memory.
+        if !scan.isComplete && !isCancelled() {
+            try transaction {
+                while true {
+                    var missing: String?
+                    try query("""
+                        SELECT parent FROM directory_budgets WHERE NOT EXISTS (
+                            SELECT 1 FROM directories WHERE key = directory_budgets.parent
+                        ) LIMIT 1
+                        """, []) { missing = String(cString: sqlite3_column_text($0, 0)) }
+                    guard let missing else { break }
+                    try stageDirectory(missing)
+                }
+            }
+        }
+        return scan
     }
 
     /// Budget V3's inline metadata before opening file contents or using the
@@ -189,27 +215,50 @@ final class ProjectScanStaging {
     /// a short tail. Reserve packed references even when packing is disabled
     /// because incremental reuse can still refer to older packs.
     private func estimatedNodeBytes(for entry: ScannedEntry, minimumChunkSize: Int, maximumChunkJSONBytes: Int64) throws -> Int64 {
-        if entry.kind == .directory {
-            return Int64(try encoder.encode(DirectoryEntry(
-                name: MerkleTreeBuilder.lastComponent(of: entry.path), nodeID: Self.reservedHash,
-                fileCount: Int.max, totalBytes: Int64.max
-            )).count)
+        let reservedSize = Self.reservedFileSize(entry)
+        let modified = entry.kind == .file
+            ? Date(timeIntervalSinceReferenceDate: -Double.greatestFiniteMagnitude) : entry.modifiedAt
+        var identity = entry.identity
+        if entry.kind == .file {
+            // An ordinary file can be touched after the scan. Reserve the
+            // longest numeric tokens an updated identity can add.
+            identity.size = reservedSize
+            identity.modified = -Double.greatestFiniteMagnitude
+            identity.modifiedNanos = Int64.min
+            identity.changedNanos = Int64.min
         }
-        let base = Int64(try encoder.encode(FileNode(
-            path: entry.path, kind: entry.kind, size: entry.size, modifiedAt: entry.modifiedAt,
+        let base = Int64(try nodeEncoder.encode(FileNode(
+            path: entry.path, kind: entry.kind, size: reservedSize, modifiedAt: modified,
             mode: entry.mode, linkTarget: entry.linkTarget, contentHash: Self.reservedHash,
-            identity: entry.identity, nodeID: Self.reservedHash
+            identity: identity, nodeID: Self.reservedHash
         )).count)
-        guard entry.kind == .file, entry.size > 0 else { return base }
-        let chunks = 1 + (entry.size - 1) / Int64(minimumChunkSize)
+        guard entry.kind == .file, reservedSize > 0 else { return base }
+        let chunks = Self.maximumChunkCount(size: reservedSize, minimumChunkSize: minimumChunkSize)
         let cappedChunks = min(chunks, Self.directoryByteLimit / maximumChunkJSONBytes + 1)
-        return base + cappedChunks * maximumChunkJSONBytes
+        return base + cappedChunks * maximumChunkJSONBytes + (cappedChunks - 1)
+    }
+
+    static func reservedFileSize(_ entry: ScannedEntry) -> Int64 { max(entry.size, entry.identity.size) }
+
+    static func maximumChunkCount(size: Int64, minimumChunkSize: Int) -> Int64 {
+        size > 0 ? 1 + (size - 1) / Int64(minimumChunkSize) : 0
     }
 
     func checkScannedDirectoryBudgets(maxEntries: Int = directoryEntryLimit, maxBytes: Int64 = directoryByteLimit) throws {
         try query("""
-            SELECT parent, entry_count, estimated_bytes FROM directory_budgets
-            WHERE entry_count > ? OR estimated_bytes > ? ORDER BY parent LIMIT 1
+            WITH children AS (
+                SELECT parent, COUNT(*) AS child_count, SUM(summary_reservation_bytes) AS summary_bytes
+                FROM directories WHERE parent IS NOT NULL GROUP BY parent
+            ), reservations AS (
+                SELECT directories.path,
+                    COALESCE(file_count, 0) + COALESCE(child_count, 0) AS entries,
+                    header_bytes + COALESCE(item_bytes + MAX(file_count - 1, 0), 0)
+                    + COALESCE(summary_bytes + MAX(child_count - 1, 0), 0) AS bytes
+                FROM directories LEFT JOIN directory_budgets ON directories.key = directory_budgets.parent
+                LEFT JOIN children ON children.parent = directories.key
+            )
+            SELECT path, entries, bytes FROM reservations
+            WHERE entries > ? OR bytes > ? ORDER BY path LIMIT 1
             """, [.integer(Int64(maxEntries)), .integer(maxBytes)]) {
             throw CloudFirstEngineError.directoryMetadataLimit(
                 path: String(cString: sqlite3_column_text($0, 0)),
@@ -334,9 +383,27 @@ extension ProjectScanStaging {
              try metadata.map { .blob(try encoder.encode($0)) } ?? .null]
         )
         let inserted = sqlite3_changes(database) > 0
+        guard inserted || metadata != nil else { return }
+        let header = try nodeEncoder.encode(DirectoryNode(
+            path: path, files: [], directories: [], mode: metadata?.mode,
+            modifiedAt: metadata?.modifiedAt, nodeID: Self.reservedHash
+        )).count
+        let reservation = try nodeEncoder.encode(DirectoryEntry(
+            name: MerkleTreeBuilder.lastComponent(of: path), nodeID: Self.reservedHash,
+            fileCount: Int.max, totalBytes: Int64.max
+        )).count
+        if inserted {
+            try query("UPDATE directories SET header_bytes = ?, summary_reservation_bytes = ? WHERE key = ?", [
+                .integer(Int64(header)), .integer(Int64(reservation)), .text(treeKey(path)),
+            ])
+        }
         if !inserted, let metadata {
-            try query("UPDATE directories SET path = ?, metadata = ? WHERE key = ? AND metadata IS NULL", [
-                .text(path), .blob(try encoder.encode(metadata)), .text(treeKey(path)),
+            try query("""
+                UPDATE directories SET path = ?, metadata = ?, header_bytes = ?, summary_reservation_bytes = ?
+                WHERE key = ? AND metadata IS NULL
+                """, [
+                .text(path), .blob(try encoder.encode(metadata)), .integer(Int64(header)),
+                .integer(Int64(reservation)), .text(treeKey(path)),
             ])
         }
         if inserted, !path.isEmpty { try stageDirectory(parent) }
@@ -345,9 +412,11 @@ extension ProjectScanStaging {
     func stageFile(_ file: FileNode) throws {
         let parent = MerkleTreeBuilder.parentPath(of: file.path)
         try stageDirectory(parent)
-        try query("INSERT OR IGNORE INTO files (key, path, parent, size, modified_at, payload) VALUES (?, ?, ?, ?, ?, ?)", [
+        let payload = try encoder.encode(file)
+        let jsonBytes = payload.count + (file.nodeID.isEmpty ? Self.reservedHash.count : 0)
+        try query("INSERT OR IGNORE INTO files (key, path, parent, size, modified_at, payload, json_bytes) VALUES (?, ?, ?, ?, ?, ?, ?)", [
             .text(treeKey(file.path)), .text(file.path), .text(treeKey(parent)), .integer(file.size),
-            file.modifiedAt.map { .real($0.timeIntervalSince1970) } ?? .null, .blob(try encoder.encode(file)),
+            file.modifiedAt.map { .real($0.timeIntervalSince1970) } ?? .null, .blob(payload), .integer(Int64(jsonBytes)),
         ])
     }
 
@@ -388,17 +457,30 @@ extension ProjectScanStaging {
     func checkDirectoryBudget(_ directory: Directory, maxEntries: Int = directoryEntryLimit,
                               maxBytes: Int64 = directoryByteLimit) throws {
         var entries = 0
-        var bytes: Int64 = 0
+        var bytes = Int64(try nodeEncoder.encode(DirectoryNode(
+            path: directory.path, files: [], directories: [], mode: directory.metadata?.mode,
+            modifiedAt: directory.metadata?.modifiedAt, nodeID: Self.reservedHash
+        )).count)
         try query("""
-            SELECT COUNT(*), COALESCE(SUM(length(payload)), 0) FROM files WHERE parent = ?
+            SELECT COUNT(*), COALESCE(SUM(json_bytes), 0) FROM files WHERE parent = ?
             UNION ALL
             SELECT COUNT(*), COALESCE(SUM(length(summary)), 0) FROM directories WHERE parent = ?
             """, [.text(directory.key), .text(directory.key)]) {
-            entries += Int(sqlite3_column_int64($0, 0))
-            bytes += sqlite3_column_int64($0, 1)
+            let count = sqlite3_column_int64($0, 0)
+            entries += Int(count)
+            bytes += sqlite3_column_int64($0, 1) + max(count - 1, 0)
         }
         guard entries <= maxEntries, bytes <= maxBytes else {
             throw CloudFirstEngineError.directoryMetadataLimit(path: directory.path, entries: entries, bytes: bytes)
+        }
+    }
+
+    static func checkFinalDirectoryBudget(_ node: DirectoryNode, maxEntries: Int = directoryEntryLimit,
+                                          maxBytes: Int64 = directoryByteLimit) throws {
+        let entries = node.files.count + node.directories.count
+        let bytes = Int64(try node.v3Payload().count)
+        guard entries <= maxEntries, bytes <= maxBytes else {
+            throw CloudFirstEngineError.directoryMetadataLimit(path: node.path, entries: entries, bytes: bytes)
         }
     }
 
@@ -426,8 +508,9 @@ extension ProjectScanStaging {
     }
 
     private func finalizeFile(_ file: FileNode, keyVersion: UInt16) throws {
-        try query("UPDATE files SET payload = ? WHERE key = ?", [
-            .blob(indexEncoder.compact(try encoder.encode(file))), .text(treeKey(file.path)),
+        let raw = try encoder.encode(file)
+        try query("UPDATE files SET payload = ?, json_bytes = ? WHERE key = ?", [
+            .blob(indexEncoder.compact(raw)), .integer(Int64(raw.count)), .text(treeKey(file.path)),
         ])
         for reference in file.chunks {
             guard reference.storedSize > 0 || reference.packID != nil else {

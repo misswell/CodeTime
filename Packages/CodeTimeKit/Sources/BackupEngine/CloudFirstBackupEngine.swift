@@ -44,6 +44,7 @@ public struct BackupRunOptions: Sendable {
     public var verifyUnchangedContentDaily: Bool
     public var phaseObserver: (@Sendable (BackupPhaseSample) -> Void)?
     public var scratchDatabaseObserver: (@Sendable (URL) -> Void)?
+    public var packPayloadObserver: (@Sendable (Int) -> Void)?
 
     public init(
         chunker: ChunkerConfig = .default,
@@ -53,7 +54,8 @@ public struct BackupRunOptions: Sendable {
         packObjectsUpTo: Int? = 128 * 1024,
         verifyUnchangedContentDaily: Bool = true,
         phaseObserver: (@Sendable (BackupPhaseSample) -> Void)? = nil,
-        scratchDatabaseObserver: (@Sendable (URL) -> Void)? = nil
+        scratchDatabaseObserver: (@Sendable (URL) -> Void)? = nil,
+        packPayloadObserver: (@Sendable (Int) -> Void)? = nil
     ) {
         self.chunker = chunker
         self.uploadConcurrency = max(1, uploadConcurrency)
@@ -63,6 +65,7 @@ public struct BackupRunOptions: Sendable {
         self.verifyUnchangedContentDaily = verifyUnchangedContentDaily
         self.phaseObserver = phaseObserver
         self.scratchDatabaseObserver = scratchDatabaseObserver
+        self.packPayloadObserver = packPayloadObserver
     }
 
     public static let `default` = BackupRunOptions()
@@ -264,7 +267,8 @@ public struct CloudFirstBackupEngine: Sendable {
                 sink: sink,
                 builder: ObjectPackBuilder(),
                 registry: registry,
-                keepUploadedLocations: false
+                keepUploadedLocations: false,
+                payloadObserver: options.packPayloadObserver
             )
         }
 
@@ -273,7 +277,6 @@ public struct CloudFirstBackupEngine: Sendable {
         let now = clock()
         let forceFullRead = options.verifyUnchangedContentDaily
             && parent.map { !Calendar.current.isDate($0.createdAt, inSameDayAs: now) } == true
-        try staging.stageDirectory("")
         var history = FileIndexCursor(index: index, projectID: projectID, pageSize: batchSize)
         var previous = try await history.next()
         var lastScanPath: String?
@@ -285,10 +288,8 @@ public struct CloudFirstBackupEngine: Sendable {
 
             var pending: [ScannedEntry] = []
             var completed: [FileNode] = []
-            var directories: [ScannedEntry] = []
             for entry in entries {
                 if entry.kind == .directory {
-                    directories.append(entry)
                     continue
                 }
 
@@ -300,6 +301,9 @@ public struct CloudFirstBackupEngine: Sendable {
                 if let file = previous, file.path.utf8.elementsEqual(entry.path.utf8) {
                     previous = try await history.next()
                     if !forceFullRead, Self.looksUnchanged(entry: entry, previous: file),
+                       Int64(file.chunks.count) <= ProjectScanStaging.maximumChunkCount(
+                           size: ProjectScanStaging.reservedFileSize(entry), minimumChunkSize: options.chunker.minSize
+                       ),
                        try await registry.hasConfirmedLocations(for: file.chunks) {
                         completed.append(file)
                         report.filesReused += 1
@@ -347,11 +351,6 @@ public struct CloudFirstBackupEngine: Sendable {
             }
             try staging.transaction {
                 try staging.discardProcessedEntries(through: last.path)
-                for entry in directories {
-                    try staging.stageDirectory(entry.path, metadata: DirectoryMetadata(
-                        path: entry.path, mode: entry.mode, modifiedAt: entry.modifiedAt
-                    ))
-                }
                 for file in completed { try staging.stageFile(file) }
             }
         }
@@ -407,6 +406,7 @@ public struct CloudFirstBackupEngine: Sendable {
                 path: directory.path, files: files, directories: try staging.childEntries(in: directory),
                 mode: directory.metadata?.mode, modifiedAt: directory.metadata?.modifiedAt
             ).withComputedID()
+            try ProjectScanStaging.checkFinalDirectoryBudget(node)
             if try await sink.putNode(node) { report.nodesUploaded += 1 }
             try staging.finishDirectory(directory, node: node, keyVersion: encoder.keyVersion)
             report.nodeCount += 1
@@ -616,6 +616,11 @@ public struct CloudFirstBackupEngine: Sendable {
             }
             let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
             let before = ProjectScanner.identity(descriptor: descriptor)
+            let reservedSize = ProjectScanStaging.reservedFileSize(entry)
+            if let before, before.size > reservedSize
+                || (!entry.identity.isZero && (before.device != entry.identity.device || before.inode != entry.identity.inode)) {
+                throw CloudFirstEngineError.unstableFile(path: entry.path, attempts: attempt)
+            }
 
             var refs: [ChunkRef] = []
             var digest = SHA256()
@@ -625,6 +630,9 @@ public struct CloudFirstBackupEngine: Sendable {
                 var iterator = FastCDCChunker(config: options.chunker).makeIterator(handle: handle)
                 while let chunk = try iterator.next(isCancelled: isCancelled) {
                     if isCancelled() { throw CloudFirstEngineError.cancelled }
+                    if outcome.bytesRead + Int64(chunk.size) > reservedSize {
+                        throw CloudFirstEngineError.unstableFile(path: entry.path, attempts: attempt)
+                    }
                     digest.update(data: chunk.data)
                     outcome.bytesRead += Int64(chunk.size)
 

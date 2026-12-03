@@ -1,5 +1,13 @@
 # 真实 iCloud 验收状态
 
+## 2026-12-03 20:59 最终稳定化复测
+
+诊断构建 `77ef1eb2bb48126d5b65a5492e187f77b9e12081` 的生产入口和独立最小入口均为 **BLOCKED**。两包的 Bundle ID、签名 entitlements 和 profile UUID 完全相同。两个入口均调用生产协调文件访问和上传跟踪器。
+
+两个探针均解析到容器、原子写入 2 MiB，并被标记为容器内的 ubiquitous 文件。首次 Provider 观测均为 `isUploading=false`、`isUploaded=false`，直接返回 `NSCocoaErrorDomain 4355`。原始 NSError 的 `userInfo` 为空，没有底层 NSError。两次探针清理通过。账户、容器后端及 Provider 内部原因仍未确认。
+
+生产探针日志摘要 `a17bc8d241ab6747f0701b024999cc112eabb8aead2ae929c907808e8fed679f`。独立入口日志摘要 `a441526d68c1a99d042f34536135066c9499973d104f1f55f8c660ad8d140d6d`。真实上传、驱逐、重新下载与独立目录恢复尚未形成通过证据。
+
 最近一次实测为 2026-12-03 13:59（北京时间）。**开发签名已验证，真实上传 BLOCKED。**
 
 | 单 Mac 检查 | 最新实测 |

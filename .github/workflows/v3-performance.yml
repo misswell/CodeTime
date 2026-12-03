@@ -2,7 +2,7 @@ name: v3 performance
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'codex/release-candidates/**']
   pull_request:
   workflow_dispatch:
   workflow_call:
@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        files: ${{ fromJSON(inputs.release_candidate && '[100000,1000000]' || ((github.event_name == 'push' || github.event_name == 'pull_request') && '[100000]') || '[1000000]') }}
+        files: ${{ fromJSON((inputs.release_candidate || startsWith(github.ref, 'refs/heads/codex/release-candidates/')) && '[100000,1000000]' || ((github.event_name == 'push' || github.event_name == 'pull_request') && '[100000]') || '[1000000]') }}
     steps:
       - uses: actions/checkout@v4
       - name: Build release benchmark
@@ -45,7 +45,7 @@ jobs:
           swift --version >> "$log"
           binary_dir="$(swift build --package-path Packages/CodeTimeKit -c release --show-bin-path)"
           binary="$binary_dir/V3Acceptance"
-          "$binary" perf "$work" small "$FILE_COUNT" 1024 2>&1 | tee -a "$log"
+          "$binary" perf "$work" small "$FILE_COUNT" 1024 2>&1 | tee -a "$log" | awk '!/^V3PERF_DISK_SAMPLE /'
           "$binary" restore-perf "$work" "$work/restored" 2>&1 | tee -a "$log"
           python3 Scripts/check_v3_performance.py "$log" --files "$FILE_COUNT" --require-restore \
             --require-disk-high-water --binary "$binary" --report "$RUNNER_TEMP/v3-performance.json"

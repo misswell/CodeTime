@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'codex/release-candidates/**']
   pull_request:
 
 env:
@@ -52,6 +52,24 @@ jobs:
         run: |
           ./Scripts/validate_entitlements.sh
           plutil -lint Apps/CodeTime/Info.plist Resources/LaunchAgents/com.codetime.agent.plist
+      - name: Validate disk sampling evidence
+        run: python3 -B Scripts/test_v3_disk_gate.py
+      - name: directory-streaming-prototype
+        shell: bash
+        run: |
+          set -euo pipefail
+          ruby -ropenssl -e 'abort "OpenSSL HKDF unavailable" unless OpenSSL::KDF.respond_to?(:hkdf)'
+          swift build --package-path Packages/CodeTimeKit -c release --product V3Acceptance
+          binary_dir="$(swift build --package-path Packages/CodeTimeKit -c release --show-bin-path)"
+          "$binary_dir/V3Acceptance" directory-streaming-prototype | tee "$RUNNER_TEMP/v3-directory-prototype.log"
+          grep -q '^V3_STREAMING_PROTOTYPE PASS ' "$RUNNER_TEMP/v3-directory-prototype.log"
+      - name: Archive streaming prototype
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: codetime-v3-directory-prototype-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/v3-directory-prototype.log
+          if-no-files-found: ignore
       - name: Full suite and indexed regression gate
         env:
           CODETIME_SCALE_TESTS: "1"

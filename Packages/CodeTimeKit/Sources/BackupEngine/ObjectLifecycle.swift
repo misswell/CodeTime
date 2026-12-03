@@ -204,19 +204,22 @@ actor PackBuffer {
     private var uploadedPacks = 0
     private var inFlightBytes = 0
     private(set) var peakPayloadBytes = 0
+    private let payloadObserver: (@Sendable (Int) -> Void)?
 
     init(
         threshold: Int,
         sink: CloudObjectSink,
         builder: ObjectPackBuilder,
         registry: ObjectRegistry,
-        keepUploadedLocations: Bool = true
+        keepUploadedLocations: Bool = true,
+        payloadObserver: (@Sendable (Int) -> Void)? = nil
     ) {
         self.threshold = threshold
         self.sink = sink
         self.builder = builder
         self.registry = registry
         self.keepUploadedLocations = keepUploadedLocations
+        self.payloadObserver = payloadObserver
     }
 
     /// Only confirmed pack locations are exposed. Pending/failed batch members
@@ -250,6 +253,7 @@ actor PackBuffer {
         pending.append((objectID, payload))
         pendingBytes += payload.count
         peakPayloadBytes = max(peakPayloadBytes, pendingBytes + inFlightBytes)
+        payloadObserver?(pendingBytes + inFlightBytes)
         if pendingBytes >= builder.options.targetBytes {
             try await flush()
         }
@@ -285,6 +289,7 @@ actor PackBuffer {
         inFlight = batch
         inFlightBytes = batch.entries.reduce(0) { $0 + $1.payload.count }
         peakPayloadBytes = max(peakPayloadBytes, inFlightBytes + pendingBytes)
+        payloadObserver?(pendingBytes + inFlightBytes)
         let task = Task { [self] in
             do {
                 let locations = try await perform(batch)
@@ -300,6 +305,7 @@ actor PackBuffer {
             inFlight = nil
             inFlightTask = nil
             inFlightBytes = 0
+            payloadObserver?(pendingBytes)
         }
         return try await task.value
     }

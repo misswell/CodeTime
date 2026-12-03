@@ -21,13 +21,18 @@ public struct ICloudUploadDiagnostics: Sendable {
     }
 
     public static func redactedPath(_ url: URL) -> String {
-        let path = url.path
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let prefix = home + "/Library/Mobile Documents/"
-        guard path.hasPrefix(prefix) else { return "<path>" }
-        // Preserve the container component, which is not a user identifier.
-        let suffix = path.dropFirst(prefix.count)
-        return "~/Library/Mobile Documents/" + (suffix.split(separator: "/").first.map(String.init) ?? "<container>")
+        let components = url.standardizedFileURL.pathComponents
+        if let documents = components.lastIndex(of: "Mobile Documents"), documents + 1 < components.count {
+            let container = components[documents + 1]
+            if container.hasPrefix("iCloud~") || container.hasPrefix("iCloud.") {
+                return "<redacted-root>/Library/Mobile Documents/\(container)"
+            }
+        }
+        // Provider-backed paths can be quoted under another filesystem root.
+        // Only the public container name can be retained in that case.
+        let leaf = url.lastPathComponent
+        if leaf.hasPrefix("iCloud~") || leaf.hasPrefix("iCloud.") { return "<redacted-root>/\(leaf)" }
+        return "<redacted-container-path>"
     }
 
     public func file(_ stage: String, url: URL) {

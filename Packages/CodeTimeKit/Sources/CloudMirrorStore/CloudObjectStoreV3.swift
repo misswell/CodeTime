@@ -333,7 +333,7 @@ public struct CloudObjectStoreV3: Sendable {
             }
             throw CloudObjectStoreV3Error.nodeMissing(node.nodeID)
         }
-        let plaintext = try JSONEncoder().encode(node)
+        let plaintext = try node.v3Payload()
         let sealed = try CryptoBox.seal(
             plaintext,
             masterKey: masterKey,

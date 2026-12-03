@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -102,39 +103,155 @@ def resource_samples(transcript: str, backup: dict, restore: dict | None) -> lis
     return rows
 
 
-def disk_high_water(transcript: str, files: int) -> list[dict]:
-    prefix = "V3PERF_DISK "
-    rows = [json.loads(line[len(prefix):]) for line in transcript.splitlines() if line.startswith(prefix)]
-    if len(rows) != 2 or any(not isinstance(row, dict) for row in rows):
-        raise ValueError("expected one continuous disk recording for each backup")
-    if {row.get("run") for row in rows} != {"first", "incremental"}:
-        raise ValueError("disk recordings must cover first and incremental backup")
-    limits = {
-        "persistentTotalBytes": 250_000_000 if files == 100_000 else 1_000_000_000,
-        "scratchTotalBytes": 300_000_000 if files == 100_000 else 2_000_000_000,
-        "volumeGrowthBytes": 1_500_000_000 if files == 100_000 else 6_000_000_000,
-        "spoolPhysicalBytes": 32 * 1024**2,
-        "spoolPayloadBytes": 32 * 1024**2,
-        "packPayloadBytes": 16 * 1024**2,
+SQLITE_PARTS = ("Main", "WAL", "SHM", "Journal")
+DISK_GROUPS = {
+    "persistentTotal": tuple("persistent" + part for part in SQLITE_PARTS),
+    "scratchTotal": tuple(prefix + part for prefix in ("scan", "registry") for part in SQLITE_PARTS),
+}
+DISK_RESOURCES = {*DISK_GROUPS, *(key for keys in DISK_GROUPS.values() for key in keys),
+                  "spool", "pack", "cache", "recovery", "otherTemporary"}
+DISK_COMPONENTS = ("logicalBytes", "physicalBytes")
+NANOSECONDS_PER_MS = 1_000_000
+NOMINAL_NS = 100 * NANOSECONDS_PER_MS
+MAX_GAP_NS = 500 * NANOSECONDS_PER_MS
+
+
+class InvalidMeasurement(ValueError):
+    """A timing record cannot support a performance conclusion."""
+
+
+def disk_rows(transcript: str, marker: str) -> dict[str, list[dict]]:
+    prefix = marker + " "
+    grouped = {"first": [], "incremental": []}
+    for line in transcript.splitlines():
+        if not line.startswith(prefix):
+            continue
+        row = json.loads(line[len(prefix):])
+        if not isinstance(row, dict) or row.get("run") not in grouped:
+            raise ValueError(f"{marker} has an unexpected backup label")
+        grouped[row["run"]].append(row)
+    return grouped
+
+
+def nonnegative_integer(row: dict, key: str) -> int:
+    value = row.get(key)
+    if type(value) is not int or value < 0:
+        raise ValueError(f"invalid disk evidence {key} = {value!r}")
+    return value
+
+
+def validate_sample(row: dict) -> None:
+    for key in ("timestampNanoseconds", "durationNanoseconds", "volumeAvailableBytes", "packPayloadBytes"):
+        nonnegative_integer(row, key)
+    sizes = row.get("bytes")
+    if not isinstance(sizes, dict) or set(sizes) != DISK_RESOURCES:
+        raise ValueError("disk sample is missing required resource measurements")
+    for resource, size in sizes.items():
+        if not isinstance(size, dict) or set(size) != set(DISK_COMPONENTS):
+            raise ValueError(f"invalid disk sample for {resource}")
+        for key in DISK_COMPONENTS:
+            nonnegative_integer(size, key)
+    for total, parts in DISK_GROUPS.items():
+        for key in DISK_COMPONENTS:
+            if sizes[total][key] != sum(sizes[part][key] for part in parts):
+                raise ValueError(f"disk sample total does not match {total} {key}")
+
+
+def validate_disk_timing(record: dict, samples: list[dict], elapsed_seconds: float) -> None:
+    if (record.get("errno") is not None or "errno" not in record
+            or len(samples) != nonnegative_integer(record, "actualSampleCount") or len(samples) < 10
+            or nonnegative_integer(record, "nominalIntervalMilliseconds") != 100):
+        raise InvalidMeasurement("disk sampler failed or actual sample count is invalid")
+    start = nonnegative_integer(record, "monitoringStartTime")
+    end = nonnegative_integer(record, "monitoringEndTime")
+    times = [sample["timestampNanoseconds"] for sample in samples]
+    durations = [sample["durationNanoseconds"] for sample in samples]
+    gaps = [current - previous for previous, current in zip(times, times[1:])]
+    boundaries = [times[0] - start, end - times[-1]]
+    if (end <= start or min(boundaries) < 0 or any(gap <= 0 for gap in gaps)
+            or any(d > gap for d, gap in zip(durations, gaps)) or durations[-1] > boundaries[-1]):
+        raise InvalidMeasurement("disk sample timestamps or durations are inconsistent")
+    duration = end - start
+    max_interval = max(gaps + boundaries)
+    coverage = sum(min(gap, NOMINAL_NS) for gap in gaps + boundaries) / duration
+    if max_interval > MAX_GAP_NS or coverage < 0.95 or len(samples) < 0.95 * duration / NOMINAL_NS:
+        raise InvalidMeasurement(
+            f"INVALID disk sampling window: maximum {max_interval / NANOSECONDS_PER_MS:.2f} ms, coverage {coverage:.4f}"
+        )
+    if abs(duration / 1e9 - elapsed_seconds) > 0.5:
+        raise InvalidMeasurement("disk sampler did not cover the logged backup duration")
+    sorted_gaps = sorted(gaps)
+    p95 = sorted_gaps[math.ceil(0.95 * len(sorted_gaps)) - 1]
+    expected = {
+        "maxObservedIntervalMilliseconds": max_interval / NANOSECONDS_PER_MS,
+        "averageObservedIntervalMilliseconds": sum(gaps) / len(gaps) / NANOSECONDS_PER_MS,
+        "p95ObservedIntervalMilliseconds": p95 / NANOSECONDS_PER_MS,
+        "maxSampleDurationMilliseconds": max(durations) / NANOSECONDS_PER_MS,
+        "samplingCoverage": coverage,
     }
-    for row in rows:
-        run = row["run"]
-        if row.get("intervalMilliseconds") != 100 or type(row.get("sampleCount")) is not int or row["sampleCount"] < 10:
-            raise ValueError(f"{run} disk recording has inadequate samples")
-        for key, limit in limits.items():
-            value = row.get(key)
-            if type(value) is not int or not 0 <= value <= limit:
-                raise ValueError(f"{run} {key} = {value!r}, expected 0 to {limit:,} bytes")
-        for total, files_in_group in (
-            ("persistentTotalBytes", ("persistentMainBytes", "persistentWALBytes", "persistentJournalBytes")),
-            ("scratchTotalBytes", ("scanMainBytes", "scanWALBytes", "scanJournalBytes")),
-        ):
-            for key in files_in_group:
-                value = row.get(key)
-                minimum = 1 if key.endswith("MainBytes") else 0
-                if type(value) is not int or not minimum <= value <= row[total]:
-                    raise ValueError(f"{run} has invalid {key} in continuous disk recording")
-    return rows
+    for key, value in expected.items():
+        actual = record.get(key)
+        if type(actual) not in (int, float) or not math.isclose(actual, value, rel_tol=1e-9, abs_tol=1e-9):
+            raise InvalidMeasurement(f"disk timing summary differs from raw samples for {key}")
+
+
+def disk_high_water(transcript: str, files: int, backup: dict, phases: list[dict]) -> list[dict]:
+    summaries = disk_rows(transcript, "V3PERF_DISK")
+    recordings = disk_rows(transcript, "V3PERF_DISK_SAMPLE")
+    reports = []
+    for run, elapsed_key in (("first", "backupSeconds"), ("incremental", "secondSeconds")):
+        if len(summaries[run]) != 1:
+            raise ValueError(f"expected one disk measurement summary for {run}")
+        row = summaries[run][0]
+        samples = recordings[run]
+        for sample in samples:
+            validate_sample(sample)
+        elapsed = backup.get(elapsed_key)
+        if type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed <= 0:
+            raise ValueError(f"invalid elapsed time for {run}")
+        validate_disk_timing(row, samples, elapsed)
+
+        sizes = row.get("resources")
+        if not isinstance(sizes, dict) or set(sizes) != DISK_RESOURCES:
+            raise ValueError(f"{run} disk summary is missing resource measurements")
+        for resource in DISK_RESOURCES:
+            final = samples[-1]["bytes"][resource]
+            expected_peak = {
+                key: max(sample["bytes"][resource][key] for sample in samples) for key in DISK_COMPONENTS
+            }
+            if sizes[resource] != {"current": final, "end": final, "peak": expected_peak}:
+                raise ValueError(f"{run} {resource} disk summary differs from raw evidence")
+
+        growth = max(0, samples[0]["volumeAvailableBytes"] - min(sample["volumeAvailableBytes"] for sample in samples))
+        if nonnegative_integer(row, "volumeGrowthBytes") != growth:
+            raise ValueError(f"{run} volume growth differs from raw evidence")
+        limits = {
+            "persistentTotal": 250_000_000 if files == 100_000 else 1_000_000_000,
+            "scratchTotal": 300_000_000 if files == 100_000 else 2_000_000_000,
+            "spool": 32 * 1024**2,
+        }
+        for resource, limit in limits.items():
+            peak = sizes[resource]["peak"]["physicalBytes"]
+            if peak > limit:
+                raise ValueError(f"{run} {resource} physical peak {peak:,} exceeds {limit:,} bytes")
+        if sizes["persistentMain"]["peak"]["physicalBytes"] == 0 or sizes["scanMain"]["peak"]["physicalBytes"] == 0:
+            raise ValueError(f"{run} database measurements are empty")
+        volume_limit = 1_500_000_000 if files == 100_000 else 6_000_000_000
+        if growth > volume_limit:
+            raise ValueError(f"{run} volume growth {growth:,} exceeds {volume_limit:,} bytes")
+        spool = nonnegative_integer(row, "spoolPayloadBytes")
+        pack = nonnegative_integer(row, "packPayloadBytes")
+        if spool > 32 * 1024**2 or pack > 16 * 1024**2:
+            raise ValueError(f"{run} spool or pack payload exceeds the performance gate")
+        if pack != max(phase["peakPackPayloadBytes"] for phase in phases if phase["run"] == run):
+            raise ValueError(f"{run} pack payload differs from phase evidence")
+        pack_end = nonnegative_integer(row, "packPayloadEndBytes")
+        if pack_end != 0 or pack_end != samples[-1]["packPayloadBytes"] or pack < max(s["packPayloadBytes"] for s in samples):
+            raise ValueError(f"{run} pack payload peak or end differs from raw evidence")
+        reports.append(row)
+    if max(report["spoolPayloadBytes"] for report in reports) != backup.get("peakSpoolPayloadBytes"):
+        raise ValueError("spool high water differs from backup result")
+    return reports
 
 
 def main() -> None:
@@ -160,22 +277,34 @@ def main() -> None:
         check_large_file(text, args.require_restore)
         print("v3 performance gate (10 GiB file): PASS")
         return
-    result, restored = read_metrics(text, args.files, args.require_restore)
-    disk = disk_high_water(text, args.files) if args.require_disk_high_water else []
-    phases = resource_samples(text, result, restored) if args.report or args.require_resource_samples else []
+    report = None
     if args.report:
         report = {
-            **ci_identity(), "configuration": "release", "gate": "PASS", "backup": result,
-            "restore": restored, "resource_phases": phases, "disk_high_water": disk,
+            **ci_identity(), "configuration": "release",
             "transcript_sha256": hashlib.sha256(transcript).hexdigest(),
             "benchmark_binary_sha256": hashlib.sha256(args.binary.read_bytes()).hexdigest(),
         }
-        args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    try:
+        result, restored = read_metrics(text, args.files, args.require_restore)
+        phases = (resource_samples(text, result, restored)
+                  if args.report or args.require_resource_samples or args.require_disk_high_water else [])
+        disk = disk_high_water(text, args.files, result, phases) if args.require_disk_high_water else []
+        if report is not None:
+            report.update(gate="PASS", backup=result, restore=restored, resource_phases=phases, disk_high_water=disk)
+    except ValueError as error:
+        if report is not None:
+            report.update(gate="INVALID" if isinstance(error, InvalidMeasurement) else "FAIL", error=str(error))
+        raise
+    finally:
+        if report is not None:
+            args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"v3 performance gate ({args.files:,} files): PASS")
 
 
 if __name__ == "__main__":
     try:
         main()
+    except InvalidMeasurement as error:
+        sys.exit(f"v3 performance gate: INVALID ({error})")
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(f"v3 performance gate: FAIL ({error})")

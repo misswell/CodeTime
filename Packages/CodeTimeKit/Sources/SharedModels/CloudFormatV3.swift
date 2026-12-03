@@ -237,6 +237,12 @@ public struct DirectoryNode: Codable, Hashable, Sendable {
         copy.nodeID = computedNodeID
         return copy
     }
+
+    /// The historical plaintext codec. Node identity uses CanonicalHashing
+    /// separately and must not change when counting upload metadata.
+    public static func v3PayloadEncoder() -> JSONEncoder { JSONEncoder() }
+
+    public func v3Payload() throws -> Data { try Self.v3PayloadEncoder().encode(self) }
 }
 
 /// Encrypted, uploaded as an object; referenced by its commit marker.

@@ -1,5 +1,7 @@
 # CodeTime V3 Stabilization 验收报告
 
+后续最终稳定化的实现、门禁定义和验收入口见 [V3 最终稳定化](V3_FINAL_STABILIZATION.md)。以下历史数字保留原采样口径。
+
 基线提交 `5ec0559dd1cb3eb64cf78d56b4dd60c631ae333e`。以下区分 GitHub 基线、开发工作树测试和签名候选的真实验收。所列 MB 和 GB 使用十进制。
 
 ## 阶段 0 · GitHub 基线

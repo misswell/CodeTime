@@ -535,6 +535,55 @@ final class CloudFirstBackupEngineTests: XCTestCase {
         XCTAssertTrue(sink.events.isEmpty)
     }
 
+    func testFinalDirectoryBudgetMatchesV3PlaintextAtSixteenMiB() throws {
+        let path = "父目录/escaped-quote\"-\\"
+        let ref = ChunkRef(objectID: String(repeating: "a", count: 64), plaintextSize: 1024, storedSize: 1057,
+                           compression: 0, packID: String(repeating: "b", count: 64), packOffset: 123456)
+        let regular = FileNode(
+            path: path + "/file", kind: .file, size: 1024 * 64,
+            modifiedAt: Date(timeIntervalSince1970: -0.125), mode: 0o640,
+            chunks: Array(repeating: ref, count: 64)
+        ).withComputedID()
+        let link = FileNode(path: path + "/link", kind: .symlink, size: 1, mode: 0o777, linkTarget: "\"\\父\n").withComputedID()
+        let child = DirectoryEntry(name: "nested\"目录", nodeID: String(repeating: "c", count: 64),
+                                   fileCount: 7, totalBytes: 99)
+        var node = DirectoryNode(path: path, files: [regular, link], directories: [child], mode: 0o755,
+                                 modifiedAt: Date(timeIntervalSince1970: 42)).withComputedID()
+        let base = try node.v3Payload().count
+        node.files[1].linkTarget?.append(String(repeating: "x", count: 16 * 1024 * 1024 - base))
+        node = node.withComputedID()
+        let encoded = try node.v3Payload()
+        XCTAssertEqual(encoded.count, 16 * 1024 * 1024)
+        XCTAssertNoThrow(try ProjectScanStaging.checkFinalDirectoryBudget(node))
+        let legacyRead = try JSONDecoder().decode(DirectoryNode.self, from: encoded)
+        XCTAssertEqual(legacyRead.computedNodeID, node.nodeID)
+
+        node.files[1].linkTarget?.append("x")
+        XCTAssertThrowsError(try ProjectScanStaging.checkFinalDirectoryBudget(node)) { error in
+            guard case CloudFirstEngineError.directoryMetadataLimit(let actualPath, 3, let bytes) = error else {
+                return XCTFail("unexpected error \(error)")
+            }
+            XCTAssertEqual(actualPath, path)
+            XCTAssertEqual(bytes, 16 * 1024 * 1024 + 1)
+        }
+    }
+
+    func testStagedBudgetUsesUncompressedFileBytesAndJSONStructure() throws {
+        let staging = try ProjectScanStaging(excluding: root)
+        let ref = ChunkRef(objectID: String(repeating: "a", count: 64), plaintextSize: 1, storedSize: 1,
+                           compression: 0, packID: String(repeating: "b", count: 64), packOffset: 100)
+        let files = [
+            FileNode(path: "a\\\".txt", kind: .file, size: 128, chunks: Array(repeating: ref, count: 128)).withComputedID(),
+            FileNode(path: "目录-link", kind: .symlink, size: 7, linkTarget: "/\\\"目录").withComputedID(),
+        ]
+        try staging.stageCommittedFiles(files, keyVersion: 1)
+        let rootDirectory = try XCTUnwrap(staging.nextDirectory(after: nil))
+        let node = DirectoryNode(path: "", files: files, directories: []).withComputedID()
+        let bytes = Int64(try node.v3Payload().count)
+        XCTAssertNoThrow(try staging.checkDirectoryBudget(rootDirectory, maxBytes: bytes))
+        XCTAssertThrowsError(try staging.checkDirectoryBudget(rootDirectory, maxBytes: bytes - 1))
+    }
+
     func testFailedObjectPackNodeManifestAndMarkerNeverPublishSnapshot() async throws {
         for stage in FakeSink.WriteStage.allCases {
             let sink = FakeSink(failAt: stage)
