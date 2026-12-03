@@ -3,6 +3,7 @@
 
 import copy
 import json
+import math
 import unittest
 
 from check_v3_performance import (
@@ -50,6 +51,40 @@ class DiskEvidenceTests(unittest.TestCase):
         backup = {"backupSeconds": 2.0, "secondSeconds": 2.0, "peakSpoolPayloadBytes": 0}
         return disk_high_water(text, 1_000_000, backup, self.phases)
 
+    def use_first_run_intervals(self, intervals):
+        first_samples = sorted(
+            (row for row in self.samples if row["run"] == "first"),
+            key=lambda row: row["timestampNanoseconds"],
+        )
+        end = 1_000_000_002
+        first_samples[0]["timestampNanoseconds"] = 1
+        first_samples[0]["durationNanoseconds"] = 0
+        for index, interval in enumerate(intervals, start=1):
+            first_samples[index]["timestampNanoseconds"] = (
+                first_samples[index - 1]["timestampNanoseconds"] + interval
+            )
+        first_samples[-1]["durationNanoseconds"] = 0
+        timestamps = [row["timestampNanoseconds"] for row in first_samples]
+        gaps = [current - previous for previous, current in zip(timestamps, timestamps[1:])]
+        all_gaps = [first_samples[0]["timestampNanoseconds"]] + gaps + [
+            end - first_samples[-1]["timestampNanoseconds"]
+        ]
+        sorted_gaps = sorted(gaps)
+        self.disk[0].update({
+            "actualSampleCount": len(first_samples),
+            "monitoringStartTime": 0,
+            "monitoringEndTime": end,
+            "maxObservedIntervalMilliseconds": max(all_gaps) / 1_000_000,
+            "averageObservedIntervalMilliseconds": sum(gaps) / len(gaps) / 1_000_000,
+            "p95ObservedIntervalMilliseconds": (
+                sorted_gaps[math.ceil(0.95 * len(sorted_gaps)) - 1] / 1_000_000
+            ),
+            "samplingCoverage": (
+                sum(min(gap, 100_000_000) for gap in all_gaps) / end
+            ),
+        })
+        return first_samples
+
     def test_raw_recording_matches_summary(self):
         self.assertEqual(len(self.validate()), 2)
 
@@ -74,6 +109,12 @@ class DiskEvidenceTests(unittest.TestCase):
         self.disk[0]["monitoringEndTime"] += 600_000_000
         with self.assertRaisesRegex(ValueError, "INVALID disk sampling"):
             validate_disk_timing(self.disk[0], retimed, 2.6)
+
+    def test_half_period_sampling_absorbs_wakeup_jitter_without_relaxing_gate(self):
+        intervals = [40_000_000, 60_000_000] * 10
+        samples = self.use_first_run_intervals(intervals)
+        validate_disk_timing(self.disk[0], samples, 1.0)
+        self.assertGreaterEqual(self.disk[0]["samplingCoverage"], 0.95)
 
     def test_rejects_peak_that_differs_from_samples(self):
         self.disk[0]["resources"]["persistentMain"]["peak"] = {"logicalBytes": 2, "physicalBytes": 2}

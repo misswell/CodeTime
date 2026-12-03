@@ -6,6 +6,7 @@ import os
 /// a dedicated thread and uses fixed paths and flat spool stat calls.
 final class BackupDiskSampler: @unchecked Sendable {
     static let intervalNanoseconds: UInt64 = 100_000_000
+    private static let samplingIntervalNanoseconds = intervalNanoseconds / 2
 
     private struct Bytes {
         var logical: Int64 = 0
@@ -82,7 +83,11 @@ final class BackupDiskSampler: @unchecked Sendable {
             capture(verifyDirectories: true)
             var timebase = mach_timebase_info_data_t()
             mach_timebase_info(&timebase)
-            let period = Self.intervalNanoseconds * UInt64(timebase.denom) / UInt64(timebase.numer)
+            // Hosted runners quantize wakeups around the requested deadline.
+            // Sampling twice per required interval avoids accepting a long
+            // unsampled window while preserving the 100 ms evidence cadence
+            // and all existing coverage checks.
+            let period = Self.samplingIntervalNanoseconds * UInt64(timebase.denom) / UInt64(timebase.numer)
             let firstDeadline = mach_absolute_time() + period
             let sampler = Thread { [self] in sampleUntilStopped(firstDeadline: firstDeadline, period: period) }
             sampler.name = "CodeTime V3 disk measurement"
