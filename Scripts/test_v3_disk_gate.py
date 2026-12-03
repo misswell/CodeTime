@@ -56,7 +56,6 @@ class DiskEvidenceTests(unittest.TestCase):
             (row for row in self.samples if row["run"] == "first"),
             key=lambda row: row["timestampNanoseconds"],
         )
-        end = 1_000_000_002
         first_samples[0]["timestampNanoseconds"] = 1
         first_samples[0]["durationNanoseconds"] = 0
         for index, interval in enumerate(intervals, start=1):
@@ -64,6 +63,7 @@ class DiskEvidenceTests(unittest.TestCase):
                 first_samples[index - 1]["timestampNanoseconds"] + interval
             )
         first_samples[-1]["durationNanoseconds"] = 0
+        end = first_samples[-1]["timestampNanoseconds"] + 1
         timestamps = [row["timestampNanoseconds"] for row in first_samples]
         gaps = [current - previous for previous, current in zip(timestamps, timestamps[1:])]
         all_gaps = [first_samples[0]["timestampNanoseconds"]] + gaps + [
@@ -110,10 +110,10 @@ class DiskEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "INVALID disk sampling"):
             validate_disk_timing(self.disk[0], retimed, 2.6)
 
-    def test_half_period_sampling_absorbs_wakeup_jitter_without_relaxing_gate(self):
-        intervals = [40_000_000, 60_000_000] * 10
+    def test_quarter_period_sampling_absorbs_wakeup_jitter_without_relaxing_gate(self):
+        intervals = [20_000_000, 30_000_000] * 10
         samples = self.use_first_run_intervals(intervals)
-        validate_disk_timing(self.disk[0], samples, 1.0)
+        validate_disk_timing(self.disk[0], samples, sum(intervals) / 1_000_000_000)
         self.assertGreaterEqual(self.disk[0]["samplingCoverage"], 0.95)
 
     def test_rejects_peak_that_differs_from_samples(self):
