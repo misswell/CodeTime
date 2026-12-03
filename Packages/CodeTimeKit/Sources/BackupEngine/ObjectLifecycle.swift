@@ -24,6 +24,7 @@ actor ObjectRegistry {
     private var states: [String: State] = [:]
     private let storage: ProjectScanStaging?
     var diskBytes: Int64 { storage?.diskBytes ?? 0 }
+    var databaseURL: URL? { storage?.databaseURL }
 
     init(known: [String: ChunkRecordV3]) {
         self.storage = nil

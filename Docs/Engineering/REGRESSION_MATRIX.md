@@ -325,3 +325,13 @@
 | CT-318 | `testCT318_RecoveryReportsProviderEnumerationFailure` | 云端目录访问错误可见 | 是 | 否 |
 | CT-319 | `testCT319_ReuseReceiptSurvivesReopenAndRejectsSameSizeReplacement` | 复用记录可重开，数据修订变更触发完整校验 | 是 | 否 |
 | CT-320 | `testCT320_HandWrittenScenarioJSONAndAlteredLogAreRejected` | 发布门禁校验候选与运行日志 | 是 | 否 |
+
+## V3 稳定性回归
+
+| 检查入口 | 触发条件与预期结果 | 真实环境补验 |
+|---|---|---|
+| `testDirectoryEntryLimitIsCheckedBeforeAnyUpload`、`testDirectoryByteLimitRejectsBeforeReadingLargeSparseFile` | 文件数或元数据预算超限时，在读取内容和写对象、Pack 或节点前拒绝备份。保留预算边界检查 | Release 极宽目录压力测试 |
+| `testInitialBulkIndexImportRollsBackAndRestoresWAL`、`testFullSQLiteImportPreservesPriorIndexAndPendingRecord` | 首次批量事务被打断或磁盘额度耗尽时，回滚索引、保留待修复记录；重试后提交，并核对日志模式 | 百万文件采样和实际 APFS 写满专项 |
+| `testNextBackupRetriesCommittedIndexAfterTransientFailure`、`testV3ConfirmedCommitSurvivesRealProcessDeathBeforeIndexImport` | 已确认 Commit 的本地导入失败后，下次备份前或重启时重建索引。原快照仅发布一次 | 签名包联网恢复 |
+| `CloudSetupRegressionTests`、`Scripts/icloud_preflight.sh` | 自检沿用生产写入和 Provider 确认链。上传失败时保留诊断并阻塞验收 | 签名包真实 iCloud 与单 Mac 往返 |
+| `Scripts/check_v3_performance.py --require-disk-high-water` | 首次和增量 Release 运行均要提供完整磁盘高水位证据，SQLite 目录超过 250 MB 或 1 GB 时失败 | 候选 SHA 的 10 万与百万文件工作流 |

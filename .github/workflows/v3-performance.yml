@@ -48,7 +48,7 @@ jobs:
           "$binary" perf "$work" small "$FILE_COUNT" 1024 2>&1 | tee -a "$log"
           "$binary" restore-perf "$work" "$work/restored" 2>&1 | tee -a "$log"
           python3 Scripts/check_v3_performance.py "$log" --files "$FILE_COUNT" --require-restore \
-            --binary "$binary" --report "$RUNNER_TEMP/v3-performance.json"
+            --require-disk-high-water --binary "$binary" --report "$RUNNER_TEMP/v3-performance.json"
       - name: Archive benchmark result
         if: always()
         uses: actions/upload-artifact@v4

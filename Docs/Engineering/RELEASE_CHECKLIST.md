@@ -92,6 +92,7 @@ Scripts/fetch_kopia.sh
 - [ ] `Release Build` 通过。
 - [ ] `Entitlements Validation` 通过。
 - [ ] `Regression Gate` 通过。
+- [ ] 同一候选 SHA 的 10 万与百万文件 Release 性能报告均通过，含首次和增量备份的 SQLite 主库、WAL、回滚日志、临时数据库、Spool、Pack 和卷占用采样高水位。
 - [ ] 任一关键测试失败都阻止发布。
 
 ## 7. 真实环境验收（Stable）

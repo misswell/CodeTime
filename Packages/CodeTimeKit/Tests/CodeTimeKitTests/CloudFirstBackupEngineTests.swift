@@ -475,6 +475,66 @@ final class CloudFirstBackupEngineTests: XCTestCase {
         XCTAssertThrowsError(try staging.checkDirectoryBudget(parent, maxBytes: 1))
     }
 
+    func testDirectoryEntryLimitIsCheckedBeforeAnyUpload() async throws {
+        let source = root.appendingPathComponent("wide", isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+        for id in 0..<ProjectScanStaging.directoryEntryLimit {
+            XCTAssertTrue(FileManager.default.createFile(atPath: source.appendingPathComponent("f\(id)").path,
+                                                         contents: nil))
+        }
+        let scanner = ProjectScanner(matcher: matcher())
+        let staging = try ProjectScanStaging(excluding: source)
+        _ = try staging.scan(with: scanner, root: source, isCancelled: { false })
+        XCTAssertEqual(staging.fileCount, 32_768)
+        XCTAssertNoThrow(try staging.checkScannedDirectoryBudgets())
+        try Data("unuploaded".utf8).write(to: source.appendingPathComponent("over-limit"))
+
+        let sink = FakeSink()
+        let engine = makeEngine(sink: sink, index: FakeIndex())
+        do {
+            _ = try await engine.run(projectID: projectID, root: source, matcher: matcher())
+            XCTFail("wide directory unexpectedly passed preflight")
+        } catch let CloudFirstEngineError.directoryMetadataLimit(path, count, _) {
+            XCTAssertEqual(path, "")
+            XCTAssertEqual(count, 32_769)
+        }
+        XCTAssertTrue(sink.events.isEmpty)
+    }
+
+    func testDirectoryByteLimitRejectsBeforeReadingLargeSparseFile() async throws {
+        let source = root.appendingPathComponent("byte-limit", isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+        let file = source.appendingPathComponent("sparse")
+        try Data().write(to: file)
+        let writer = try FileHandle(forWritingTo: file)
+        try writer.truncate(atOffset: 100_000)
+        try writer.close()
+
+        let scanner = ProjectScanner(matcher: matcher())
+        let staging = try ProjectScanStaging(excluding: source)
+        _ = try staging.scan(with: scanner, root: source, minimumChunkSize: 1, isCancelled: { false })
+        XCTAssertEqual(ProjectScanStaging.directoryByteLimit, 16 * 1024 * 1024)
+        var estimatedBytes: Int64 = 0
+        XCTAssertThrowsError(try staging.checkScannedDirectoryBudgets()) { error in
+            guard case CloudFirstEngineError.directoryMetadataLimit(_, 1, let bytes) = error else {
+                return XCTFail("unexpected error \(error)")
+            }
+            estimatedBytes = bytes
+            XCTAssertGreaterThan(bytes, 16 * 1024 * 1024)
+        }
+        XCTAssertNoThrow(try staging.checkScannedDirectoryBudgets(maxBytes: estimatedBytes))
+        XCTAssertThrowsError(try staging.checkScannedDirectoryBudgets(maxBytes: estimatedBytes - 1))
+
+        let sink = FakeSink()
+        let options = BackupRunOptions(chunker: ChunkerConfig(minSize: 1, avgSize: 2, maxSize: 4))
+        let engine = makeEngine(sink: sink, index: FakeIndex(), options: options)
+        do {
+            _ = try await engine.run(projectID: projectID, root: source, matcher: matcher())
+            XCTFail("oversize metadata unexpectedly passed preflight")
+        } catch CloudFirstEngineError.directoryMetadataLimit {}
+        XCTAssertTrue(sink.events.isEmpty)
+    }
+
     func testFailedObjectPackNodeManifestAndMarkerNeverPublishSnapshot() async throws {
         for stage in FakeSink.WriteStage.allCases {
             let sink = FakeSink(failAt: stage)

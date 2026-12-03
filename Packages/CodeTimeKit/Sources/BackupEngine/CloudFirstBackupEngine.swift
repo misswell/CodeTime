@@ -43,6 +43,7 @@ public struct BackupRunOptions: Sendable {
     /// content verification §7.2 requires.
     public var verifyUnchangedContentDaily: Bool
     public var phaseObserver: (@Sendable (BackupPhaseSample) -> Void)?
+    public var scratchDatabaseObserver: (@Sendable (URL) -> Void)?
 
     public init(
         chunker: ChunkerConfig = .default,
@@ -51,7 +52,8 @@ public struct BackupRunOptions: Sendable {
         allowIncompleteScan: Bool = false,
         packObjectsUpTo: Int? = 128 * 1024,
         verifyUnchangedContentDaily: Bool = true,
-        phaseObserver: (@Sendable (BackupPhaseSample) -> Void)? = nil
+        phaseObserver: (@Sendable (BackupPhaseSample) -> Void)? = nil,
+        scratchDatabaseObserver: (@Sendable (URL) -> Void)? = nil
     ) {
         self.chunker = chunker
         self.uploadConcurrency = max(1, uploadConcurrency)
@@ -60,6 +62,7 @@ public struct BackupRunOptions: Sendable {
         self.packObjectsUpTo = packObjectsUpTo
         self.verifyUnchangedContentDaily = verifyUnchangedContentDaily
         self.phaseObserver = phaseObserver
+        self.scratchDatabaseObserver = scratchDatabaseObserver
     }
 
     public static let `default` = BackupRunOptions()
@@ -195,8 +198,11 @@ public struct CloudFirstBackupEngine: Sendable {
         if isCancelled() { throw CloudFirstEngineError.cancelled }
 
         let staging = try ProjectScanStaging(excluding: root)
+        options.scratchDatabaseObserver?(staging.databaseURL)
         let scanner = ProjectScanner(matcher: matcher, options: scanOptions)
-        let scan = try staging.scan(with: scanner, root: root, isCancelled: isCancelled)
+        let scan = try staging.scan(
+            with: scanner, root: root, minimumChunkSize: options.chunker.minSize, isCancelled: isCancelled
+        )
         if isCancelled() { throw CloudFirstEngineError.cancelled }
         if !scan.isComplete && !options.allowIncompleteScan {
             throw CloudFirstEngineError.scanIncomplete(
@@ -204,6 +210,7 @@ public struct CloudFirstBackupEngine: Sendable {
                 paths: Array(scan.permissionErrors.prefix(20))
             )
         }
+        try staging.checkScannedDirectoryBudgets()
         options.phaseObserver?(BackupPhaseSample(phase: .scan, temporaryIndexBytes: staging.diskBytes, peakPackPayloadBytes: 0))
 
         let parent = try await index
@@ -234,6 +241,9 @@ public struct CloudFirstBackupEngine: Sendable {
         // node; a stale row must force a re-read/re-upload, never a snapshot that
         // references bytes iCloud no longer has.
         let registry = try ObjectRegistry(excluding: root)
+        if let observeScratch = options.scratchDatabaseObserver, let url = await registry.databaseURL {
+            observeScratch(url)
+        }
         var lastObjectID = ""
         while true {
             if isCancelled() { throw CloudFirstEngineError.cancelled }
@@ -336,6 +346,7 @@ public struct CloudFirstBackupEngine: Sendable {
                 }
             }
             try staging.transaction {
+                try staging.discardProcessedEntries(through: last.path)
                 for entry in directories {
                     try staging.stageDirectory(entry.path, metadata: DirectoryMetadata(
                         path: entry.path, mode: entry.mode, modifiedAt: entry.modifiedAt

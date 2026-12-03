@@ -98,6 +98,50 @@ final class CloudIndexV3Tests: XCTestCase {
         XCTAssertEqual(record?.commitState, .pending)
     }
 
+    func testInitialBulkIndexImportRollsBackAndRestoresWAL() async throws {
+        let staging = try ProjectScanStaging(excluding: directory)
+        for batch in 0..<100 {
+            let files = (0..<500).map { offset in
+                FileNode(path: "file-\(batch * 500 + offset)", kind: .file, size: 0)
+            }
+            try staging.stageCommittedFiles(files, keyVersion: 1)
+        }
+        var record = SnapshotRecordV3(
+            snapshotID: "first", projectID: projectID, createdAt: Date(), rootNodeID: "root",
+            fileCount: 50_000, totalBytes: 0, uploadState: .uploaded, manifestPayloadHash: "confirmed"
+        )
+        try await store.upsertSnapshotRecord(record)
+        record.commitState = .committed
+        try await store.exec("""
+            CREATE TEMP TRIGGER first_import_injected_failure BEFORE INSERT ON v3_file_index
+            WHEN NEW.relative_path = 'file-25000'
+            BEGIN
+                SELECT CASE (SELECT journal_mode FROM pragma_journal_mode)
+                    WHEN 'delete' THEN RAISE(ABORT, 'first import interrupted')
+                    ELSE RAISE(ABORT, 'first import used unexpected journal mode') END;
+            END
+            """)
+        do {
+            try await store.importCommittedIndex(record, from: staging.databaseURL)
+            XCTFail("injected initial import failure did not abort")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("first import interrupted"), "\(error)")
+        }
+        let afterFailure = try await store.fileIndexCount(projectID: projectID)
+        let pending = try await store.snapshotRecord(record.snapshotID)
+        XCTAssertEqual(afterFailure, 0)
+        XCTAssertEqual(pending?.commitState, .pending)
+        let walRestored = try await store.scalarInt("SELECT COUNT(*) FROM pragma_journal_mode WHERE journal_mode = 'wal'")
+        XCTAssertEqual(walRestored, 1)
+
+        try await store.exec("DROP TRIGGER first_import_injected_failure")
+        try await store.importCommittedIndex(record, from: staging.databaseURL)
+        let count = try await store.fileIndexCount(projectID: projectID)
+        let committed = try await store.snapshotRecord(record.snapshotID)
+        XCTAssertEqual(count, 50_000)
+        XCTAssertEqual(committed?.commitState, .committed)
+    }
+
     func testFileIndexUpgradeRetainsLegacyPayloads() async throws {
         let expected = node("legacy.txt", size: 16, hash: "legacy-hash")
         try await store.replaceFileIndex(projectID: projectID, files: [expected], snapshotID: "legacy-snap")

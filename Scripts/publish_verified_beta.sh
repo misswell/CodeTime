@@ -34,7 +34,7 @@ for FILES in 100000 1000000; do
     '.commit == $sha and .run_id == $run and .run_attempt == $attempt and .configuration == "release"
      and .transcript_sha256 == $digest and .gate == "PASS"' "$PERF/v3-performance.json" >/dev/null
   python3 Scripts/check_v3_performance.py "$PERF/v3-performance.log" --files "$FILES" \
-    --require-restore --require-resource-samples
+    --require-restore --require-resource-samples --require-disk-high-water
 done
 gh run download "$RUN" --repo "$GITHUB_REPOSITORY" --name "codetime-$TAG" --dir "$WORK"
 NAME="CodeTime-${TAG#v}-macos-universal"

@@ -242,28 +242,39 @@ public enum CloudSetupService {
     public static func checkUpload(
         _ setup: CloudSetupStatus,
         access: any CloudFileAccess = ICloudCoordinatedFileAccess(),
-        tracker: (any CloudUploadTracking)? = nil
+        tracker: (any CloudUploadTracking)? = nil,
+        reportProgress: (@Sendable (String) -> Void)? = nil
     ) async -> CloudSetupStatus {
         guard setup.isReady, let container = setup.containerURL else { return setup }
         let documents = container.appendingPathComponent("Documents", isDirectory: true)
         let temporary = documents.appendingPathComponent("CodeTime-UploadProbe-\(UUID().uuidString)")
         var status = setup
+        var stage = "coordinated-write"
         do {
             var payload = Data(count: 2 * 1024 * 1024)
             payload.withUnsafeMutableBytes { (buffer: UnsafeMutableRawBufferPointer) in
                 if let base = buffer.baseAddress { arc4random_buf(base, buffer.count) }
             }
             try await access.writeAtomically(payload, to: temporary)
+            reportProgress?("stage=coordinated-write status=ok bytes=\(payload.count)")
+            stage = "provider-confirmation"
             try await (tracker ?? UbiquitousUploadTracker(containerURL: documents))
                 .waitForUpload(temporary, timeout: 30)
             status.uploadCheck = .confirmed
             status.detail = "iCloud 已确认上传 2 MiB 测试文件。"
             status.passedChecks.append("上传获 iCloud 确认")
         } catch {
+            let value = error as NSError
+            reportProgress?("stage=\(stage) status=failed domain=\(value.domain) code=\(value.code) detail=\(value.localizedDescription)")
             status.uploadCheck = .failed(error.localizedDescription)
             status.detail = "iCloud 上传检测失败：\(error.localizedDescription)"
         }
-        try? await access.remove(temporary)
+        do {
+            try await access.remove(temporary)
+            reportProgress?("stage=cleanup status=removed")
+        } catch {
+            reportProgress?("stage=cleanup status=failed detail=\(error.localizedDescription)")
+        }
         return status
     }
 

@@ -102,6 +102,41 @@ def resource_samples(transcript: str, backup: dict, restore: dict | None) -> lis
     return rows
 
 
+def disk_high_water(transcript: str, files: int) -> list[dict]:
+    prefix = "V3PERF_DISK "
+    rows = [json.loads(line[len(prefix):]) for line in transcript.splitlines() if line.startswith(prefix)]
+    if len(rows) != 2 or any(not isinstance(row, dict) for row in rows):
+        raise ValueError("expected one continuous disk recording for each backup")
+    if {row.get("run") for row in rows} != {"first", "incremental"}:
+        raise ValueError("disk recordings must cover first and incremental backup")
+    limits = {
+        "persistentTotalBytes": 250_000_000 if files == 100_000 else 1_000_000_000,
+        "scratchTotalBytes": 300_000_000 if files == 100_000 else 2_000_000_000,
+        "volumeGrowthBytes": 1_500_000_000 if files == 100_000 else 6_000_000_000,
+        "spoolPhysicalBytes": 32 * 1024**2,
+        "spoolPayloadBytes": 32 * 1024**2,
+        "packPayloadBytes": 16 * 1024**2,
+    }
+    for row in rows:
+        run = row["run"]
+        if row.get("intervalMilliseconds") != 100 or type(row.get("sampleCount")) is not int or row["sampleCount"] < 10:
+            raise ValueError(f"{run} disk recording has inadequate samples")
+        for key, limit in limits.items():
+            value = row.get(key)
+            if type(value) is not int or not 0 <= value <= limit:
+                raise ValueError(f"{run} {key} = {value!r}, expected 0 to {limit:,} bytes")
+        for total, files_in_group in (
+            ("persistentTotalBytes", ("persistentMainBytes", "persistentWALBytes", "persistentJournalBytes")),
+            ("scratchTotalBytes", ("scanMainBytes", "scanWALBytes", "scanJournalBytes")),
+        ):
+            for key in files_in_group:
+                value = row.get(key)
+                minimum = 1 if key.endswith("MainBytes") else 0
+                if type(value) is not int or not minimum <= value <= row[total]:
+                    raise ValueError(f"{run} has invalid {key} in continuous disk recording")
+    return rows
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
@@ -112,6 +147,7 @@ def main() -> None:
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--report", type=Path)
     parser.add_argument("--require-resource-samples", action="store_true")
+    parser.add_argument("--require-disk-high-water", action="store_true")
     args = parser.parse_args()
     if args.report and (not args.binary or not args.require_restore):
         parser.error("--report requires --binary and --require-restore")
@@ -125,11 +161,13 @@ def main() -> None:
         print("v3 performance gate (10 GiB file): PASS")
         return
     result, restored = read_metrics(text, args.files, args.require_restore)
+    disk = disk_high_water(text, args.files) if args.require_disk_high_water else []
     phases = resource_samples(text, result, restored) if args.report or args.require_resource_samples else []
     if args.report:
         report = {
             **ci_identity(), "configuration": "release", "gate": "PASS", "backup": result,
-            "restore": restored, "resource_phases": phases, "transcript_sha256": hashlib.sha256(transcript).hexdigest(),
+            "restore": restored, "resource_phases": phases, "disk_high_water": disk,
+            "transcript_sha256": hashlib.sha256(transcript).hexdigest(),
             "benchmark_binary_sha256": hashlib.sha256(args.binary.read_bytes()).hexdigest(),
         }
         args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

@@ -65,21 +65,49 @@ fi
 # exercise the embedded iCloud entitlement and would under-report capability.
 APP="${EXPLICIT_APP:-$ROOT/.build/DerivedData/Build/Products/BetaICloud/CodeTime.app}"
 APP_BIN="$APP/Contents/MacOS/CodeTime"
-has_cloud_documents() {
-  python3 -c '
-import plistlib, sys
-keys = plistlib.loads(sys.stdin.buffer.read())
-services = keys.get("com.apple.developer.icloud-services", [])
-permitted = "CloudDocuments" in services or (len(sys.argv) > 1 and (services == "*" or "*" in services))
-sys.exit(not ("iCloud.com.codetime.app" in keys.get("com.apple.developer.icloud-container-identifiers", [])
-    and permitted))
-' "$@"
+matches_icloud_profile() {
+  python3 - "$APP" "$PROFILE" <<'PY'
+import datetime
+import fnmatch
+import pathlib
+import plistlib
+import subprocess
+import sys
+
+app, profile_path = sys.argv[1:]
+try:
+    signed = plistlib.loads(subprocess.check_output(
+        ["codesign", "-d", "--entitlements", ":-", app], stderr=subprocess.DEVNULL))
+    profile = plistlib.loads(subprocess.check_output(["security", "cms", "-D", "-i", profile_path]))
+    with (pathlib.Path(app) / "Contents/Info.plist").open("rb") as info_file:
+        bundle_id = plistlib.load(info_file)["CFBundleIdentifier"]
+    allowed = profile["Entitlements"]
+    app_id_key = "com.apple.application-identifier"
+    app_id = signed.get(app_id_key) or signed.get("application-identifier", "")
+    pattern = allowed.get(app_id_key) or allowed.get("application-identifier", "")
+    container_key = "com.apple.developer.icloud-container-identifiers"
+    signed_containers = signed.get(container_key, [])
+    allowed_containers = allowed.get(container_key, [])
+    signed_team = signed.get("com.apple.developer.team-identifier")
+    services_key = "com.apple.developer.icloud-services"
+    profile_services = allowed.get(services_key, [])
+    expiry = profile["ExpirationDate"].replace(tzinfo=datetime.timezone.utc)
+    valid = (bool(signed_team) and signed_team in profile["TeamIdentifier"]
+             and app_id.endswith("." + bundle_id) and fnmatch.fnmatchcase(app_id, pattern)
+             and expiry > datetime.datetime.now(datetime.timezone.utc)
+             and "iCloud.com.codetime.app" in signed_containers
+             and set(signed_containers) <= set(allowed_containers)
+             and "CloudDocuments" in signed.get(services_key, [])
+             and ("CloudDocuments" in profile_services or "*" in profile_services))
+except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
+    valid = False
+sys.exit(not valid)
+PY
 }
 PROFILE="$APP/Contents/embedded.provisionprofile"
 if [ -x "$APP_BIN" ] && [ -f "$PROFILE" ] && codesign --verify --deep --strict "$APP" && \
-  (codesign -d --entitlements :- "$APP" 2>/dev/null | has_cloud_documents) && \
-  (security cms -D -i "$PROFILE" | plutil -extract Entitlements xml1 -o - - | has_cloud_documents profile); then
-  echo "signed_app=valid,icloud_entitlements=present,profile_container=valid"
+  matches_icloud_profile; then
+  echo "signed_app=valid,icloud_entitlements=present,profile_app_id_team_container=valid"
   set +e
   SELFTEST_OUT="$("$APP_BIN" --icloud-selftest 2>&1)"
   SELFTEST_STATUS=$?

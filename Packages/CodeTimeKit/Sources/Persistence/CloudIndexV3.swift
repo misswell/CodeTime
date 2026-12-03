@@ -652,12 +652,47 @@ extension SQLiteStore {
 // MARK: - Engine seam
 
 extension SQLiteStore: StagedSnapshotIndex {
+    /// A first bulk import mostly appends pages. A rollback journal stores the
+    /// original pages only, avoiding a second copy of all new pages during WAL
+    /// checkpoint. If another connection holds the database in WAL mode, keep
+    /// the existing journal and the same atomic import.
+    private func beginInitialBulkJournal() throws -> Bool {
+        guard try query("SELECT 1 FROM backup_staging.files LIMIT 1 OFFSET 49999", []).first != nil,
+              try query("SELECT 1 FROM v3_file_index LIMIT 1", []).isEmpty,
+              try query("SELECT 1 FROM v3_chunk_index LIMIT 1", []).isEmpty,
+              try query("SELECT 1 FROM pragma_page_count(), pragma_page_size() WHERE page_count * page_size <= 67108864", []).first != nil,
+              case .text("wal")? = try query("PRAGMA main.journal_mode", []).first?.first else { return false }
+        // No waiting for readers to leave WAL. Preserve the normal timeout for
+        // the import itself, even when switching mode is refused.
+        try exec("PRAGMA busy_timeout=0")
+        defer { try? exec("PRAGMA busy_timeout=5000") }
+        guard case .text("delete")? = try? query("PRAGMA main.journal_mode=DELETE", []).first?.first else { return false }
+        do {
+            try exec("PRAGMA main.synchronous=FULL")
+            return true
+        } catch {
+            endInitialBulkJournal()
+            throw error
+        }
+    }
+
+    private func endInitialBulkJournal() {
+        // If another process already opened a read transaction, SQLite can
+        // leave DELETE in place. Keep FULL sync in that case. The normal
+        // connection initializer will request WAL again at the next open.
+        if case .text("wal")? = try? query("PRAGMA main.journal_mode=WAL", []).first?.first {
+            try? exec("PRAGMA main.synchronous=NORMAL")
+        }
+    }
+
     public func importCommittedIndex(_ record: SnapshotRecordV3, from stagingDatabase: URL) async throws {
         guard record.isCommitted, record.uploadState == .uploaded, record.manifestPayloadHash != nil else {
             throw CocoaError(.fileReadCorruptFile)
         }
         try upsert("ATTACH DATABASE ? AS backup_staging", [.text(stagingDatabase.path)])
         defer { try? exec("DETACH DATABASE backup_staging;") }
+        let usingInitialBulkJournal = try beginInitialBulkJournal()
+        defer { if usingInitialBulkJournal { endInitialBulkJournal() } }
         let projectKey = record.projectID.uuidString
         let timestamp = SQLValue.double(Date().timeIntervalSince1970)
         try transaction {

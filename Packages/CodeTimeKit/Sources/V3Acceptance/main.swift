@@ -97,6 +97,73 @@ private func availableBytes(on url: URL) -> Int64? {
     return Int64(info.f_bavail) * Int64(info.f_bsize)
 }
 
+/// Samples live database files throughout the run, including the interval
+/// when a transaction or checkpoint grows the main file and its journal.
+private final class BackupDiskPeaks: @unchecked Sendable {
+    static let intervalMS = 100
+    private let lock = NSLock()
+    private let persistent: String
+    private let spool: URL
+    private let baseline: Int64?
+    private var scratch: [String] = []
+    private var peaks: [String: Int64] = [:]
+    private var sampleCount = 0
+    private var peakPack = 0
+
+    init(databasePath: String, spool: URL) {
+        persistent = databasePath
+        self.spool = spool
+        baseline = availableBytes(on: spool)
+    }
+
+    func register(_ database: URL) {
+        lock.lock(); defer { lock.unlock() }
+        scratch.append(database.path)
+    }
+
+    private func bytes(_ path: String) -> Int64 {
+        var info = stat()
+        return lstat(path, &info) == 0 ? Int64(info.st_blocks) * 512 : 0
+    }
+
+    func sample(packBytes: Int = 0) {
+        lock.lock(); defer { lock.unlock() }
+        let main = bytes(persistent)
+        let wal = bytes(persistent + "-wal")
+        let journal = bytes(persistent + "-journal")
+        let scan = scratch.first
+        let scanMain = scan.map { bytes($0) } ?? 0
+        let scanWAL = scan.map { bytes($0 + "-wal") } ?? 0
+        let scanJournal = scan.map { bytes($0 + "-journal") } ?? 0
+        let scratchTotal = scratch.reduce(into: Int64(0)) { result, path in
+            result += bytes(path) + bytes(path + "-wal") + bytes(path + "-journal") + bytes(path + "-shm")
+        }
+        let values = [
+            "persistentMainBytes": main, "persistentWALBytes": wal, "persistentJournalBytes": journal,
+            "persistentTotalBytes": main + wal + journal + bytes(persistent + "-shm"),
+            "scanMainBytes": scanMain, "scanWALBytes": scanWAL, "scanJournalBytes": scanJournal,
+            "scratchTotalBytes": scratchTotal, "spoolPhysicalBytes": directoryBytes(spool, physical: true),
+        ]
+        for (key, value) in values { peaks[key] = max(peaks[key] ?? 0, value) }
+        if let baseline, let current = availableBytes(on: spool) {
+            peaks["volumeGrowthBytes"] = max(peaks["volumeGrowthBytes"] ?? 0, baseline - current)
+        }
+        peakPack = max(peakPack, packBytes)
+        sampleCount += 1
+    }
+
+    func record(label: String, spoolBytes: Int64) {
+        lock.lock(); defer { lock.unlock() }
+        var result = peaks.mapValues { $0 as Any }
+        result["run"] = label
+        result["sampleCount"] = sampleCount
+        result["intervalMilliseconds"] = Self.intervalMS
+        result["packPayloadBytes"] = peakPack
+        result["spoolPayloadBytes"] = spoolBytes
+        emit("V3PERF_DISK", result)
+    }
+}
+
 /// APFS available-space sampling avoids enumerating a million paths during
 /// backup/restore. It includes other activity on the same volume.
 private func measureVolume(_ workRoot: URL) -> Task<Int64?, Never> {
@@ -203,12 +270,23 @@ private func runBackup(
         ),
         masterKey: masterKey
     )
+    let disk = BackupDiskPeaks(databasePath: await database.path, spool: spool)
+    disk.sample()
+    let diskSampler = Task.detached(priority: .utility) {
+        while !Task.isCancelled {
+            do { try await Task.sleep(nanoseconds: UInt64(BackupDiskPeaks.intervalMS) * 1_000_000) }
+            catch { return }
+            disk.sample()
+        }
+    }
+    defer { diskSampler.cancel() }
     let engine = CloudFirstBackupEngine(
         masterKey: masterKey,
         deviceID: "acceptance-device",
         index: database,
         sink: queue,
         options: BackupRunOptions(phaseObserver: { sample in
+            disk.sample(packBytes: sample.peakPackPayloadBytes)
             let database = spool.deletingLastPathComponent().deletingLastPathComponent()
             let spoolBytes = directoryBytes(spool, physical: true)
             let cacheBytes = directoryBytes(database.appendingPathComponent("cache"), physical: true)
@@ -221,7 +299,7 @@ private func runBackup(
                 "localMirrorPhysicalBytes": directoryBytes(cloudRoot, physical: true),
                 "volumeAvailableBytes": availableBytes(on: sourceRoot) as Any? ?? NSNull(),
             ])
-        })
+        }, scratchDatabaseObserver: { disk.register($0) })
     )
     let started = Date()
     let report = try await engine.run(
@@ -231,8 +309,13 @@ private func runBackup(
         scanOptions: scanOptions
     )
     let elapsed = Date().timeIntervalSince(started)
+    diskSampler.cancel()
+    await diskSampler.value
+    disk.sample()
     let reuse = await queue.reuseVerificationCounts()
-    return (report, elapsed, reuse.reads, reuse.hits, await queue.peakSpoolPayloadBytes)
+    let spoolPeak = await queue.peakSpoolPayloadBytes
+    disk.record(label: label, spoolBytes: spoolPeak)
+    return (report, elapsed, reuse.reads, reuse.hits, spoolPeak)
 }
 
 private func commandPerf(_ arguments: [String]) async throws {
@@ -597,6 +680,8 @@ do {
         try await commandPerf(Array(args.dropFirst()))
     case "restore-perf":
         try await commandRestorePerf(Array(args.dropFirst()))
+    case "directory-streaming-prototype":
+        try V3DirectoryStreamingPrototype.run()
     default:
         fail("unknown command: \(command)")
     }

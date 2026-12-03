@@ -91,6 +91,29 @@ final class ServiceV3IntegrationTests: XCTestCase {
         XCTAssertEqual(committed, published)
     }
 
+    func testNextBackupRetriesCommittedIndexAfterTransientFailure() async throws {
+        let (project, _) = try await configureV3()
+        try await service.database.exec("""
+            CREATE TEMP TRIGGER fail_file_index BEFORE INSERT ON v3_file_index
+            BEGIN SELECT RAISE(ABORT, 'temporary index import failure'); END;
+            """)
+        let first = try await service.createSnapshot(projectID: project.id, trigger: .manual)
+        await service.reconcileV3CommittedIndexes()
+        let pending = try await service.database.pendingCommitIndexRecords(after: "")
+        XCTAssertEqual(pending.map(\.snapshotID), [first.snapshot.id])
+        try await service.database.exec("DROP TRIGGER fail_file_index")
+
+        let second = try await service.createSnapshot(projectID: project.id, trigger: .manual)
+        let record = try await service.database.snapshotRecord(second.snapshot.id)
+        XCTAssertEqual(record?.parentSnapshotID, first.snapshot.id)
+        let remaining = try await service.database.pendingCommitIndexRecords(after: "")
+        XCTAssertTrue(remaining.isEmpty)
+        let store = try await service.currentV3Store()
+        let commits = try await store.commits(projectID: project.id)
+        XCTAssertEqual(Set(commits.map(\.snapshotID)), [first.snapshot.id, second.snapshot.id])
+        XCTAssertEqual(commits.count, 2)
+    }
+
     func testCT161_ServiceBacksUpBrowsesRestoresAndReportsSpace() async throws {        let (project, mirror) = try await configureV3()
 
         let outcome = try await service.createSnapshot(projectID: project.id, trigger: .manual)

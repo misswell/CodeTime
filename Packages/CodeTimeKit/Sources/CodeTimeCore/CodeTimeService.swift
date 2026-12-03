@@ -212,6 +212,8 @@ public actor CodeTimeService {
     private var v3StoreRootCache: URL?
     private var v3RestoreCache: DiskChunkCache?
     private var v3RuntimeFingerprint: RuntimeConfigurationFingerprint?
+    private var v3IndexRecovery: Task<Bool, Never>?
+    private var v3IndexRetryTimer: Task<Void, Never>?
     /// One lease table for every store that reads/writes the same iCloud
     /// namespace. Separate instances cannot see each other's readers/writers.
     private let v3LeaseManager = LocalCopyLeaseManager()
@@ -726,37 +728,73 @@ public actor CodeTimeService {
     /// failed or interrupted SQLite import. The exclusive operation lease keeps
     /// a running backup from reading a changing file index.
     func reconcileV3CommittedIndexes() async {
+        guard !shuttingDown else { return }
+        if let v3IndexRecovery {
+            _ = await v3IndexRecovery.value
+            return
+        }
+        let task = Task { [weak self] in await self?.recoverPendingV3Indexes() ?? false }
+        v3IndexRecovery = task
+        let retryNeeded = await task.value
+        v3IndexRecovery = nil
+        guard retryNeeded, !shuttingDown else {
+            v3IndexRetryTimer?.cancel()
+            v3IndexRetryTimer = nil
+            return
+        }
+        if v3IndexRetryTimer == nil {
+            v3IndexRetryTimer = Task { [weak self] in
+                do { try await Task.sleep(nanoseconds: 60_000_000_000) }
+                catch { return }
+                await self?.retryPendingV3Indexes()
+            }
+        }
+    }
+
+    private func retryPendingV3Indexes() async {
+        v3IndexRetryTimer = nil
+        await reconcileV3CommittedIndexes()
+    }
+
+    private func recoverPendingV3Indexes() async -> Bool {
         do {
-            guard !(try await database.pendingCommitIndexRecords(after: "", limit: 1)).isEmpty else { return }
+            guard !(try await database.pendingCommitIndexRecords(after: "", limit: 1)).isEmpty else { return false }
             let lease = try operationLeases.acquire(.exclusive)
             defer { lease.release() }
             let store = try await currentV3Store()
             let key = try keychain.masterKey()
             let deviceID = try currentDevice().id.uuidString
             var cursor = ""
+            var retryNeeded = false
             while !Task.isCancelled {
                 let records = try await database.pendingCommitIndexRecords(after: cursor)
-                guard let last = records.last else { return }
+                guard let last = records.last else { return retryNeeded }
                 cursor = last.snapshotID
                 for record in records {
                     do {
                         try Task.checkCancellation()
                         guard let commit = try await store.confirmedCommitForIndex(
                             projectID: record.projectID, snapshotID: record.snapshotID
-                        ) else { continue }
+                        ) else {
+                            retryNeeded = true
+                            continue
+                        }
                         try await CommittedSnapshotIndexRecovery.rebuild(
                             record: record, confirmedCommit: commit, deviceID: deviceID,
                             masterKey: key, source: store, index: database, excluding: paths.root
                         )
                     } catch is CancellationError {
-                        return
+                        return false
                     } catch {
+                        retryNeeded = true
                         await logger.warning("本地快照索引恢复待重试（\(record.snapshotID)）：\(error.localizedDescription)")
                     }
                 }
             }
+            return false
         } catch {
             await logger.warning("暂无法恢复已提交的快照索引：\(error.localizedDescription)")
+            return !Task.isCancelled
         }
     }
 
@@ -1876,14 +1914,23 @@ public actor CodeTimeService {
             backupGateClosed = false
         }
 
+        let settings = try await currentSettings()
+        if settings.engineMode == .cloudFirst {
+            await reconcileV3CommittedIndexes()
+        }
+
         // A destructive GC/migration holds the exclusive side of this lock. No
         // job row is created until the shared side is granted, so a busy
         // maintenance run cannot leave behind an orphaned "running" job.
         let runtimeLease = try operationLeases.acquire(.shared, timeout: 30)
-        defer { runtimeLease.release() }
+        defer {
+            runtimeLease.release()
+            if settings.engineMode == .cloudFirst {
+                Task { [weak self] in await self?.reconcileV3CommittedIndexes() }
+            }
+        }
         let owner = ProcessIdentity.current(isAgent: Self.isAgentProcess)
         let leaseDuration: TimeInterval = 90
-        let settings = try await currentSettings()
         // A backup may only ever read the project. Every path that will receive
         // writes (app data, spool/cache, recovery, repository, mirror) must be
         // disjoint from the source; otherwise refuse before creating a job.
@@ -2898,6 +2945,9 @@ public actor CodeTimeService {
     public func cloudSetupStatus(verifyUpload: Bool = false) async -> CloudSetupStatus {
         let setup = await CloudSetupService.detect()
         let status = verifyUpload ? await CloudSetupService.checkUpload(setup) : setup
+        if status.isReady, (try? await currentSettings().iCloudEnabled) == true {
+            Task { [weak self] in await self?.reconcileV3CommittedIndexes() }
+        }
         // Stable code + short reason only; no paths of user projects, no secrets.
         await logger.info("iCloud 检测：\(status.diagnosticCode) · \(status.title)")
         return status
@@ -4736,6 +4786,9 @@ public actor CodeTimeService {
 
     public func beginShutdown() {
         shuttingDown = true
+        v3IndexRetryTimer?.cancel()
+        v3IndexRetryTimer = nil
+        v3IndexRecovery?.cancel()
         stopProjectActivityMonitors()
     }
 
