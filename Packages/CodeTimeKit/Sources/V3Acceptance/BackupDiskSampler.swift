@@ -113,6 +113,12 @@ final class BackupDiskSampler: @unchecked Sendable {
         var otherUsage = [Bytes](repeating: Bytes(), count: 3)
     }
 
+    private struct CaptureContext {
+        var scratch: [[String]]
+        var verifyOtherUsage: Bool
+        var otherUsage: [Bytes]
+    }
+
     private static let resources = [
         "persistentMain", "persistentWAL", "persistentSHM", "persistentJournal",
         "scanMain", "scanWAL", "scanSHM", "scanJournal",
@@ -426,8 +432,15 @@ final class BackupDiskSampler: @unchecked Sendable {
         verifyDirectories: Bool = false,
         includingStopped: Bool = false
     ) -> Bool {
-        let snapshot = state.withLock { $0 }
-        guard includingStopped || snapshot.monitoring else { return false }
+        let context = state.withLock { state -> CaptureContext? in
+            guard includingStopped || state.monitoring else { return nil }
+            return CaptureContext(
+                scratch: state.scratch,
+                verifyOtherUsage: verifyDirectories || state.samples.count % 10 == 0,
+                otherUsage: state.otherUsage
+            )
+        }
+        guard let context else { return false }
 
         return autoreleasepool {
             let proposedTime = DispatchTime.now().uptimeNanoseconds
@@ -438,10 +451,10 @@ final class BackupDiskSampler: @unchecked Sendable {
             }
             let persistentUsage = persistent.map(footprint)
             let zero = Array(repeating: Bytes(), count: 4)
-            let scanUsage = snapshot.scratch.isEmpty ? zero : snapshot.scratch[0].map(footprint)
-            let registryUsage = snapshot.scratch.count < 2 ? zero : snapshot.scratch[1].map(footprint)
-            var otherUsage = snapshot.otherUsage
-            if verifyDirectories || snapshot.samples.count % 10 == 0 {
+            let scanUsage = context.scratch.isEmpty ? zero : context.scratch[0].map(footprint)
+            let registryUsage = context.scratch.count < 2 ? zero : context.scratch[1].map(footprint)
+            var otherUsage = context.otherUsage
+            if context.verifyOtherUsage {
                 otherUsage = otherDirectories.map { directory($0, recursive: true) }
             }
             let spoolUsage = directory(spool, recursive: false)
