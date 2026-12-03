@@ -3,7 +3,7 @@ import Foundation
 import os
 
 /// The timing and footprint evidence for one benchmark backup. Sampling runs on
-/// a dedicated queue and uses fixed paths and flat spool stat calls.
+/// a dedicated thread and uses fixed paths and flat spool stat calls.
 final class BackupDiskSampler: @unchecked Sendable {
     static let intervalNanoseconds: UInt64 = 100_000_000
 
@@ -44,7 +44,9 @@ final class BackupDiskSampler: @unchecked Sendable {
     private let spool: String
     private let otherDirectories: [String]
     private var scratch: [[String]] = []
-    private var timer: DispatchSourceTimer?
+    private var monitoring = false
+    private var sampler: Thread?
+    private let finished = DispatchSemaphore(value: 0)
     private var samples: [Sample] = []
     private var intervalStart: UInt64 = 0
     private var intervalEnd: UInt64 = 0
@@ -75,26 +77,48 @@ final class BackupDiskSampler: @unchecked Sendable {
 
     func start() {
         queue.sync {
+            monitoring = true
             intervalStart = DispatchTime.now().uptimeNanoseconds
             capture(verifyDirectories: true)
-            let timer = DispatchSource.makeTimerSource(queue: queue)
-            timer.schedule(deadline: DispatchTime(uptimeNanoseconds: intervalStart + Self.intervalNanoseconds),
-                           repeating: .nanoseconds(Int(Self.intervalNanoseconds)), leeway: .milliseconds(5))
-            timer.setEventHandler { [weak self] in
-                if let self, self.timer != nil { self.capture() }
+            var timebase = mach_timebase_info_data_t()
+            mach_timebase_info(&timebase)
+            let period = Self.intervalNanoseconds * UInt64(timebase.denom) / UInt64(timebase.numer)
+            let firstDeadline = mach_absolute_time() + period
+            let sampler = Thread { [self] in sampleUntilStopped(firstDeadline: firstDeadline, period: period) }
+            sampler.name = "CodeTime V3 disk measurement"
+            sampler.qualityOfService = .userInteractive
+            self.sampler = sampler
+            sampler.start()
+        }
+    }
+
+    private func sampleUntilStopped(firstDeadline: UInt64, period: UInt64) {
+        defer { finished.signal() }
+        var deadline = firstDeadline
+        while true {
+            while mach_absolute_time() < deadline { mach_wait_until(deadline) }
+            let shouldContinue = queue.sync {
+                guard monitoring else { return false }
+                capture()
+                return true
             }
-            self.timer = timer
-            timer.resume()
+            guard shouldContinue else { return }
+            deadline += period
+            let now = mach_absolute_time()
+            // Keep the monotonic schedule after a delayed sample, without
+            // inventing catch-up samples for deadlines that already passed.
+            if deadline <= now { deadline += ((now - deadline) / period + 1) * period }
         }
     }
 
     func stop() {
         queue.sync {
-            timer?.cancel()
-            timer = nil
+            monitoring = false
             capture(verifyDirectories: true)
             intervalEnd = DispatchTime.now().uptimeNanoseconds
         }
+        finished.wait()
+        sampler = nil
     }
 
     private func footprint(_ path: String) -> Bytes {
