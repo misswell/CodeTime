@@ -27,7 +27,7 @@ while [ $# -gt 0 ]; do
 done
 
 echo "ICLOUD_PRECHECK_BEGIN $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-echo "host=$(hostname)"
+echo "host_fingerprint=$(hostname | shasum -a 256 | cut -d' ' -f1)"
 echo "model=$(sysctl -n hw.model 2>/dev/null || echo unknown)"
 echo "macos=$(sw_vers -productVersion 2>/dev/null || echo unknown)"
 
@@ -69,6 +69,7 @@ matches_icloud_profile() {
   python3 - "$APP" "$PROFILE" <<'PY'
 import datetime
 import fnmatch
+import json
 import pathlib
 import plistlib
 import subprocess
@@ -80,7 +81,8 @@ try:
         ["codesign", "-d", "--entitlements", ":-", app], stderr=subprocess.DEVNULL))
     profile = plistlib.loads(subprocess.check_output(["security", "cms", "-D", "-i", profile_path]))
     with (pathlib.Path(app) / "Contents/Info.plist").open("rb") as info_file:
-        bundle_id = plistlib.load(info_file)["CFBundleIdentifier"]
+        info = plistlib.load(info_file)
+    bundle_id = info["CFBundleIdentifier"]
     allowed = profile["Entitlements"]
     app_id_key = "com.apple.application-identifier"
     app_id = signed.get(app_id_key) or signed.get("application-identifier", "")
@@ -99,6 +101,22 @@ try:
              and set(signed_containers) <= set(allowed_containers)
              and "CloudDocuments" in signed.get(services_key, [])
              and ("CloudDocuments" in profile_services or "*" in profile_services))
+    if valid:
+        def redact(value):
+            if isinstance(value, str):
+                return "<redacted>" if value.startswith(("/", "file:")) or "@" in value else value
+            if isinstance(value, list):
+                return [redact(item) for item in value]
+            if isinstance(value, dict):
+                return {key: redact(item) for key, item in value.items()}
+            return value
+
+        print("ICLOUD_SIGNED_IDENTITY " + json.dumps({
+            "gitCommit": info.get("CodeTimeSourceCommit") or None,
+            "bundleIdentifier": bundle_id, "applicationIdentifier": app_id,
+            "teamIdentifier": signed_team, "profileUUID": profile["UUID"],
+            "containerIdentifiers": signed_containers, "entitlements": redact(signed),
+        }, sort_keys=True, default=lambda _: "<redacted>"))
 except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
     valid = False
 sys.exit(not valid)

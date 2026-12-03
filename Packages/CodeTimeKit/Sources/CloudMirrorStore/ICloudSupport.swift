@@ -15,9 +15,11 @@ public struct NoopUploadTracker: CloudUploadTracking {
 /// container mismatch or a timeout can never be interpreted as "uploaded".
 public struct UbiquitousUploadTracker: CloudUploadTracking {
     private let containerURL: URL?
+    private let diagnostics: ICloudUploadDiagnostics?
 
-    public init(containerURL: URL? = nil) {
+    public init(containerURL: URL? = nil, diagnostics: ICloudUploadDiagnostics? = nil) {
         self.containerURL = containerURL?.standardizedFileURL
+        self.diagnostics = diagnostics
     }
 
     public func waitForUpload(_ url: URL, timeout: TimeInterval) async throws {
@@ -25,7 +27,7 @@ public struct UbiquitousUploadTracker: CloudUploadTracking {
         var confirmedAt: Date?
         while Date() < deadline {
             try Task.checkCancellation()
-            let values = try Self.values(of: url)
+            let values = try observedValues(of: url, stage: "provider-poll")
             guard values.isUbiquitousItem == true else {
                 // A missing item has no metadata at all; reporting "not in iCloud"
                 // would hide the real failure from the caller.
@@ -45,7 +47,7 @@ public struct UbiquitousUploadTracker: CloudUploadTracking {
                 // observation is not trusted on its own.
                 if let first = confirmedAt, Date().timeIntervalSince(first) >= 0.2 {
                     try Task.checkCancellation()
-                    let again = try Self.values(of: url)
+                    let again = try observedValues(of: url, stage: "provider-reconfirmation")
                     if let uploadError = again.ubiquitousItemUploadingError {
                         throw CloudStoreError.uploadIncomplete("\(url.lastPathComponent)：\(providerErrorDetail(uploadError))")
                     }
@@ -66,6 +68,21 @@ public struct UbiquitousUploadTracker: CloudUploadTracking {
         throw CloudStoreError.uploadNotConfirmed(url.lastPathComponent)
     }
 
+    private func observedValues(of url: URL, stage: String) throws -> URLResourceValues {
+        let values = try Self.values(of: url, diagnostics: diagnostics)
+        if let diagnostics {
+            let fresh = URL(fileURLWithPath: url.path)
+            let progress = try? fresh.resourceValues(forKeys: [.ubiquitousItemIsUploadingKey])
+            diagnostics.record(stage, fields: [
+                "insideExpectedContainer": containerURL.map { Self.isInsideContainer(url, container: $0) } ?? false,
+                "isUbiquitousItem": values.isUbiquitousItem.map { $0 as Any } ?? NSNull(),
+                "isUploaded": values.ubiquitousItemIsUploaded.map { $0 as Any } ?? NSNull(),
+                "isUploading": progress?.ubiquitousItemIsUploading.map { $0 as Any } ?? NSNull(),
+            ], error: values.ubiquitousItemUploadingError)
+        }
+        return values
+    }
+
     private static func isInsideContainer(_ url: URL, container: URL) -> Bool {
         let path = url.standardizedFileURL.pathComponents
         let root = container.standardizedFileURL.pathComponents
@@ -73,7 +90,7 @@ public struct UbiquitousUploadTracker: CloudUploadTracking {
     }
 
     /// Metadata errors are surfaced, never swallowed.
-    static func values(of url: URL) throws -> URLResourceValues {
+    static func values(of url: URL, diagnostics: ICloudUploadDiagnostics? = nil) throws -> URLResourceValues {
         do {
             return try url.resourceValues(forKeys: [
                 .isUbiquitousItemKey,
@@ -82,6 +99,7 @@ public struct UbiquitousUploadTracker: CloudUploadTracking {
                 .ubiquitousItemContainerDisplayNameKey,
             ])
         } catch {
+            diagnostics?.record("provider-metadata-read", error: error)
             throw CloudStoreError.metadataUnavailable("\(url.lastPathComponent)：\(error.localizedDescription)")
         }
     }
@@ -263,7 +281,9 @@ public struct LocalFileAccess: CloudFileAccess {
 /// Every iCloud access goes through `NSFileCoordinator`. Coordination failures and
 /// inner errors are both surfaced; the coordinated URL is used inside the block.
 public struct ICloudCoordinatedFileAccess: CloudFileAccess {
-    public init() {}
+    private let diagnostics: ICloudUploadDiagnostics?
+
+    public init(diagnostics: ICloudUploadDiagnostics? = nil) { self.diagnostics = diagnostics }
 
     public func read(_ url: URL) async throws -> Data {
         // On a new Mac, format.json and recovery-info.json may still be dataless
@@ -276,10 +296,16 @@ public struct ICloudCoordinatedFileAccess: CloudFileAccess {
     }
 
     public func writeAtomically(_ data: Data, to url: URL) async throws {
+        diagnostics?.file("file-before-write", url: url)
+        let started = DispatchTime.now().uptimeNanoseconds
+        defer { diagnostics?.file("file-after-write", url: url) }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try coordinateWriting(url) { actual in
             try autoreleasepool { try data.write(to: actual, options: .atomic) }
         }
+        diagnostics?.record("atomic-write-complete", fields: [
+            "durationNanoseconds": DispatchTime.now().uptimeNanoseconds - started, "requestedBytes": data.count,
+        ])
     }
 
     public func move(_ source: URL, to destination: URL) async throws {
@@ -377,8 +403,14 @@ public struct ICloudCoordinatedFileAccess: CloudFileAccess {
             do { result = try body(actual) }
             catch { innerError = error }
         }
+        diagnostics?.record("file-coordination", fields: [
+            "accessorCalled": result != nil || innerError != nil, "coordinateSucceeded": coordinatorError == nil,
+        ], error: coordinatorError)
         if let coordinatorError { throw CloudStoreError.coordinationFailed(coordinatorError.localizedDescription) }
-        if let innerError { throw innerError }
+        if let innerError {
+            diagnostics?.record("coordinated-write-error", error: innerError)
+            throw innerError
+        }
         guard let result else { throw CloudStoreError.coordinationFailed("协调写入未返回结果：\(url.lastPathComponent)") }
         return result
     }

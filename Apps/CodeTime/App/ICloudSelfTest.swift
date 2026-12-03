@@ -14,17 +14,18 @@ enum ICloudSelfTest {
     }
 
     private static func execute() async -> Int32 {
+        let diagnostics = CloudSetupService.uploadDiagnostics { message in
+            print("ICLOUD_SELFTEST_PROBE \(message)")
+        }
         let setup = await CloudSetupService.detect(provision: false)
+        CloudSetupService.recordUploadProbeSetup(setup, diagnostics: diagnostics)
         guard setup.isReady else {
-            print("ICLOUD_SELFTEST_BLOCKED reason=\(setup.state.rawValue) detail=\(setup.detail)")
+            print("ICLOUD_SELFTEST_BLOCKED reason=\(setup.state.rawValue)")
             return 3
         }
-        print("ICLOUD_SELFTEST_SETUP account=present container=\(CloudSetupService.containerIdentifier)")
-        let result = await CloudSetupService.checkUpload(setup, reportProgress: { message in
-            print("ICLOUD_SELFTEST_PROBE \(message)")
-        })
+        let result = await CloudSetupService.checkUpload(setup, diagnostics: diagnostics)
         guard result.uploadCheck == .confirmed else {
-            print("ICLOUD_SELFTEST_BLOCKED reason=upload-unconfirmed detail=\(result.detail)")
+            print("ICLOUD_SELFTEST_BLOCKED reason=upload-unconfirmed")
             return 3
         }
         print("ICLOUD_SELFTEST_READY production_probe=true uploaded=true")

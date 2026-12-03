@@ -1,5 +1,6 @@
 import XCTest
 import Foundation
+import os
 @testable import SharedModels
 @testable import Persistence
 @testable import BackupEngine
@@ -142,6 +143,25 @@ final class CloudSetupRegressionTests: XCTestCase {
         XCTAssertTrue(failed.detail.contains("provider refused upload"))
         let probes = try FileManager.default.contentsOfDirectory(atPath: container.appendingPathComponent("Documents").path)
         XCTAssertFalse(probes.contains(where: { $0.hasPrefix("CodeTime-UploadProbe-") }))
+    }
+
+    func testUploadDiagnosticsPreserveUnderlyingProviderErrorAndRedactIdentity() throws {
+        let rows = OSAllocatedUnfairLock(initialState: [String]())
+        let logger = ICloudUploadDiagnostics { row in rows.withLock { $0.append(row) } }
+        let provider = NSError(domain: NSCocoaErrorDomain, code: 4355, userInfo: [
+            NSLocalizedDescriptionKey: "Upload for fixture@example.invalid failed",
+            NSFilePathErrorKey: "/Users/example/CloudDocs/private",
+            "accountIdentifier": "fixture-account-id",
+        ])
+        let outer = NSError(domain: "Fixture.Provider", code: 12, userInfo: [NSUnderlyingErrorKey: provider])
+        logger.record("provider-poll", fields: ["isUploaded": false], error: outer)
+        let row = try XCTUnwrap(rows.withLock { $0.first })
+        XCTAssertTrue(row.contains("NSCocoaErrorDomain"))
+        XCTAssertTrue(row.contains("4355"))
+        XCTAssertTrue(row.contains(NSUnderlyingErrorKey))
+        XCTAssertFalse(row.contains("fixture-account-id"))
+        XCTAssertFalse(row.contains("fixture@example.invalid"))
+        XCTAssertFalse(row.contains("/Users/example"))
     }
 
     func testCT130_NotWritableContainerIsReported() async throws {

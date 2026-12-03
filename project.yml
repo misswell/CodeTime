@@ -59,6 +59,7 @@ targets:
         CFBundleName: CodeTime
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        CodeTimeSourceCommit: "$(CODETIME_SOURCE_COMMIT)"
         LSMinimumSystemVersion: "14.0"
         LSApplicationCategoryType: public.app-category.developer-tools
         NSHumanReadableCopyright: "Copyright © 2026 CodeTime contributors. Apache-2.0."

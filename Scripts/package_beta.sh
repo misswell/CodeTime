@@ -86,6 +86,7 @@ xcodebuild \
   -project CodeTime.xcodeproj \
   -scheme CodeTime \
   -configuration "$CONFIGURATION" \
+  CODETIME_SOURCE_COMMIT="$(git rev-parse HEAD)" \
   -derivedDataPath .build/Beta \
   ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
   "${SIGN_OVERRIDE[@]:+${SIGN_OVERRIDE[@]}}" \

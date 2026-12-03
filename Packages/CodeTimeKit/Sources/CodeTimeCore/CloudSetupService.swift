@@ -237,17 +237,33 @@ public enum CloudSetupService {
         }.value
     }
 
+    public static func uploadDiagnostics(_ write: @escaping @Sendable (String) -> Void) -> ICloudUploadDiagnostics {
+        ICloudUploadDiagnostics(write)
+    }
+
+    public static func recordUploadProbeSetup(_ setup: CloudSetupStatus, diagnostics: ICloudUploadDiagnostics) {
+        diagnostics.record("account-and-container", fields: [
+            "identityTokenPresent": FileManager.default.ubiquityIdentityToken != nil,
+            "containerIdentifier": containerIdentifier,
+            "containerResolved": setup.containerURL != nil,
+            "containerPath": setup.containerURL.map(ICloudUploadDiagnostics.redactedPath).map { $0 as Any } ?? NSNull(),
+            "setupState": setup.state.rawValue,
+        ])
+    }
+
     /// Runs only on an explicit diagnostics action. Use the app container's
     /// Documents folder so a user-selected project is never the write target.
     public static func checkUpload(
         _ setup: CloudSetupStatus,
-        access: any CloudFileAccess = ICloudCoordinatedFileAccess(),
+        access: (any CloudFileAccess)? = nil,
         tracker: (any CloudUploadTracking)? = nil,
-        reportProgress: (@Sendable (String) -> Void)? = nil
+        reportProgress: (@Sendable (String) -> Void)? = nil,
+        diagnostics: ICloudUploadDiagnostics? = nil
     ) async -> CloudSetupStatus {
         guard setup.isReady, let container = setup.containerURL else { return setup }
         let documents = container.appendingPathComponent("Documents", isDirectory: true)
         let temporary = documents.appendingPathComponent("CodeTime-UploadProbe-\(UUID().uuidString)")
+        let access = access ?? ICloudCoordinatedFileAccess(diagnostics: diagnostics)
         var status = setup
         var stage = "coordinated-write"
         do {
@@ -258,12 +274,13 @@ public enum CloudSetupService {
             try await access.writeAtomically(payload, to: temporary)
             reportProgress?("stage=coordinated-write status=ok bytes=\(payload.count)")
             stage = "provider-confirmation"
-            try await (tracker ?? UbiquitousUploadTracker(containerURL: documents))
+            try await (tracker ?? UbiquitousUploadTracker(containerURL: documents, diagnostics: diagnostics))
                 .waitForUpload(temporary, timeout: 30)
             status.uploadCheck = .confirmed
             status.detail = "iCloud 已确认上传 2 MiB 测试文件。"
             status.passedChecks.append("上传获 iCloud 确认")
         } catch {
+            diagnostics?.record(stage, fields: ["status": "failed"], error: error)
             let value = error as NSError
             reportProgress?("stage=\(stage) status=failed domain=\(value.domain) code=\(value.code) detail=\(value.localizedDescription)")
             status.uploadCheck = .failed(error.localizedDescription)
@@ -271,8 +288,10 @@ public enum CloudSetupService {
         }
         do {
             try await access.remove(temporary)
+            diagnostics?.record("cleanup", fields: ["removed": true])
             reportProgress?("stage=cleanup status=removed")
         } catch {
+            diagnostics?.record("cleanup", fields: ["removed": false], error: error)
             reportProgress?("stage=cleanup status=failed detail=\(error.localizedDescription)")
         }
         return status
