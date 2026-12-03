@@ -7,6 +7,8 @@ import os
 final class BackupDiskSampler: @unchecked Sendable {
     static let intervalNanoseconds: UInt64 = 100_000_000
     private static let samplingIntervalNanoseconds = intervalNanoseconds / 4
+    private static let policyComputationNanoseconds: UInt64 = 20_000_000
+    private static let policyConstraintNanoseconds: UInt64 = samplingIntervalNanoseconds
 
     private struct Bytes {
         var logical: Int64 = 0
@@ -32,6 +34,60 @@ final class BackupDiskSampler: @unchecked Sendable {
         var packPayloadBytes: Int
     }
 
+    private struct PolicyCall {
+        var policy: String
+        var applied = false
+        var kernReturn: Int32?
+        var importance: Int32?
+
+        var json: [String: Any] {
+            var value: [String: Any] = [
+                "policy": policy,
+                "applied": applied,
+                "kernReturn": kernReturn.map { $0 as Any } ?? NSNull(),
+            ]
+            if let importance { value["importance"] = importance }
+            return value
+        }
+    }
+
+    private struct SchedulingPolicyEvidence {
+        var timeConstraint = PolicyCall(policy: "THREAD_TIME_CONSTRAINT_POLICY")
+        var precedenceFallback: PolicyCall?
+        var selectedPolicy: String?
+        var timebaseResult: Int32 = KERN_INVALID_ARGUMENT
+        var timebaseNumerator: UInt32 = 0
+        var timebaseDenominator: UInt32 = 0
+        var periodNanoseconds: UInt64 = samplingIntervalNanoseconds
+        var periodMachTicks: UInt32 = 0
+        var computationNanoseconds: UInt64 = policyComputationNanoseconds
+        var computationMachTicks: UInt32 = 0
+        var constraintNanoseconds: UInt64 = policyConstraintNanoseconds
+        var constraintMachTicks: UInt32 = 0
+        var qualityOfService = "userInteractive"
+        var threadPriority = 1.0
+
+        var json: [String: Any] {
+            [
+                "selectedPolicy": selectedPolicy.map { $0 as Any } ?? NSNull(),
+                "timeConstraint": timeConstraint.json,
+                "precedenceFallback": precedenceFallback?.json ?? NSNull(),
+                "timebaseResult": timebaseResult,
+                "timebaseNumerator": timebaseNumerator,
+                "timebaseDenominator": timebaseDenominator,
+                "periodNanoseconds": periodNanoseconds,
+                "periodMachTicks": periodMachTicks,
+                "computationNanoseconds": computationNanoseconds,
+                "computationMachTicks": computationMachTicks,
+                "constraintNanoseconds": constraintNanoseconds,
+                "constraintMachTicks": constraintMachTicks,
+                "preemptible": false,
+                "qualityOfService": qualityOfService,
+                "threadPriority": threadPriority,
+            ]
+        }
+    }
+
     private struct State {
         var scratch: [[String]] = []
         var monitoring = false
@@ -39,6 +95,7 @@ final class BackupDiskSampler: @unchecked Sendable {
         var intervalStart: UInt64 = 0
         var intervalEnd: UInt64 = 0
         var failedStat: Int32?
+        var schedulingPolicy: SchedulingPolicyEvidence?
         var otherUsage = [Bytes](repeating: Bytes(), count: 3)
     }
 
@@ -87,19 +144,143 @@ final class BackupDiskSampler: @unchecked Sendable {
         }
         _ = capture(verifyDirectories: true)
         var timebase = mach_timebase_info_data_t()
-        mach_timebase_info(&timebase)
+        let timebaseResult = mach_timebase_info(&timebase)
         // Hosted runners quantize wakeups around the requested deadline.
         // Sampling four times per required interval avoids accepting a long
         // unsampled window while preserving the 100 ms evidence cadence
         // and all existing coverage checks.
-        let period = Self.samplingIntervalNanoseconds * UInt64(timebase.denom) / UInt64(timebase.numer)
+        let period = Self.machTicks(
+            nanoseconds: Self.samplingIntervalNanoseconds,
+            numerator: timebase.numer,
+            denominator: timebase.denom
+        ) ?? 0
         let firstDeadline = mach_absolute_time() + period
-        let sampler = Thread { [self] in sampleUntilStopped(firstDeadline: firstDeadline, period: period) }
+        let sampler = Thread { [self] in
+            applySchedulingPolicy(
+                timebaseResult: timebaseResult,
+                timebaseNumerator: timebase.numer,
+                timebaseDenominator: timebase.denom,
+                periodMachTicks: period
+            )
+            sampleUntilStopped(firstDeadline: firstDeadline, period: period)
+        }
         sampler.name = "CodeTime V3 disk measurement"
         sampler.qualityOfService = .userInteractive
         sampler.threadPriority = 1
         self.sampler = sampler
         sampler.start()
+    }
+
+    private static func machTicks(
+        nanoseconds: UInt64,
+        numerator: UInt32,
+        denominator: UInt32
+    ) -> UInt64? {
+        guard numerator > 0, denominator > 0 else { return nil }
+        let (scaled, scaledOverflow) = nanoseconds.multipliedReportingOverflow(
+            by: UInt64(denominator)
+        )
+        guard !scaledOverflow else { return nil }
+        let (rounded, roundedOverflow) = scaled.addingReportingOverflow(UInt64(numerator) - 1)
+        guard !roundedOverflow else { return nil }
+        return rounded / UInt64(numerator)
+    }
+
+    private func applySchedulingPolicy(
+        timebaseResult: Int32,
+        timebaseNumerator: UInt32,
+        timebaseDenominator: UInt32,
+        periodMachTicks: UInt64
+    ) {
+        var evidence = SchedulingPolicyEvidence()
+        evidence.timebaseResult = timebaseResult
+        evidence.timebaseNumerator = timebaseNumerator
+        evidence.timebaseDenominator = timebaseDenominator
+        evidence.threadPriority = Thread.current.threadPriority
+
+        let computation = Self.machTicks(
+            nanoseconds: Self.policyComputationNanoseconds,
+            numerator: timebaseNumerator,
+            denominator: timebaseDenominator
+        )
+        let constraint = Self.machTicks(
+            nanoseconds: Self.policyConstraintNanoseconds,
+            numerator: timebaseNumerator,
+            denominator: timebaseDenominator
+        )
+
+        if timebaseResult == KERN_SUCCESS,
+           periodMachTicks > 0, periodMachTicks <= UInt64(UInt32.max),
+           let computation, computation > 0, computation <= UInt64(UInt32.max),
+           let constraint, constraint > 0, constraint <= UInt64(UInt32.max) {
+            evidence.periodMachTicks = UInt32(periodMachTicks)
+            evidence.computationMachTicks = UInt32(computation)
+            evidence.constraintMachTicks = UInt32(constraint)
+            let result = applyTimeConstraintPolicy(
+                period: UInt32(periodMachTicks),
+                computation: UInt32(computation),
+                constraint: UInt32(constraint)
+            )
+            evidence.timeConstraint.applied = result == KERN_SUCCESS
+            evidence.timeConstraint.kernReturn = result
+        } else {
+            evidence.timeConstraint.kernReturn = KERN_INVALID_ARGUMENT
+        }
+
+        if evidence.timeConstraint.applied {
+            evidence.selectedPolicy = evidence.timeConstraint.policy
+        } else {
+            var fallback = PolicyCall(policy: "THREAD_PRECEDENCE_POLICY", importance: 63)
+            let result = applyPrecedencePolicy(importance: 63)
+            fallback.applied = result == KERN_SUCCESS
+            fallback.kernReturn = result
+            evidence.precedenceFallback = fallback
+            if fallback.applied { evidence.selectedPolicy = fallback.policy }
+        }
+
+        let capturedEvidence = evidence
+        state.withLock { $0.schedulingPolicy = capturedEvidence }
+    }
+
+    private func applyTimeConstraintPolicy(
+        period: UInt32,
+        computation: UInt32,
+        constraint: UInt32
+    ) -> Int32 {
+        var policy = thread_time_constraint_policy_data_t(
+            period: period,
+            computation: computation,
+            constraint: constraint,
+            preemptible: 0
+        )
+        let count = mach_msg_type_number_t(
+            MemoryLayout<thread_time_constraint_policy_data_t>.size / MemoryLayout<integer_t>.size
+        )
+        let thread = mach_thread_self()
+        defer { mach_port_deallocate(mach_task_self_, thread) }
+        return withUnsafeMutablePointer(to: &policy) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { rebound in
+                thread_policy_set(
+                    thread, thread_policy_flavor_t(THREAD_TIME_CONSTRAINT_POLICY), rebound, count
+                )
+            }
+        }
+    }
+
+    private func applyPrecedencePolicy(importance: Int32) -> Int32 {
+        var policy = thread_precedence_policy_data_t(importance: importance)
+        let count = mach_msg_type_number_t(
+            MemoryLayout<thread_precedence_policy_data_t>.size / MemoryLayout<integer_t>.size
+        )
+        let thread = mach_thread_self()
+        defer { mach_port_deallocate(mach_task_self_, thread) }
+        return withUnsafeMutablePointer(to: &policy) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { rebound in
+                thread_policy_set(
+                    thread, thread_policy_flavor_t(THREAD_PRECEDENCE_POLICY), rebound, count
+                )
+            }
+        }
     }
 
     private func sampleUntilStopped(firstDeadline: UInt64, period: UInt64) {
@@ -276,6 +457,7 @@ final class BackupDiskSampler: @unchecked Sendable {
             "maxSampleDurationMilliseconds": Double(samples.map(\.duration).max() ?? 0) / million,
             "samplingCoverage": duration == 0 ? 0 : Double(covered) / Double(duration),
             "errno": snapshot.failedStat.map { $0 as Any } ?? NSNull(),
+            "schedulingPolicy": snapshot.schedulingPolicy?.json ?? NSNull(),
             "resources": resources,
             "volumeGrowthBytes": max(0, first.volumeAvailable - (samples.map(\.volumeAvailable).min() ?? first.volumeAvailable)),
             "packPayloadBytes": packPayloadBytes, "packPayloadEndBytes": last.packPayloadBytes,

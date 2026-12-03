@@ -85,6 +85,111 @@ private final class ResidentPeak: @unchecked Sendable {
     }
 }
 
+private func commandDiskSamplerStress(_ arguments: [String]) throws {
+    guard arguments.count >= 1, arguments.count <= 2,
+          let seconds = Int(arguments[0]), seconds > 0, seconds <= 60 else {
+        fail("usage: disk-sampler-stress <seconds> [hogThreads]")
+    }
+    let defaultHogs = max(3, ProcessInfo.processInfo.activeProcessorCount * 2)
+    guard let hogThreads = Int(arguments.dropFirst().first ?? String(defaultHogs)),
+          hogThreads > 0, hogThreads <= 128 else {
+        fail("disk-sampler-stress hogThreads must be between 1 and 128")
+    }
+
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent(
+        "CodeTimeDiskSamplerStress-\(UUID().uuidString)", isDirectory: true
+    )
+    let spool = root.appendingPathComponent("spool", isDirectory: true)
+    try fm.createDirectory(at: spool, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+
+    let sampler = BackupDiskSampler(
+        databasePath: root.appendingPathComponent("index.sqlite").path,
+        spool: spool
+    )
+    let ready = DispatchSemaphore(value: 0)
+    let complete = DispatchGroup()
+    let checksums = OSAllocatedUnfairLock(initialState: [UInt64]())
+    let hogDeadline = DispatchTime.now().uptimeNanoseconds +
+        UInt64(seconds + 2) * 1_000_000_000
+    for index in 0..<hogThreads {
+        complete.enter()
+        let thread = Thread {
+            ready.signal()
+            var state = UInt64(index) &+ 0x9E3779B97F4A7C15
+            var checksum: UInt64 = 0
+            while DispatchTime.now().uptimeNanoseconds < hogDeadline {
+                for _ in 0..<4_096 {
+                    state ^= state << 13
+                    state ^= state >> 7
+                    state ^= state << 17
+                    checksum &+= state
+                }
+            }
+            let finalChecksum = checksum
+            checksums.withLock { $0.append(finalChecksum) }
+            complete.leave()
+        }
+        thread.name = "CodeTime V3 CPU saturation \(index)"
+        thread.qualityOfService = .userInitiated
+        thread.threadPriority = 0.75
+        thread.start()
+    }
+    for _ in 0..<hogThreads { ready.wait() }
+    // Give the CPU hogs time to saturate every core before measuring.
+    Thread.sleep(forTimeInterval: 0.5)
+
+    sampler.start()
+    Thread.sleep(forTimeInterval: Double(seconds))
+    sampler.stop()
+    guard complete.wait(timeout: .now() + 5) == .success else {
+        fail("CPU saturation threads did not finish")
+    }
+
+    var summary: [String: Any]?
+    sampler.report(run: "stress", packPayloadBytes: 0, spoolPayloadBytes: 0) { prefix, row in
+        if prefix == "V3PERF_DISK" { summary = row }
+    }
+    guard var summary else { fail("disk sampler stress produced no summary") }
+    summary["stress"] = [
+        "durationSeconds": seconds,
+        "hogThreads": hogThreads,
+        "processorCount": ProcessInfo.processInfo.activeProcessorCount,
+        "hogQualityOfService": "userInitiated",
+        "hogThreadPriority": 0.75,
+        "completedHogThreads": checksums.withLock { $0.count },
+    ]
+    emit("V3PERF_DISK", summary)
+
+    guard let actualSamples = summary["actualSampleCount"] as? Int,
+          let start = summary["monitoringStartTime"] as? NSNumber,
+          let end = summary["monitoringEndTime"] as? NSNumber,
+          let coverage = summary["samplingCoverage"] as? Double,
+          let maxGap = summary["maxObservedIntervalMilliseconds"] as? Double,
+          let policy = summary["schedulingPolicy"] as? [String: Any],
+          policy["selectedPolicy"] is String else {
+        fail("disk sampler stress evidence is incomplete")
+    }
+    let monitoringDuration = end.doubleValue - start.doubleValue
+    let minimumSamples = Int(ceil(
+        0.95 * monitoringDuration / 100_000_000.0
+    ))
+    let completedHogThreads = checksums.withLock { $0.count }
+    guard actualSamples >= minimumSamples, coverage >= 0.95, maxGap <= 500,
+          monitoringDuration > 0,
+          completedHogThreads == hogThreads else {
+        fail(String(
+            format: "disk sampler stress FAIL: samples=%d minimum=%d coverage=%.6f maxGap=%.3fms",
+            actualSamples, minimumSamples, coverage, maxGap
+        ))
+    }
+    print(String(
+        format: "V3SCHEDULING_STRESS PASS samples=%d coverage=%.6f maxGap=%.3fms selectedPolicy=%@",
+        actualSamples, coverage, maxGap, policy["selectedPolicy"] as! String
+    ))
+}
+
 private func emit(_ prefix: String, _ values: [String: Any]) {
     guard let data = try? JSONSerialization.data(withJSONObject: values, options: [.sortedKeys]),
           let text = String(data: data, encoding: .utf8) else { return }
@@ -598,7 +703,7 @@ private func commandICloud(_ arguments: [String]) async throws {
 
 let args = CommandLine.arguments.dropFirst()
 guard let command = args.first else {
-    fail("usage: v3acceptance icloud <folder> | perf <workRoot> large <bytes> [ratio] | perf <workRoot> small <count> [bytes] | restore-perf <perf-work-root> <new-destination>")
+    fail("usage: v3acceptance icloud <folder> | perf <workRoot> large <bytes> [ratio] | perf <workRoot> small <count> [bytes] | restore-perf <perf-work-root> <new-destination> | disk-sampler-stress <seconds> [hogThreads]")
 }
 do {
     switch command {
@@ -608,6 +713,8 @@ do {
         try await commandPerf(Array(args.dropFirst()))
     case "restore-perf":
         try await commandRestorePerf(Array(args.dropFirst()))
+    case "disk-sampler-stress":
+        try commandDiskSamplerStress(Array(args.dropFirst()))
     case "directory-streaming-prototype":
         try V3DirectoryStreamingPrototype.run()
     default:
