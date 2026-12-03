@@ -140,7 +140,7 @@ def nonnegative_integer(row: dict, key: str) -> int:
     return value
 
 
-def validate_scheduling_policy(record: dict) -> None:
+def validate_scheduling_policy(record: dict) -> set[int]:
     if nonnegative_integer(record, "samplingLaneCount") != 2:
         raise ValueError("disk evidence must contain two independent sampling lanes")
     policies = record.get("schedulingPolicies")
@@ -156,6 +156,7 @@ def validate_scheduling_policy(record: dict) -> None:
             raise ValueError(f"inconsistent {name} application result")
         return value
 
+    policy_lanes = set()
     for expected_lane, policy in enumerate(policies):
         if not isinstance(policy, dict) or policy.get("lane") != expected_lane:
             raise ValueError("disk evidence scheduling lanes are not ordered and complete")
@@ -212,9 +213,16 @@ def validate_scheduling_policy(record: dict) -> None:
         priority = policy.get("threadPriority")
         if type(priority) not in (int, float) or not math.isclose(priority, 1.0, abs_tol=1e-9):
             raise ValueError("disk sampler policy lost maximum thread priority")
+        policy_lanes.add(expected_lane)
+    return policy_lanes
 
 
 def validate_sample(row: dict) -> None:
+    if "lane" not in row:
+        raise ValueError("disk sample is missing lane provenance")
+    lane = row["lane"]
+    if lane is not None and (type(lane) is not int or lane < 0):
+        raise ValueError("disk sample has invalid lane provenance")
     for key in ("timestampNanoseconds", "durationNanoseconds", "volumeAvailableBytes", "packPayloadBytes"):
         nonnegative_integer(row, key)
     sizes = row.get("bytes")
@@ -236,7 +244,7 @@ def validate_disk_timing(record: dict, samples: list[dict], elapsed_seconds: flo
             or len(samples) != nonnegative_integer(record, "actualSampleCount") or len(samples) < 10
             or nonnegative_integer(record, "nominalIntervalMilliseconds") != 100):
         raise InvalidMeasurement("disk sampler failed or actual sample count is invalid")
-    validate_scheduling_policy(record)
+    policy_lanes = validate_scheduling_policy(record)
     start = nonnegative_integer(record, "monitoringStartTime")
     end = nonnegative_integer(record, "monitoringEndTime")
     times = [sample["timestampNanoseconds"] for sample in samples]
@@ -244,8 +252,25 @@ def validate_disk_timing(record: dict, samples: list[dict], elapsed_seconds: flo
     gaps = [current - previous for previous, current in zip(times, times[1:])]
     boundaries = [times[0] - start, end - times[-1]]
     if (end <= start or min(boundaries) < 0 or any(gap <= 0 for gap in gaps)
-            or any(d > gap for d, gap in zip(durations, gaps)) or durations[-1] > boundaries[-1]):
+            or any(duration > end - timestamp for timestamp, duration in zip(times, durations))):
         raise InvalidMeasurement("disk sample timestamps or durations are inconsistent")
+
+    sample_lanes = {sample["lane"] for sample in samples if sample["lane"] is not None}
+    if sample_lanes != policy_lanes:
+        raise InvalidMeasurement("disk sample lanes do not match scheduling policies")
+    for lane in sorted(policy_lanes):
+        lane_samples = sorted(
+            (sample for sample in samples if sample["lane"] == lane),
+            key=lambda sample: sample["timestampNanoseconds"],
+        )
+        if len(lane_samples) < 2:
+            raise InvalidMeasurement(f"disk sample lane {lane} has too few samples")
+        for current, following in zip(lane_samples, lane_samples[1:]):
+            lane_gap = following["timestampNanoseconds"] - current["timestampNanoseconds"]
+            if lane_gap <= 0 or current["durationNanoseconds"] > lane_gap:
+                raise InvalidMeasurement(f"disk sample lane {lane} timestamps or durations are inconsistent")
+        if lane_samples[-1]["durationNanoseconds"] > end - lane_samples[-1]["timestampNanoseconds"]:
+            raise InvalidMeasurement(f"disk sample lane {lane} extends beyond the monitoring interval")
     duration = end - start
     max_interval = max(gaps + boundaries)
     coverage = sum(min(gap, NOMINAL_NS) for gap in gaps + boundaries) / duration

@@ -29,6 +29,7 @@ final class BackupDiskSampler: @unchecked Sendable {
     }
 
     private struct Sample {
+        var lane: Int?
         var time: UInt64
         var duration: UInt64
         var bytes: [Bytes]
@@ -128,6 +129,7 @@ final class BackupDiskSampler: @unchecked Sendable {
     private let finished = DispatchGroup()
     private let laneStallInjection = OSAllocatedUnfairLock(initialState: LaneStallInjection())
     private let currentPackPayload = OSAllocatedUnfairLock(initialState: 0)
+    private let lastSampleTimestamp = OSAllocatedUnfairLock(initialState: UInt64(0))
 
     init(databasePath: String, spool: URL) {
         persistent = Self.sqliteSuffixes.map { databasePath + $0 }
@@ -335,7 +337,7 @@ final class BackupDiskSampler: @unchecked Sendable {
         var sampleCount = 0
         while true {
             while mach_absolute_time() < deadline { mach_wait_until(deadline) }
-            guard capture() else { return }
+            guard capture(lane: lane) else { return }
             let currentSampleCount = sampleCount
             let shouldStall = laneStallInjection.withLock { injection -> UInt64? in
                 guard injection.remainingUses > 0,
@@ -419,12 +421,21 @@ final class BackupDiskSampler: @unchecked Sendable {
     }
 
     @discardableResult
-    private func capture(verifyDirectories: Bool = false, includingStopped: Bool = false) -> Bool {
+    private func capture(
+        lane: Int? = nil,
+        verifyDirectories: Bool = false,
+        includingStopped: Bool = false
+    ) -> Bool {
         let snapshot = state.withLock { $0 }
         guard includingStopped || snapshot.monitoring else { return false }
 
         return autoreleasepool {
-            let time = DispatchTime.now().uptimeNanoseconds
+            let proposedTime = DispatchTime.now().uptimeNanoseconds
+            let time = lastSampleTimestamp.withLock { previous in
+                let reserved = max(proposedTime, previous &+ 1)
+                previous = reserved
+                return reserved
+            }
             let persistentUsage = persistent.map(footprint)
             let zero = Array(repeating: Bytes(), count: 4)
             let scanUsage = snapshot.scratch.isEmpty ? zero : snapshot.scratch[0].map(footprint)
@@ -460,7 +471,7 @@ final class BackupDiskSampler: @unchecked Sendable {
             resources.append(scanTotal + registryTotal)
             let payload = currentPackPayload.withLock { $0 }
             let duration = DispatchTime.now().uptimeNanoseconds - time
-            let sample = Sample(time: time, duration: duration, bytes: resources,
+            let sample = Sample(lane: lane, time: time, duration: duration, bytes: resources,
                                 volumeAvailable: available, packPayloadBytes: payload)
             let capturedOtherUsage = otherUsage
             state.withLock { state in
@@ -483,7 +494,8 @@ final class BackupDiskSampler: @unchecked Sendable {
             autoreleasepool {
                 let fields = Dictionary(uniqueKeysWithValues: zip(Self.resources, sample.bytes.map(\.json)))
                 emit("V3PERF_DISK_SAMPLE", [
-                    "run": run, "timestampNanoseconds": sample.time, "durationNanoseconds": sample.duration,
+                    "run": run, "lane": sample.lane.map { $0 as Any } ?? NSNull(),
+                    "timestampNanoseconds": sample.time, "durationNanoseconds": sample.duration,
                     "bytes": fields, "volumeAvailableBytes": sample.volumeAvailable, "packPayloadBytes": sample.packPayloadBytes,
                 ])
                 for index in peaks.indices { peaks[index].includePeak(sample.bytes[index]) }
