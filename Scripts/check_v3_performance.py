@@ -141,8 +141,10 @@ def nonnegative_integer(row: dict, key: str) -> int:
 
 
 def validate_scheduling_policy(record: dict) -> None:
-    policy = record.get("schedulingPolicy")
-    if not isinstance(policy, dict):
+    if nonnegative_integer(record, "samplingLaneCount") != 2:
+        raise ValueError("disk evidence must contain two independent sampling lanes")
+    policies = record.get("schedulingPolicies")
+    if not isinstance(policies, list) or len(policies) != 2:
         raise ValueError("disk evidence is missing scheduling policy data")
 
     def policy_call(name: str, value: object) -> dict:
@@ -154,55 +156,62 @@ def validate_scheduling_policy(record: dict) -> None:
             raise ValueError(f"inconsistent {name} application result")
         return value
 
-    primary = policy_call("THREAD_TIME_CONSTRAINT_POLICY", policy.get("timeConstraint"))
-    fallback = policy.get("precedenceFallback")
-    if fallback is not None:
-        fallback = policy_call("THREAD_PRECEDENCE_POLICY", fallback)
-        if type(fallback.get("importance")) is not int:
-            raise ValueError("invalid precedence fallback importance")
+    for expected_lane, policy in enumerate(policies):
+        if not isinstance(policy, dict) or policy.get("lane") != expected_lane:
+            raise ValueError("disk evidence scheduling lanes are not ordered and complete")
+        expected_offset = 25_000_000 if expected_lane == 0 else 12_500_000
+        if nonnegative_integer(policy, "deadlineOffsetNanoseconds") != expected_offset:
+            raise ValueError("disk evidence scheduling lane offset is invalid")
 
-    selected = policy.get("selectedPolicy")
-    if primary["applied"]:
-        if selected != primary["policy"]:
-            raise ValueError("scheduling policy selection does not match successful primary policy")
+        primary = policy_call("THREAD_TIME_CONSTRAINT_POLICY", policy.get("timeConstraint"))
+        fallback = policy.get("precedenceFallback")
         if fallback is not None:
-            raise ValueError("unexpected precedence fallback after successful primary policy")
-    elif fallback is not None and fallback["applied"]:
-        if selected != fallback["policy"]:
-            raise ValueError("scheduling policy selection does not match successful fallback")
-    else:
-        raise ValueError("no scheduling policy could be applied")
+            fallback = policy_call("THREAD_PRECEDENCE_POLICY", fallback)
+            if type(fallback.get("importance")) is not int:
+                raise ValueError("invalid precedence fallback importance")
 
-    if nonnegative_integer(policy, "timebaseResult") != 0:
-        raise ValueError("mach timebase conversion failed")
-    numerator = nonnegative_integer(policy, "timebaseNumerator")
-    denominator = nonnegative_integer(policy, "timebaseDenominator")
-    if numerator == 0 or denominator == 0:
-        raise ValueError("invalid mach timebase")
-    conversions = {
-        "period": ("Nanoseconds", "MachTicks", 25_000_000),
-        "computation": ("Nanoseconds", "MachTicks", 20_000_000),
-        "constraint": ("Nanoseconds", "MachTicks", 25_000_000),
-    }
-    converted = {}
-    for label, (nanoseconds_key, ticks_key, expected_ns) in conversions.items():
-        nanoseconds = nonnegative_integer(policy, label + nanoseconds_key)
-        ticks = nonnegative_integer(policy, label + ticks_key)
-        if nanoseconds != expected_ns:
-            raise ValueError(f"unexpected disk sampler policy {label}")
-        expected_ticks = (nanoseconds * denominator + numerator - 1) // numerator
-        if ticks != expected_ticks or ticks > 2**32 - 1:
-            raise ValueError(f"invalid disk sampler policy {label} mach ticks")
-        converted[label] = ticks
-    if not converted["computation"] <= converted["constraint"] <= converted["period"]:
-        raise ValueError("disk sampler policy violates computation <= constraint <= period")
-    if policy.get("preemptible") is not False:
-        raise ValueError("disk sampler policy must be nonpreemptible")
-    if policy.get("qualityOfService") != "userInteractive":
-        raise ValueError("disk sampler policy lost userInteractive QoS")
-    priority = policy.get("threadPriority")
-    if type(priority) not in (int, float) or not math.isclose(priority, 1.0, abs_tol=1e-9):
-        raise ValueError("disk sampler policy lost maximum thread priority")
+        selected = policy.get("selectedPolicy")
+        if primary["applied"]:
+            if selected != primary["policy"]:
+                raise ValueError("scheduling policy selection does not match successful primary policy")
+            if fallback is not None:
+                raise ValueError("unexpected precedence fallback after successful primary policy")
+        elif fallback is not None and fallback["applied"]:
+            if selected != fallback["policy"]:
+                raise ValueError("scheduling policy selection does not match successful fallback")
+        else:
+            raise ValueError("no scheduling policy could be applied")
+
+        if nonnegative_integer(policy, "timebaseResult") != 0:
+            raise ValueError("mach timebase conversion failed")
+        numerator = nonnegative_integer(policy, "timebaseNumerator")
+        denominator = nonnegative_integer(policy, "timebaseDenominator")
+        if numerator == 0 or denominator == 0:
+            raise ValueError("invalid mach timebase")
+        conversions = {
+            "period": ("Nanoseconds", "MachTicks", 25_000_000),
+            "computation": ("Nanoseconds", "MachTicks", 20_000_000),
+            "constraint": ("Nanoseconds", "MachTicks", 25_000_000),
+        }
+        converted = {}
+        for label, (nanoseconds_key, ticks_key, expected_ns) in conversions.items():
+            nanoseconds = nonnegative_integer(policy, label + nanoseconds_key)
+            ticks = nonnegative_integer(policy, label + ticks_key)
+            if nanoseconds != expected_ns:
+                raise ValueError(f"unexpected disk sampler policy {label}")
+            expected_ticks = (nanoseconds * denominator + numerator - 1) // numerator
+            if ticks != expected_ticks or ticks > 2**32 - 1:
+                raise ValueError(f"invalid disk sampler policy {label} mach ticks")
+            converted[label] = ticks
+        if not converted["computation"] <= converted["constraint"] <= converted["period"]:
+            raise ValueError("disk sampler policy violates computation <= constraint <= period")
+        if policy.get("preemptible") is not False:
+            raise ValueError("disk sampler policy must be nonpreemptible")
+        if policy.get("qualityOfService") != "userInteractive":
+            raise ValueError("disk sampler policy lost userInteractive QoS")
+        priority = policy.get("threadPriority")
+        if type(priority) not in (int, float) or not math.isclose(priority, 1.0, abs_tol=1e-9):
+            raise ValueError("disk sampler policy lost maximum thread priority")
 
 
 def validate_sample(row: dict) -> None:

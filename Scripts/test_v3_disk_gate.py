@@ -19,27 +19,32 @@ class DiskEvidenceTests(unittest.TestCase):
         self.samples = []
         self.disk = []
         self.phases = []
-        scheduling_policy = {
-            "selectedPolicy": "THREAD_TIME_CONSTRAINT_POLICY",
-            "timeConstraint": {
-                "policy": "THREAD_TIME_CONSTRAINT_POLICY",
-                "applied": True,
-                "kernReturn": 0,
-            },
-            "precedenceFallback": None,
-            "timebaseResult": 0,
-            "timebaseNumerator": 1,
-            "timebaseDenominator": 1,
-            "periodNanoseconds": 25_000_000,
-            "periodMachTicks": 25_000_000,
-            "computationNanoseconds": 20_000_000,
-            "computationMachTicks": 20_000_000,
-            "constraintNanoseconds": 25_000_000,
-            "constraintMachTicks": 25_000_000,
-            "preemptible": False,
-            "qualityOfService": "userInteractive",
-            "threadPriority": 1.0,
-        }
+        scheduling_policies = [
+            {
+                "lane": lane,
+                "deadlineOffsetNanoseconds": 25_000_000 if lane == 0 else 12_500_000,
+                "selectedPolicy": "THREAD_TIME_CONSTRAINT_POLICY",
+                "timeConstraint": {
+                    "policy": "THREAD_TIME_CONSTRAINT_POLICY",
+                    "applied": True,
+                    "kernReturn": 0,
+                },
+                "precedenceFallback": None,
+                "timebaseResult": 0,
+                "timebaseNumerator": 1,
+                "timebaseDenominator": 1,
+                "periodNanoseconds": 25_000_000,
+                "periodMachTicks": 25_000_000,
+                "computationNanoseconds": 20_000_000,
+                "computationMachTicks": 20_000_000,
+                "constraintNanoseconds": 25_000_000,
+                "constraintMachTicks": 25_000_000,
+                "preemptible": False,
+                "qualityOfService": "userInteractive",
+                "threadPriority": 1.0,
+            }
+            for lane in range(2)
+        ]
         for name in ("first", "incremental"):
             sizes = {resource: dict.fromkeys(DISK_COMPONENTS, 0) for resource in DISK_RESOURCES}
             for resource in ("persistentMain", "persistentTotal", "scanMain", "scratchTotal"):
@@ -59,7 +64,8 @@ class DiskEvidenceTests(unittest.TestCase):
                 "p95ObservedIntervalMilliseconds": 100, "maxSampleDurationMilliseconds": 0.00005,
                 "samplingCoverage": 1.0, "errno": None, "packPayloadBytes": 0, "packPayloadEndBytes": 0,
                 "spoolPayloadBytes": 0,
-                "schedulingPolicy": copy.deepcopy(scheduling_policy),
+                "samplingLaneCount": 2,
+                "schedulingPolicies": copy.deepcopy(scheduling_policies),
                 "volumeGrowthBytes": 0, "resources": {
                     resource: {"peak": size, "end": size, "current": size} for resource, size in sizes.items()
                 },
@@ -124,11 +130,11 @@ class DiskEvidenceTests(unittest.TestCase):
             self.validate()
 
     def test_requires_successful_disk_sampler_scheduling_policy(self):
-        del self.disk[0]["schedulingPolicy"]
+        del self.disk[0]["schedulingPolicies"]
         with self.assertRaisesRegex(ValueError, "missing scheduling policy"):
             self.validate()
-        self.disk[0]["schedulingPolicy"] = copy.deepcopy(self.disk[1]["schedulingPolicy"])
-        self.disk[0]["schedulingPolicy"]["timeConstraint"]["kernReturn"] = 46
+        self.disk[0]["schedulingPolicies"] = copy.deepcopy(self.disk[1]["schedulingPolicies"])
+        self.disk[0]["schedulingPolicies"][0]["timeConstraint"]["kernReturn"] = 46
         with self.assertRaisesRegex(ValueError, "application result"):
             self.validate()
 

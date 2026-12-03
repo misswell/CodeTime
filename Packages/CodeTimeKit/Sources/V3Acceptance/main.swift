@@ -86,13 +86,16 @@ private final class ResidentPeak: @unchecked Sendable {
 }
 
 private func commandDiskSamplerStress(_ arguments: [String]) throws {
-    guard arguments.count >= 1, arguments.count <= 2,
+    guard arguments.count >= 1, arguments.count <= 3,
           let seconds = Int(arguments[0]), seconds > 0, seconds <= 60 else {
-        fail("usage: disk-sampler-stress <seconds> [hogThreads]")
+        fail("usage: disk-sampler-stress <seconds> [hogThreads] [laneStallMilliseconds]")
     }
     let defaultHogs = max(3, ProcessInfo.processInfo.activeProcessorCount * 2)
-    guard let hogThreads = Int(arguments.dropFirst().first ?? String(defaultHogs)),
-          hogThreads > 0, hogThreads <= 128 else {
+    let trailing = Array(arguments.dropFirst())
+    guard let hogThreads = Int(trailing.first ?? String(defaultHogs)),
+          hogThreads > 0, hogThreads <= 128,
+          let laneStallMilliseconds = Int(trailing.dropFirst().first ?? "0"),
+          laneStallMilliseconds >= 0, laneStallMilliseconds <= 10_000 else {
         fail("disk-sampler-stress hogThreads must be between 1 and 128")
     }
 
@@ -108,6 +111,13 @@ private func commandDiskSamplerStress(_ arguments: [String]) throws {
         databasePath: root.appendingPathComponent("index.sqlite").path,
         spool: spool
     )
+    if laneStallMilliseconds > 0 {
+        sampler.injectStressLaneStall(
+            lane: 0,
+            afterSamples: 80,
+            durationNanoseconds: UInt64(laneStallMilliseconds) * 1_000_000
+        )
+    }
     let ready = DispatchSemaphore(value: 0)
     let complete = DispatchGroup()
     let checksums = OSAllocatedUnfairLock(initialState: [UInt64]())
@@ -159,6 +169,7 @@ private func commandDiskSamplerStress(_ arguments: [String]) throws {
         "hogQualityOfService": "userInitiated",
         "hogThreadPriority": 0.75,
         "completedHogThreads": checksums.withLock { $0.count },
+        "injectedLaneStallMilliseconds": laneStallMilliseconds,
     ]
     emit("V3PERF_DISK", summary)
 
@@ -167,8 +178,9 @@ private func commandDiskSamplerStress(_ arguments: [String]) throws {
           let end = summary["monitoringEndTime"] as? NSNumber,
           let coverage = summary["samplingCoverage"] as? Double,
           let maxGap = summary["maxObservedIntervalMilliseconds"] as? Double,
-          let policy = summary["schedulingPolicy"] as? [String: Any],
-          policy["selectedPolicy"] is String else {
+          let policies = summary["schedulingPolicies"] as? [[String: Any]],
+          policies.count == 2,
+          policies.allSatisfy({ $0["selectedPolicy"] is String }) else {
         fail("disk sampler stress evidence is incomplete")
     }
     let monitoringDuration = end.doubleValue - start.doubleValue
@@ -186,7 +198,7 @@ private func commandDiskSamplerStress(_ arguments: [String]) throws {
     }
     print(String(
         format: "V3SCHEDULING_STRESS PASS samples=%d coverage=%.6f maxGap=%.3fms selectedPolicy=%@",
-        actualSamples, coverage, maxGap, policy["selectedPolicy"] as! String
+        actualSamples, coverage, maxGap, policies[0]["selectedPolicy"] as! String
     ))
 }
 
@@ -703,7 +715,7 @@ private func commandICloud(_ arguments: [String]) async throws {
 
 let args = CommandLine.arguments.dropFirst()
 guard let command = args.first else {
-    fail("usage: v3acceptance icloud <folder> | perf <workRoot> large <bytes> [ratio] | perf <workRoot> small <count> [bytes] | restore-perf <perf-work-root> <new-destination> | disk-sampler-stress <seconds> [hogThreads]")
+    fail("usage: v3acceptance icloud <folder> | perf <workRoot> large <bytes> [ratio] | perf <workRoot> small <count> [bytes] | restore-perf <perf-work-root> <new-destination> | disk-sampler-stress <seconds> [hogThreads] [laneStallMilliseconds]")
 }
 do {
     switch command {

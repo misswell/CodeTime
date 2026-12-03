@@ -7,6 +7,8 @@ import os
 final class BackupDiskSampler: @unchecked Sendable {
     static let intervalNanoseconds: UInt64 = 100_000_000
     private static let samplingIntervalNanoseconds = intervalNanoseconds / 4
+    private static let samplingLaneCount = 2
+    private static let secondaryLaneOffsetNanoseconds = samplingIntervalNanoseconds / 2
     private static let policyComputationNanoseconds: UInt64 = 20_000_000
     private static let policyConstraintNanoseconds: UInt64 = samplingIntervalNanoseconds
 
@@ -52,6 +54,8 @@ final class BackupDiskSampler: @unchecked Sendable {
     }
 
     private struct SchedulingPolicyEvidence {
+        var lane: Int
+        var deadlineOffsetNanoseconds: UInt64
         var timeConstraint = PolicyCall(policy: "THREAD_TIME_CONSTRAINT_POLICY")
         var precedenceFallback: PolicyCall?
         var selectedPolicy: String?
@@ -70,6 +74,8 @@ final class BackupDiskSampler: @unchecked Sendable {
         var json: [String: Any] {
             [
                 "selectedPolicy": selectedPolicy.map { $0 as Any } ?? NSNull(),
+                "lane": lane,
+                "deadlineOffsetNanoseconds": deadlineOffsetNanoseconds,
                 "timeConstraint": timeConstraint.json,
                 "precedenceFallback": precedenceFallback?.json ?? NSNull(),
                 "timebaseResult": timebaseResult,
@@ -88,6 +94,13 @@ final class BackupDiskSampler: @unchecked Sendable {
         }
     }
 
+    private struct LaneStallInjection {
+        var lane = 0
+        var afterSamples = 0
+        var durationNanoseconds: UInt64 = 0
+        var remainingUses = 0
+    }
+
     private struct State {
         var scratch: [[String]] = []
         var monitoring = false
@@ -95,7 +108,7 @@ final class BackupDiskSampler: @unchecked Sendable {
         var intervalStart: UInt64 = 0
         var intervalEnd: UInt64 = 0
         var failedStat: Int32?
-        var schedulingPolicy: SchedulingPolicyEvidence?
+        var schedulingPolicies: [Int: SchedulingPolicyEvidence] = [:]
         var otherUsage = [Bytes](repeating: Bytes(), count: 3)
     }
 
@@ -111,9 +124,9 @@ final class BackupDiskSampler: @unchecked Sendable {
     private let spool: String
     private let otherDirectories: [String]
     private let state = OSAllocatedUnfairLock(initialState: State())
-    private let captureLock = NSLock()
-    private var sampler: Thread?
-    private let finished = DispatchSemaphore(value: 0)
+    private var samplers: [Thread] = []
+    private let finished = DispatchGroup()
+    private let laneStallInjection = OSAllocatedUnfairLock(initialState: LaneStallInjection())
     private let currentPackPayload = OSAllocatedUnfairLock(initialState: 0)
 
     init(databasePath: String, spool: URL) {
@@ -137,6 +150,17 @@ final class BackupDiskSampler: @unchecked Sendable {
         currentPackPayload.withLock { $0 = bytes }
     }
 
+    func injectStressLaneStall(lane: Int, afterSamples: Int, durationNanoseconds: UInt64) {
+        laneStallInjection.withLock { injection in
+            injection = LaneStallInjection(
+                lane: lane,
+                afterSamples: afterSamples,
+                durationNanoseconds: durationNanoseconds,
+                remainingUses: 1
+            )
+        }
+    }
+
     func start() {
         state.withLock { state in
             state.monitoring = true
@@ -154,21 +178,38 @@ final class BackupDiskSampler: @unchecked Sendable {
             numerator: timebase.numer,
             denominator: timebase.denom
         ) ?? 0
-        let firstDeadline = mach_absolute_time() + period
-        let sampler = Thread { [self] in
-            applySchedulingPolicy(
-                timebaseResult: timebaseResult,
-                timebaseNumerator: timebase.numer,
-                timebaseDenominator: timebase.denom,
-                periodMachTicks: period
-            )
-            sampleUntilStopped(firstDeadline: firstDeadline, period: period)
+        let startTime = mach_absolute_time()
+        let secondaryOffset = Self.machTicks(
+            nanoseconds: Self.secondaryLaneOffsetNanoseconds,
+            numerator: timebase.numer,
+            denominator: timebase.denom
+        ) ?? 0
+        samplers = (0..<Self.samplingLaneCount).map { lane in
+            let deadlineOffset = lane == 0 ? period : secondaryOffset
+            let firstDeadline = startTime + deadlineOffset
+            let sampler = Thread { [self] in
+                applySchedulingPolicy(
+                    lane: lane,
+                    deadlineOffsetNanoseconds: lane == 0
+                        ? Self.samplingIntervalNanoseconds : Self.secondaryLaneOffsetNanoseconds,
+                    timebaseResult: timebaseResult,
+                    timebaseNumerator: timebase.numer,
+                    timebaseDenominator: timebase.denom,
+                    periodMachTicks: period
+                )
+                sampleUntilStopped(
+                    lane: lane,
+                    firstDeadline: firstDeadline,
+                    period: period
+                )
+            }
+            sampler.name = "CodeTime V3 disk measurement lane \(lane)"
+            sampler.qualityOfService = .userInteractive
+            sampler.threadPriority = 1
+            finished.enter()
+            return sampler
         }
-        sampler.name = "CodeTime V3 disk measurement"
-        sampler.qualityOfService = .userInteractive
-        sampler.threadPriority = 1
-        self.sampler = sampler
-        sampler.start()
+        samplers.forEach { $0.start() }
     }
 
     private static func machTicks(
@@ -187,12 +228,17 @@ final class BackupDiskSampler: @unchecked Sendable {
     }
 
     private func applySchedulingPolicy(
+        lane: Int,
+        deadlineOffsetNanoseconds: UInt64,
         timebaseResult: Int32,
         timebaseNumerator: UInt32,
         timebaseDenominator: UInt32,
         periodMachTicks: UInt64
     ) {
-        var evidence = SchedulingPolicyEvidence()
+        var evidence = SchedulingPolicyEvidence(
+            lane: lane,
+            deadlineOffsetNanoseconds: deadlineOffsetNanoseconds
+        )
         evidence.timebaseResult = timebaseResult
         evidence.timebaseNumerator = timebaseNumerator
         evidence.timebaseDenominator = timebaseDenominator
@@ -239,7 +285,7 @@ final class BackupDiskSampler: @unchecked Sendable {
         }
 
         let capturedEvidence = evidence
-        state.withLock { $0.schedulingPolicy = capturedEvidence }
+        state.withLock { $0.schedulingPolicies[lane] = capturedEvidence }
     }
 
     private func applyTimeConstraintPolicy(
@@ -283,12 +329,23 @@ final class BackupDiskSampler: @unchecked Sendable {
         }
     }
 
-    private func sampleUntilStopped(firstDeadline: UInt64, period: UInt64) {
-        defer { finished.signal() }
+    private func sampleUntilStopped(lane: Int, firstDeadline: UInt64, period: UInt64) {
+        defer { finished.leave() }
         var deadline = firstDeadline
+        var sampleCount = 0
         while true {
             while mach_absolute_time() < deadline { mach_wait_until(deadline) }
             guard capture() else { return }
+            let currentSampleCount = sampleCount
+            let shouldStall = laneStallInjection.withLock { injection -> UInt64? in
+                guard injection.remainingUses > 0,
+                      injection.lane == lane,
+                      injection.afterSamples == currentSampleCount else { return nil }
+                injection.remainingUses = 0
+                return injection.durationNanoseconds
+            }
+            if let shouldStall { Thread.sleep(forTimeInterval: Double(shouldStall) / 1_000_000_000) }
+            sampleCount += 1
             deadline += period
             let now = mach_absolute_time()
             // Keep the monotonic schedule after a delayed sample, without
@@ -302,7 +359,7 @@ final class BackupDiskSampler: @unchecked Sendable {
         _ = capture(verifyDirectories: true, includingStopped: true)
         state.withLock { $0.intervalEnd = DispatchTime.now().uptimeNanoseconds }
         finished.wait()
-        sampler = nil
+        samplers = []
     }
 
     private func footprint(_ path: String) -> Bytes {
@@ -363,8 +420,6 @@ final class BackupDiskSampler: @unchecked Sendable {
 
     @discardableResult
     private func capture(verifyDirectories: Bool = false, includingStopped: Bool = false) -> Bool {
-        captureLock.lock()
-        defer { captureLock.unlock() }
         let snapshot = state.withLock { $0 }
         guard includingStopped || snapshot.monitoring else { return false }
 
@@ -419,7 +474,7 @@ final class BackupDiskSampler: @unchecked Sendable {
     func report(run: String, packPayloadBytes: Int, spoolPayloadBytes: Int64,
                 emit: (String, [String: Any]) -> Void) {
         let snapshot = state.withLock { $0 }
-        let samples = snapshot.samples
+        let samples = snapshot.samples.sorted { $0.time < $1.time }
         let intervalStart = snapshot.intervalStart
         let intervalEnd = snapshot.intervalEnd
         guard let first = samples.first, let last = samples.last else { return }
@@ -457,7 +512,10 @@ final class BackupDiskSampler: @unchecked Sendable {
             "maxSampleDurationMilliseconds": Double(samples.map(\.duration).max() ?? 0) / million,
             "samplingCoverage": duration == 0 ? 0 : Double(covered) / Double(duration),
             "errno": snapshot.failedStat.map { $0 as Any } ?? NSNull(),
-            "schedulingPolicy": snapshot.schedulingPolicy?.json ?? NSNull(),
+            "samplingLaneCount": Self.samplingLaneCount,
+            "schedulingPolicies": snapshot.schedulingPolicies.keys.sorted().compactMap {
+                snapshot.schedulingPolicies[$0]?.json
+            },
             "resources": resources,
             "volumeGrowthBytes": max(0, first.volumeAvailable - (samples.map(\.volumeAvailable).min() ?? first.volumeAvailable)),
             "packPayloadBytes": packPayloadBytes, "packPayloadEndBytes": last.packPayloadBytes,
