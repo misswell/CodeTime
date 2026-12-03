@@ -142,8 +142,9 @@ final class BackupDiskSampler: @unchecked Sendable {
         autoreleasepool {
             let time = DispatchTime.now().uptimeNanoseconds
             let persistentUsage = persistent.map(footprint)
-            let scanUsage = scratch.first.map { $0.map(footprint) } ?? Array(repeating: Bytes(), count: 4)
-            let registryUsage = scratch.dropFirst().first.map { $0.map(footprint) } ?? Array(repeating: Bytes(), count: 4)
+            let zero = Array(repeating: Bytes(), count: 4)
+            let scanUsage = scratch.isEmpty ? zero : scratch[0].map(footprint)
+            let registryUsage = scratch.count < 2 ? zero : scratch[1].map(footprint)
             if verifyDirectories || samples.count % 10 == 0 {
                 otherUsage = otherDirectories.map { directory($0, recursive: true) }
             }
@@ -158,12 +159,22 @@ final class BackupDiskSampler: @unchecked Sendable {
             }
             // PackBuffer is in memory. Its exact payload high water is carried
             // separately from disk allocation measured at these samples.
-            let resources = persistentUsage + scanUsage + registryUsage + [spoolUsage, Bytes()] + otherUsage + [
-                persistentUsage.reduce(Bytes(), +), (scanUsage + registryUsage).reduce(Bytes(), +),
-            ]
-            samples.append(Sample(time: time, duration: DispatchTime.now().uptimeNanoseconds - time,
-                                  bytes: resources, volumeAvailable: available,
-                                  packPayloadBytes: currentPackPayload.withLock { $0 }))
+            let persistentTotal = persistentUsage.reduce(Bytes()) { $0 + $1 }
+            let scanTotal = scanUsage.reduce(Bytes()) { $0 + $1 }
+            let registryTotal = registryUsage.reduce(Bytes()) { $0 + $1 }
+            var resources = persistentUsage
+            resources.append(contentsOf: scanUsage)
+            resources.append(contentsOf: registryUsage)
+            resources.append(spoolUsage)
+            resources.append(Bytes())
+            resources.append(contentsOf: otherUsage)
+            resources.append(persistentTotal)
+            resources.append(scanTotal + registryTotal)
+            let payload = currentPackPayload.withLock { $0 }
+            let duration = DispatchTime.now().uptimeNanoseconds - time
+            let sample = Sample(time: time, duration: duration, bytes: resources,
+                                volumeAvailable: available, packPayloadBytes: payload)
+            samples.append(sample)
         }
     }
 
@@ -188,9 +199,11 @@ final class BackupDiskSampler: @unchecked Sendable {
         let covered = allGaps.reduce(UInt64(0)) { $0 + min($1, Self.intervalNanoseconds) }
         let p95 = sorted.isEmpty ? 0 : sorted[(sorted.count * 95 + 99) / 100 - 1]
         let million = 1_000_000.0
-        let resources = Dictionary(uniqueKeysWithValues: Self.resources.enumerated().map { index, resource in
-            (resource, ["current": last.bytes[index].json, "peak": peaks[index].json, "end": last.bytes[index].json])
-        })
+        var resources: [String: [String: [String: Int64]]] = [:]
+        for (index, resource) in Self.resources.enumerated() {
+            let final = last.bytes[index].json
+            resources[resource] = ["current": final, "peak": peaks[index].json, "end": final]
+        }
         emit("V3PERF_DISK", [
             "run": run, "nominalIntervalMilliseconds": Self.intervalNanoseconds / 1_000_000,
             "actualSampleCount": samples.count,
