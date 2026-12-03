@@ -79,8 +79,16 @@ final class ServiceV3IntegrationTests: XCTestCase {
         XCTAssertTrue(failedImport.isEmpty)
         try await service.database.exec("DROP TRIGGER fail_file_index;")
 
+        let leaseManager = OperationLeaseManager(path: paths.runtimeLease.path)
+        let heldLease = try leaseManager.acquire(.exclusive, timeout: 30)
+        let released = expectation(description: "competing reconciliation lease released")
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
+            heldLease.release()
+            released.fulfill()
+        }
         let restarted = try CodeTimeService(paths: paths, keychain: keychain)
         _ = try await restarted.bootstrap()
+        await fulfillment(of: [released], timeout: 1)
         let rebuilt = try await restarted.database.fileIndex(projectID: project.id)
         XCTAssertEqual(rebuilt.map(\.path), ["README.md", "readme-link", "src/data.txt"])
         XCTAssertEqual(rebuilt.first { $0.kind == .symlink }?.linkTarget, "README.md")

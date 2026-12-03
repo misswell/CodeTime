@@ -759,7 +759,11 @@ public actor CodeTimeService {
     private func recoverPendingV3Indexes() async -> Bool {
         do {
             guard !(try await database.pendingCommitIndexRecords(after: "", limit: 1)).isEmpty else { return false }
-            let lease = try operationLeases.acquire(.exclusive)
+            // A preceding service instance may already be retrying the same
+            // committed index. Wait for that writer before declaring startup
+            // recovery complete; this path only blocks when a pending row
+            // actually exists.
+            let lease = try operationLeases.acquire(.exclusive, timeout: 30)
             defer { lease.release() }
             let store = try await currentV3Store()
             let key = try keychain.masterKey()
