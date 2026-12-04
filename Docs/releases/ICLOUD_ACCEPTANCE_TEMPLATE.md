@@ -4,7 +4,7 @@
 
 - 发布 tag：TAG_PLACEHOLDER
 - 构建 commit：COMMIT_PLACEHOLDER
-- Candidate Artifact：CodeTime-VERSION-macos-universal.zip
+- Candidate Artifact：Temvra-VERSION-macos-universal.zip
 - Candidate Artifact SHA-256：64HEX_PLACEHOLDER
 - Candidate Workflow Run：RUN_ID_PLACEHOLDER
 - 构建类型：Developer ID Release / 其他（说明）

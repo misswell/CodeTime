@@ -2,7 +2,7 @@
 
 ## 多设备模式
 
-当 `storageRoot/devices/` 目录下存在多于一个设备目录时，CodeTime 进入多设备模式。
+当 `storageRoot/devices/` 目录下存在多于一个设备目录时，Temvra 进入多设备模式。
 
 **多设备模式下自动物理删除被完全禁用。**
 

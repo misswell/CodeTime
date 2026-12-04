@@ -1,6 +1,6 @@
-# CodeTime Cloud Format v3
+# Temvra Cloud Format v3
 
-Cloud Format v3 是 CodeTime 2.0 的云端优先格式：完整历史只存在于 iCloud，本地只保留可重建索引、有界下载缓存和受保护的待上传数据。v2（Kopia 镜像）不被修改，两种格式可以并存。
+Cloud Format v3 是 Temvra 2.0 的云端优先格式：完整历史只存在于 iCloud，本地只保留可重建索引、有界下载缓存和受保护的待上传数据。v2（Kopia 镜像）不被修改，两种格式可以并存。
 
 实现位置：
 

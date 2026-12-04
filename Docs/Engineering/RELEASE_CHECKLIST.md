@@ -59,7 +59,7 @@ Scripts/validate_entitlements.sh path/to/Temvra.app
 
 ```bash
 Scripts/package_release.sh
-Scripts/verify_release.sh dist/CodeTime-<version>.zip
+Scripts/verify_release.sh dist/Temvra-<version>.zip
 ```
 
 - [ ] `notarytool submit --wait` 返回 Accepted。

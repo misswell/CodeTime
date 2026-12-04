@@ -99,7 +99,7 @@ v3 有界内存阶段的代码改动、规模目标与当前阻断见 [任务书
 | R2-23 | 手动发布 TAG 错误 | `.github/workflows/release.yml` | 手动输入 version/prerelease 生成 tag；下游统一使用解析后的 tag | YAML 校验 | PASS（静态） |
 | R2-24 | 伪 iCloud XCTFail 测试 | `SandboxPerformanceRegressionTests.swift`、`Scripts/require_icloud_acceptance.sh` | 改为可执行单机 iCloud 往返；Stable 现使用单 Mac + iCloud Drive 的运行证据门禁 | iCloud 测试默认跳过；门禁静态检查 | PARTIAL（真机未执行） |
 
-## CodeTime 2.0（Cloud Format v3）
+## Temvra 2.0（Cloud Format v3）
 
 | ID | 内容 | 修改文件 | 测试 | 状态 |
 |---|---|---|---|---|
@@ -135,7 +135,7 @@ v3 有界内存阶段的代码改动、规模目标与当前阻断见 [任务书
 | CT-058…CT-116 | 59 | 59 通过 |
 | CT-117…CT-128 | 12 | 12 通过（第七轮） |
 | CT-129…CT-146 | 18 | 18 通过（云端零配置与门禁） |
-| CT-147…CT-167 | 21 | 21 通过（CodeTime 2.0 / v3） |
+| CT-147…CT-167 | 21 | 21 通过（Temvra 2.0 / v3） |
 | CT-168…CT-196 | 29 | 29 通过（可靠性修复与加固） |
 | CT-197…CT-229 | 33 | 33 通过（对象生命周期、GC Barrier、验收证据） |
 | CT-230…CT-233 | 4 | 4 通过（单 Mac 发布门禁） |

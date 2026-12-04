@@ -1,6 +1,6 @@
-# CodeTime Cloud Format v1
+# Temvra Cloud Format v1
 
-CodeTime 不把活动 Kopia 仓库直接放进 iCloud。云端保存的是 **我们自己定义的格式**：
+Temvra 不把活动 Kopia 仓库直接放进 iCloud。云端保存的是 **我们自己定义的格式**：
 不可变内容对象 + 加密版本清单。
 
 ## 1. 目录布局
@@ -166,17 +166,17 @@ staging → uploading → published → verified
 
 ## 8. 灾难恢复流程
 
-1. 在全新 Mac 上安装 CodeTime。
+1. 在全新 Mac 上安装 Temvra。
 2. 设置 → 云端 → 从云端恢复。
 3. 选择 iCloud Drive 中的 `CodeTime` 目录，输入恢复密钥。
-4. CodeTime：
+4. Temvra：
    - 扫描 `devices/*/repositories/*/recovery-info.json`；
    - 解密得到 Kopia 仓库密码；
    - 读取最新一代 `.ctm`；
    - 按清单下载对象、校验 SHA-256、重组仓库到本地；
    - 写入 Keychain（恢复密钥 + 仓库密码）；
    - 用 Kopia 连接重组后的仓库，发现历史项目路径。
-5. 用户把发现的项目路径重新添加到 CodeTime，即可恢复任意快照。
+5. 用户把发现的项目路径重新添加到 Temvra，即可恢复任意快照。
 
 恢复记录会标记为 `crossDeviceRestore`，与本地抽样校验区分。
 

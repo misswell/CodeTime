@@ -22,7 +22,7 @@ CT-045…CT-057、CT-058…CT-116、CT-117…CT-128、CT-129…CT-146、CT-147�
 
 ## 2. 功能边界
 
-### 2.0 CodeTime 2.0 / Cloud Format v3
+### 2.0 Temvra 2.0 / Cloud Format v3
 
 - **单 Mac 真实 iCloud 已验收，双 Mac 与异常账户状态未验收**：v3 对象、包、节点、Manifest、Commit、spool、驱逐、重新下载和独立目录恢复已由 Developer ID 签名包在真实 iCloud 上执行；配额不足、账户切换和两台 Mac 并发同步仍未执行。
 - **双 Mac 未验收**：跨设备命名空间读取由 CT-164 在单机模拟（两个设备目录）；真实两台 Mac 的并发上传与恢复未执行。
@@ -73,7 +73,7 @@ CT-045…CT-057、CT-058…CT-116、CT-117…CT-128、CT-129…CT-146、CT-147�
 
 ### 2.5 恢复
 
-- 恢复面向 CodeTime 云端 Generation，不提供任意版本降级或跨大版本 schema 回退。
+- 恢复面向 Temvra 云端 Generation，不提供任意版本降级或跨大版本 schema 回退。
 - 恢复 staging 需要与目标仓库同卷空间；空间不足会显式失败并保留 staging 以便清理/重试。
 - 未执行真实 iCloud 恢复验收，断点恢复由本地故障注入测试覆盖。
 
