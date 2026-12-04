@@ -1,0 +1,21 @@
+{
+  "app_build": "1",
+  "app_version": "1.0.0",
+  "assertions": {
+    "cache_bytes": 0
+  },
+  "candidate_sha256": "17f14382b0b97cd9df25efc4fd0c25a53ce74a6065b4b203d02a682d49d97d68",
+  "commit": "27797946705d57176dca18cde9ef3dafe93f167f",
+  "device_id": "51F2A405-B47F-40AD-84BC-31D6C13AAE60",
+  "evidence_kind": "real",
+  "host": "apps.corel.com",
+  "measurements": {
+    "before_bytes": 20
+  },
+  "observed_at": "2026-12-04T05:10:06Z",
+  "producer": "codetime-signed-app-icloud-v1",
+  "result": "passed",
+  "run_id": "E0647118-C3FB-4A75-992D-7F4CA8A37DB4",
+  "scenario": "cache_cleared",
+  "runtime_log_sha256": "79ef11da43d2dbb530330da3c1a9b89561d29e2b7ac094ac19aa47bee2b81935"
+}

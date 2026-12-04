@@ -1,0 +1,32 @@
+{
+  "app_build": "1",
+  "app_version": "1.0.0",
+  "assertions": {
+    "checked_files": 3,
+    "expected_files": 3,
+    "sha256_all": true
+  },
+  "candidate_sha256": "17f14382b0b97cd9df25efc4fd0c25a53ce74a6065b4b203d02a682d49d97d68",
+  "commit": "27797946705d57176dca18cde9ef3dafe93f167f",
+  "device_id": "51F2A405-B47F-40AD-84BC-31D6C13AAE60",
+  "evidence_kind": "real",
+  "host": "apps.corel.com",
+  "measurements": {
+    "restored_sha256": {
+      ".hidden": "44299d5a7e80109ed114379506d435468e3855c2ec3f7b3a4ebef55113be9afb",
+      "a.txt": "4c7d8d9154f2cd7b03e01e611e641b2a4f6a7f7961967356236bcd8f5c7674fd",
+      "nested/tool": "8a357bda8a3f8132948cb6aa6b417d1f2ea274858e62ac3624d2c1eb4233dddb"
+    },
+    "source_sha256": {
+      ".hidden": "44299d5a7e80109ed114379506d435468e3855c2ec3f7b3a4ebef55113be9afb",
+      "a.txt": "4c7d8d9154f2cd7b03e01e611e641b2a4f6a7f7961967356236bcd8f5c7674fd",
+      "nested/tool": "8a357bda8a3f8132948cb6aa6b417d1f2ea274858e62ac3624d2c1eb4233dddb"
+    }
+  },
+  "observed_at": "2026-12-04T05:10:08Z",
+  "producer": "codetime-signed-app-icloud-v1",
+  "result": "passed",
+  "run_id": "E0647118-C3FB-4A75-992D-7F4CA8A37DB4",
+  "scenario": "sha256_all_files",
+  "runtime_log_sha256": "79ef11da43d2dbb530330da3c1a9b89561d29e2b7ac094ac19aa47bee2b81935"
+}
