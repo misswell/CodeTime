@@ -4,7 +4,7 @@
 
 | 用途 | 位置 |
 |---|---|
-| 应用数据 | `~/Library/Application Support/CodeTime`（受 App Group 约束时使用容器内路径） |
+| 应用数据 | `~/Library/Application Support/CodeTime`（Release 沙箱内使用容器路径） |
 | SQLite | 应用数据目录下 `database/codetime.sqlite` |
 | 本地 Kopia 仓库 | 应用数据目录下 `repositories/<repositoryID>` |
 | 保护副本 | 应用数据目录下 `recovery/` |
@@ -22,7 +22,6 @@
 - App Sandbox：开启
 - 用户选择文件读写：`com.apple.security.files.user-selected.read-write`
 - iCloud：`CloudDocuments` + `iCloud.com.codetime.app`
-- App Group：`U8U443D7ZL.com.codetime.app`
 - Keychain Access Group：`$(AppIdentifierPrefix)com.codetime.app`
 - Hardened Runtime：开启（`project.yml` Release 配置）
 - Kopia 嵌套二进制：Developer ID 签名，`Resources/Kopia/kopia.entitlements` 继承必要权限
@@ -37,7 +36,7 @@
 
 `Scripts/validate_entitlements.sh` 检查：
 
-- Release entitlements 中 Sandbox、iCloud、App Group、Keychain 键存在；
+- Release entitlements 中 Sandbox、iCloud、Keychain 键存在；
 - Kopia entitlements 包含所需权限；
 - `project.yml` 的 Release Hardened Runtime 与 entitlements 路径；
 - Beta 不声明 iCloud；
@@ -125,7 +124,7 @@ Beta 数据目录与 Release 沙盒容器不同；直接切换会表现为“数
 ## 6. 首次启动与 Agent
 
 - 首次启动创建应用数据目录并初始化数据库（增量迁移到 schema v2）。
-- LaunchAgent 使用同一 App Group 数据库与 Bookmark。
+- LaunchAgent 运行同一 App ID 的沙箱容器，读取同一数据库与 Bookmark。
 - 全局暂停、配置修订、项目 lifecycle 由数据库统一持久化，UI 与 Agent 读取同一状态。
 - Agent 崩溃后任务租约过期可恢复，不会因 PID 复用误判。
 

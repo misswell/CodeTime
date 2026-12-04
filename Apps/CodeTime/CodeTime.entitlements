@@ -18,10 +18,6 @@
     <array>
         <string>iCloud.com.codetime.app</string>
     </array>
-    <key>com.apple.security.application-groups</key>
-    <array>
-        <string>U8U443D7ZL.com.codetime.app</string>
-    </array>
     <key>keychain-access-groups</key>
     <array>
         <string>$(AppIdentifierPrefix)com.codetime.app</string>

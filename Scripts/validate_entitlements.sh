@@ -21,7 +21,6 @@ for key in \
   com.apple.developer.icloud-services \
   com.apple.developer.icloud-container-identifiers \
   com.apple.developer.ubiquity-container-identifiers \
-  com.apple.security.application-groups \
   keychain-access-groups; do
   /usr/libexec/PlistBuddy -c "Print :$key" "$ENT" >/dev/null 2>&1 \
     || fail "Release entitlements missing $key"
@@ -30,9 +29,7 @@ note "Release entitlements contain sandbox, user-selected files, iCloud and keyc
 
 /usr/libexec/PlistBuddy -c "Print :com.apple.developer.icloud-container-identifiers" "$ENT" \
   | grep -q "iCloud.com.codetime.app" || fail "Release iCloud container identifier missing"
-/usr/libexec/PlistBuddy -c "Print :com.apple.security.application-groups" "$ENT" \
-  | grep -q "U8U443D7ZL.com.codetime.app" || fail "Release application group missing"
-note "iCloud container and application group identifiers are pinned"
+note "iCloud container identifiers are pinned"
 
 /usr/libexec/PlistBuddy -c "Print :com.apple.security.app-sandbox" "$KOPIA_ENT" >/dev/null 2>&1 \
   || fail "Kopia entitlements must enable App Sandbox inheritance"
@@ -78,7 +75,6 @@ if [ -n "$APP" ]; then
     com.apple.developer.icloud-services \
     com.apple.developer.icloud-container-identifiers \
     com.apple.developer.ubiquity-container-identifiers \
-    com.apple.security.application-groups \
     keychain-access-groups; do
     /usr/libexec/PlistBuddy -c "Print :$key" "$PLIST" >/dev/null 2>&1 \
       || fail "signed app is missing $key"
@@ -93,11 +89,8 @@ if [ -n "$APP" ]; then
       | grep -q "iCloud.com.codetime.app" \
       || fail "signed app $key does not contain iCloud.com.codetime.app"
   done
-  /usr/libexec/PlistBuddy -c "Print :com.apple.security.application-groups" "$PLIST" \
-    | grep -q "U8U443D7ZL.com.codetime.app" \
-    || fail "signed app application-groups does not contain U8U443D7ZL.com.codetime.app"
   rm -f "$PLIST"
-  note "signed app embeds sandbox, iCloud container, app group and keychain entitlements"
+  note "signed app embeds sandbox, iCloud container and keychain entitlements"
 
   # CT-137: an embedded Developer ID profile must authorize the same container.
   PROFILE="$APP/Contents/embedded.provisionprofile"
@@ -107,10 +100,7 @@ if [ -n "$APP" ]; then
     printf '%s' "$DECODED" | plutil -extract Entitlements xml1 -o - - 2>/dev/null \
       | grep -q "iCloud.com.codetime.app" \
       || fail "provisioning profile does not authorize iCloud.com.codetime.app"
-    printf '%s' "$DECODED" | plutil -extract Entitlements xml1 -o - - 2>/dev/null \
-      | grep -q "U8U443D7ZL.com.codetime.app" \
-      || fail "provisioning profile does not authorize the app group"
-    note "embedded provisioning profile authorizes the iCloud container and app group"
+    note "embedded provisioning profile authorizes the iCloud container"
   else
     note "no embedded provisioning profile (ad-hoc build)"
   fi

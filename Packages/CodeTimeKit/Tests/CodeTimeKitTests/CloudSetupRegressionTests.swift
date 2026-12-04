@@ -408,8 +408,8 @@ final class CloudSetupRegressionTests: XCTestCase {
         XCTAssertTrue(script.contains("codesign -d --entitlements :-"))
         XCTAssertTrue(script.contains("iCloud.com.codetime.app"))
         XCTAssertTrue(script.contains("embedded.provisionprofile"))
-        XCTAssertTrue(script.contains("application-groups"))
         XCTAssertTrue(script.contains("keychain-access-groups"))
+        XCTAssertFalse(script.contains("application-groups"))
 
         // And the release workflow must run it on the packaged artifact.
         let workflow = try String(
@@ -417,6 +417,8 @@ final class CloudSetupRegressionTests: XCTestCase {
             encoding: .utf8
         )
         XCTAssertTrue(workflow.contains("verify_release.sh") || workflow.contains("validate_entitlements.sh"))
+        XCTAssertTrue(workflow.contains("APPLE_API_KEY_BASE64"))
+        XCTAssertTrue(workflow.contains("APPLE_API_ISSUER"))
     }
 
     // MARK: - CT-138 stress test stays out of the regular gate

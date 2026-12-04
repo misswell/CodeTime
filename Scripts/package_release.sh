@@ -13,25 +13,66 @@ fi
 
 : "${DEVELOPMENT_TEAM:?请设置 DEVELOPMENT_TEAM}"
 
-# Notarization credential, following the AgentSpace convention: a notarytool
-# keychain profile is verified live before use; APPLE_ID/NOTARY_PASSWORD env is
-# the explicit fallback. A profile *name* alone proves nothing.
+# Resolve the first live notarization credential. A profile name alone is not
+# evidence of availability.
+NOTARY_MODE=""
 NOTARY_ARGS=()
+NOTARY_KEY_TMP=""
 NOTARY_PROFILE="${NOTARY_PROFILE:-codetime-notary}"
+
+cleanup_notary_key() {
+  if [ -n "$NOTARY_KEY_TMP" ]; then
+    rm -f "$NOTARY_KEY_TMP"
+    NOTARY_KEY_TMP=""
+  fi
+}
+trap cleanup_notary_key EXIT
+
 if xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null 2>&1; then
   echo "notarization credential: keychain profile '$NOTARY_PROFILE' (live)"
+  NOTARY_MODE="profile"
   NOTARY_ARGS=(--keychain-profile "$NOTARY_PROFILE")
-elif [ -n "${APPLE_ID:-}" ] && [ -n "${NOTARY_PASSWORD:-}" ]; then
-  echo "notarization credential: APPLE_ID/NOTARY_PASSWORD env"
-  NOTARY_ARGS=(--apple-id "$APPLE_ID" --password "$NOTARY_PASSWORD")
 else
-  echo "未找到可用的公证凭据。任选其一配置：" >&2
-  echo "  xcrun notarytool store-credentials $NOTARY_PROFILE --apple-id <apple-id> --team-id $DEVELOPMENT_TEAM" >&2
-  echo "  或导出 APPLE_ID / NOTARY_PASSWORD 环境变量" >&2
-  exit 1
+  NOTARY_KEY_PATH="${APPLE_API_KEY_PATH:-}"
+  if [ -n "${APPLE_API_KEY_BASE64:-}" ] && [ -n "${APPLE_API_KEY_ID:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ]; then
+    NOTARY_KEY_TMP="$(mktemp "${TMPDIR:-/tmp}/codetime-notary-key.XXXXXX")"
+    chmod 600 "$NOTARY_KEY_TMP"
+    printf '%s' "$APPLE_API_KEY_BASE64" | base64 -D > "$NOTARY_KEY_TMP"
+    NOTARY_KEY_PATH="$NOTARY_KEY_TMP"
+  fi
+  if [ -n "$NOTARY_KEY_PATH" ] && [ -n "${APPLE_API_KEY_ID:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ]; then
+    [ -f "$NOTARY_KEY_PATH" ] || { echo "APPLE_API_KEY_PATH does not exist" >&2; exit 1; }
+    echo "notarization credential: App Store Connect API key"
+    NOTARY_MODE="api-key"
+    NOTARY_ARGS=(--key "$NOTARY_KEY_PATH" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER")
+  elif [ -n "${APPLE_ID:-}" ] && [ -n "${NOTARY_PASSWORD:-}" ]; then
+    echo "notarization credential: APPLE_ID/NOTARY_PASSWORD env"
+    NOTARY_MODE="apple-id"
+    NOTARY_ARGS=(--apple-id "$APPLE_ID" --password "$NOTARY_PASSWORD")
+  elif command -v asc >/dev/null 2>&1 && asc notarization list --limit 1 >/dev/null 2>&1; then
+    echo "notarization credential: authenticated asc"
+    NOTARY_MODE="asc"
+  else
+    echo "未找到可用的公证凭据。任选其一配置：" >&2
+    echo "  xcrun notarytool store-credentials $NOTARY_PROFILE --apple-id <apple-id> --team-id $DEVELOPMENT_TEAM" >&2
+    echo "  或导出 APPLE_API_KEY_PATH / APPLE_API_KEY_ID / APPLE_API_ISSUER" >&2
+    echo "  或导出 APPLE_ID / NOTARY_PASSWORD 环境变量" >&2
+    exit 1
+  fi
 fi
 [ -n "${TEAM_ID:-}" ] && DEVELOPMENT_TEAM="$TEAM_ID"
-NOTARY_ARGS+=(--team-id "$DEVELOPMENT_TEAM")
+if [ "$NOTARY_MODE" != "asc" ]; then
+  NOTARY_ARGS+=(--team-id "$DEVELOPMENT_TEAM")
+fi
+
+submit_notarization() {
+  local file="$1"
+  if [ "$NOTARY_MODE" = "asc" ]; then
+    asc notarization submit --file "$file" --wait
+  else
+    xcrun notarytool submit "$file" "${NOTARY_ARGS[@]}" --wait
+  fi
+}
 
 if ! security find-identity -v -p codesigning | grep -q "Developer ID Application"; then
   echo "未找到 Developer ID Application 证书，stable 发布终止。" >&2
@@ -92,7 +133,7 @@ ZIP="$DIST/$NAME.zip"
 ditto -c -k --keepParent "$APP" "$ZIP"
 
 echo "提交公证…"
-xcrun notarytool submit "$ZIP" "${NOTARY_ARGS[@]}" --wait
+submit_notarization "$ZIP"
 
 # Staple the app first, then rebuild the DMG from the stapled app so the copy a
 # user drags out of the DMG carries its own ticket (AgentSpace pattern).
@@ -107,7 +148,7 @@ DMG="$DIST/$NAME.dmg"
 hdiutil create -quiet -volname "CodeTime ${VERSION}" \
   -srcfolder "$APP" -ov -format UDZO "$DMG"
 hdiutil verify -quiet "$DMG"
-xcrun notarytool submit "$DMG" "${NOTARY_ARGS[@]}" --wait
+submit_notarization "$DMG"
 xcrun stapler staple "$DMG"
 xcrun stapler validate "$DMG"
 

@@ -37,7 +37,7 @@ Scripts/validate_entitlements.sh
 Scripts/validate_entitlements.sh path/to/CodeTime.app
 ```
 
-- [ ] Release entitlements 含 iCloud 容器、App Group、Keychain Access Group、用户选择文件读写。
+- [ ] Release entitlements 含 iCloud 容器、Keychain Access Group、用户选择文件读写。
 - [ ] Beta 不声明 iCloud。
 - [ ] Kopia entitlements 与嵌套签名有效。
 - [ ] `codesign --verify --deep --strict` 通过。
@@ -47,11 +47,13 @@ Scripts/validate_entitlements.sh path/to/CodeTime.app
 
 ## 4. 公证与 Stapling（stable）
 
-必需环境变量：
+公证凭据任选一种：
 
-- `DEVELOPMENT_TEAM`
-- `APPLE_ID`
-- `NOTARY_PASSWORD`（app-specific password）
+- App Store Connect API Key：`APPLE_API_KEY_PATH`（或 `APPLE_API_KEY_BASE64`）+ `APPLE_API_KEY_ID` + `APPLE_API_ISSUER`
+- Apple ID：`APPLE_ID` + `NOTARY_PASSWORD`（app-specific password）
+- 本机已实测的 `notarytool` profile：`NOTARY_PROFILE`，默认 `codetime-notary`
+
+签名还需要 `DEVELOPMENT_TEAM`。
 
 流程：
 

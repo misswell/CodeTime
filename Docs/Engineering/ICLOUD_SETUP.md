@@ -80,10 +80,10 @@ requiresUserAction（账户/权限/凭据/配置）
 
 1. **自动（需先同意协议）**：`Scripts/setup_apple_provisioning.sh`
    - 校验 asc/gh 认证 → 查找 Bundle ID 与 Developer ID 证书 → 创建/复用描述文件 →
-     下载并用 `security cms -D` 校验其中含 `iCloud.com.codetime.app`、App Group 与 Bundle ID →
+     下载并用 `security cms -D` 校验其中含 `iCloud.com.codetime.app` 与 Bundle ID →
      base64 写入 secret `APPLE_PROVISIONING_PROFILE`。任何一步失败都会给出下一步操作。
 2. **手动**：developer.apple.com → Profiles → + → Developer ID → Mac App，
-   App ID `com.codetime.app`，勾选 iCloud 容器与 App Group，下载后
+   App ID `com.codetime.app`，勾选 iCloud 容器，下载后
    `base64 -i <file> | gh secret set APPLE_PROVISIONING_PROFILE --repo misswell/CodeTime`。
 
 ### 5.2 iCloud 验收构建（CT-140）
@@ -114,8 +114,8 @@ CI 侧可在手动触发 Release workflow 时勾选 `icloud_beta`（同样要求
 
 `Scripts/validate_entitlements.sh <signed.app>` 现在验证**签名产物**：
 
-- `codesign -d --entitlements :-` 中含 sandbox、iCloud services、容器 `iCloud.com.codetime.app`、ubiquity 容器、App Group、keychain group；
-- 嵌入的 `embedded.provisionprofile` 授权同一容器与 App Group；
+- `codesign -d --entitlements :-` 中含 sandbox、iCloud services、容器 `iCloud.com.codetime.app`、ubiquity 容器与 keychain group；
+- 嵌入的 `embedded.provisionprofile` 授权同一 iCloud 容器；
 - Beta entitlements 仍不得声明 iCloud（避免无签名构建看起来“支持同步”）。
 
 
@@ -160,7 +160,7 @@ Scripts/doctor.sh --json   # 结构化结果（ready / blocked / checks[]）
 ```
 
 它只读取本机状态，不修改任何东西：Developer ID 证书、App Store Connect 协议状态（PLA）、
-本机是否安装了含 iCloud 容器与 App Group 的描述文件、仓库 secrets 是否齐全（只读名称）、
+本机是否安装了含 iCloud 容器的描述文件、仓库 secrets 是否齐全（只读名称）、
 iCloud Drive 是否可用（`~/Library/Mobile Documents/com~apple~CloudDocs` 存在即视为已登录且已开启）、
 屏幕是否锁定（锁定会阻塞 Keychain 授权框）。
 

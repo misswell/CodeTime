@@ -21,6 +21,61 @@ fi
 DIST="$ROOT/dist"
 STAGE="$DIST/CodeTime-beta"
 NAME="CodeTime-${VERSION}-${PRERELEASE_ID}-macos-universal"
+NOTARY_MODE=""
+NOTARY_ARGS=()
+NOTARY_KEY_TMP=""
+
+cleanup_notary_key() {
+  if [ -n "$NOTARY_KEY_TMP" ]; then
+    rm -f "$NOTARY_KEY_TMP"
+    NOTARY_KEY_TMP=""
+  fi
+}
+trap cleanup_notary_key EXIT
+
+configure_notarization() {
+  NOTARY_ARGS=()
+  NOTARY_PROFILE="${NOTARY_PROFILE:-codetime-notary}"
+  if xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null 2>&1; then
+    NOTARY_MODE="profile"
+    NOTARY_ARGS=(--keychain-profile "$NOTARY_PROFILE")
+    return
+  fi
+
+  local key_path="${APPLE_API_KEY_PATH:-}"
+  if [ -n "${APPLE_API_KEY_BASE64:-}" ] && [ -n "${APPLE_API_KEY_ID:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ]; then
+    NOTARY_KEY_TMP="$(mktemp "${TMPDIR:-/tmp}/codetime-notary-key.XXXXXX")"
+    chmod 600 "$NOTARY_KEY_TMP"
+    printf '%s' "$APPLE_API_KEY_BASE64" | base64 -D > "$NOTARY_KEY_TMP"
+    key_path="$NOTARY_KEY_TMP"
+  fi
+  if [ -n "$key_path" ] && [ -n "${APPLE_API_KEY_ID:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ]; then
+    [ -f "$key_path" ] || { echo "APPLE_API_KEY_PATH does not exist" >&2; exit 1; }
+    NOTARY_MODE="api-key"
+    NOTARY_ARGS=(--key "$key_path" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER")
+    return
+  fi
+
+  if [ -n "${APPLE_ID:-}" ] && [ -n "${NOTARY_PASSWORD:-}" ]; then
+    NOTARY_MODE="apple-id"
+    NOTARY_ARGS=(--apple-id "$APPLE_ID" --password "$NOTARY_PASSWORD")
+    return
+  fi
+
+  if command -v asc >/dev/null 2>&1 && asc notarization list --limit 1 >/dev/null 2>&1; then
+    NOTARY_MODE="asc"
+  fi
+}
+
+submit_notarization() {
+  local file="$1"
+  if [ "$NOTARY_MODE" = "asc" ]; then
+    asc notarization submit --file "$file" --wait
+  else
+    xcrun notarytool submit "$file" "${NOTARY_ARGS[@]}" \
+      --team-id "${DEVELOPMENT_TEAM:-U8U443D7ZL}" --wait
+  fi
+}
 
 if [ ! -x "$ROOT/Resources/Kopia/kopia" ]; then
   "$ROOT/Scripts/fetch_kopia.sh"
@@ -173,28 +228,24 @@ else
 fi
 rmdir "$MOUNT_CHECK" 2>/dev/null || true
 
-# Notarize + staple when Developer ID signed; notarytool credential must be
-# configured (keychain profile codetime-notary or APPLE_ID/NOTARY_PASSWORD).
+# Notarize + staple when Developer ID signed. Use the first live credential:
+# a keychain profile, an App Store Connect API key, Apple ID/password, or the
+# locally authenticated asc credential.
 if [ -n "$DEVID" ]; then
   # Do not include notary credentials in diagnostic traces.
   { set +x; } 2>/dev/null
-  NOTARY_ARGS=()
-  NOTARY_PROFILE="${NOTARY_PROFILE:-codetime-notary}"
-  if xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null 2>&1; then
-    NOTARY_ARGS=(--keychain-profile "$NOTARY_PROFILE")
-  elif [ -n "${APPLE_ID:-}" ] && [ -n "${NOTARY_PASSWORD:-}" ]; then
-    NOTARY_ARGS=(--apple-id "$APPLE_ID" --password "$NOTARY_PASSWORD")
-  else
+  configure_notarization
+  if [ -z "$NOTARY_MODE" ]; then
     if [ "${CODETIME_REQUIRE_NOTARIZATION:-0}" = "1" ]; then
       echo "Beta 候选缺少公证凭据，无法生成候选安装包" >&2
       exit 1
     fi
     echo "未找到公证凭据，跳过公证（产物为 Developer ID 签名但未公证）" >&2
   fi
-  if [ ${#NOTARY_ARGS[@]} -gt 0 ]; then
+  if [ -n "$NOTARY_MODE" ]; then
+    echo "==> notarization credential: $NOTARY_MODE"
     echo "==> notarizing app"
-    NOTARY_TEAM="${DEVELOPMENT_TEAM:-U8U443D7ZL}"
-    xcrun notarytool submit "$DIST/$NAME.zip" "${NOTARY_ARGS[@]}" --team-id "$NOTARY_TEAM" --wait
+    submit_notarization "$DIST/$NAME.zip"
     xcrun stapler staple "$STAGE/CodeTime.app"
     xcrun stapler validate "$STAGE/CodeTime.app"
     create_beta_zip
@@ -204,7 +255,7 @@ if [ -n "$DEVID" ]; then
     hdiutil verify -quiet "$DIST/$NAME.dmg"
     codesign --force --sign "$DEVID" --timestamp "$DIST/$NAME.dmg"
     codesign --verify --strict "$DIST/$NAME.dmg"
-    xcrun notarytool submit "$DIST/$NAME.dmg" "${NOTARY_ARGS[@]}" --team-id "$NOTARY_TEAM" --wait
+    submit_notarization "$DIST/$NAME.dmg"
     xcrun stapler staple "$DIST/$NAME.dmg"
     xcrun stapler validate "$DIST/$NAME.dmg"
     echo "  ok  app 与 DMG 均已公证并 staple"

@@ -30,7 +30,6 @@ NAME="CodeTime Developer ID"
 # been renamed between portal generations (MAC_APP_DIRECT / DEVELOPER_ID_APPLICATION).
 PROFILE_TYPE="MAC_APP_DIRECT"
 CONTAINER="iCloud.com.codetime.app"
-APP_GROUP="U8U443D7ZL.com.codetime.app"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -60,7 +59,7 @@ if ! asc bundle-ids list >/dev/null 2>&1; then
 fi
 
 step "查找 Bundle ID $BUNDLE"
-BUNDLE_ID="$(asc bundle-ids list --output json 2>/dev/null \
+BUNDLE_ID="$(asc bundle-ids list --paginate --output json 2>/dev/null \
   | python3 -c "
 import json,sys
 data=json.load(sys.stdin)
@@ -70,7 +69,7 @@ for item in items:
     if attrs.get('identifier')=='$BUNDLE':
         print(item.get('id','')); break
 ")"
-[ -n "$BUNDLE_ID" ] || fail "App Store Connect 中没有 $BUNDLE（先在 portal 创建 App ID 并开启 iCloud）"
+[ -n "$BUNDLE_ID" ] || fail "App Store Connect 中没有 ${BUNDLE}（先在 portal 创建 App ID 并开启 iCloud）"
 echo "    bundle id: $BUNDLE_ID"
 
 step "查找 Developer ID Application 证书"
@@ -91,27 +90,44 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 PROFILE_PATH="$TMP/codetime.provisionprofile"
 
-step "创建描述文件（类型 $PROFILE_TYPE）"
-if asc profiles create \
+step "查找同名描述文件"
+PROFILE_ID="$(asc profiles list --name "$NAME" --profile-type "$PROFILE_TYPE" \
+  --profile-state ACTIVE --paginate --output json 2>/dev/null \
+  | python3 -c "
+import json,sys
+data=json.load(sys.stdin)
+items=data.get('data', data if isinstance(data,list) else [])
+for item in items:
+    attrs=item.get('attributes',{})
+    if attrs.get('name')=='$NAME' and attrs.get('profileType')=='$PROFILE_TYPE' \
+            and attrs.get('profileState')=='ACTIVE':
+        print(item.get('id','')); break
+" || true)"
+
+if [ -n "$PROFILE_ID" ]; then
+  echo "    复用 profile id: $PROFILE_ID"
+else
+  step "创建描述文件（类型 ${PROFILE_TYPE}）"
+  if asc profiles create \
      --name "$NAME" \
      --profile-type "$PROFILE_TYPE" \
      --bundle "$BUNDLE_ID" \
      --certificate "$CERT_ID" \
      --output json > "$TMP/create.json" 2>"$TMP/create.err"; then
-  PROFILE_ID="$(python3 -c "
+    PROFILE_ID="$(python3 -c "
 import json
 data=json.load(open('$TMP/create.json'))
 item=data.get('data', data)
 print(item.get('id','') if isinstance(item,dict) else '')
 ")"
-  [ -n "$PROFILE_ID" ] || fail "创建成功但未返回描述文件 ID"
-  echo "    profile id: $PROFILE_ID"
-else
-  # Reuse an existing profile with the same name instead of failing outright.
-  echo "    创建失败，尝试复用同名描述文件…" >&2
-  sed 's/^/    /' "$TMP/create.err" >&2 || true
-  PROFILE_ID="$(asc profiles list --output json 2>/dev/null \
-    | python3 -c "
+    [ -n "$PROFILE_ID" ] || fail "创建成功但未返回描述文件 ID"
+    echo "    profile id: $PROFILE_ID"
+  else
+    # Reuse an existing profile with the same name instead of failing outright.
+    echo "    创建失败，尝试复用同名描述文件…" >&2
+    sed 's/^/    /' "$TMP/create.err" >&2 || true
+    PROFILE_ID="$(asc profiles list --name "$NAME" --paginate --output json 2>/dev/null \
+      | python3 -c "
 import json,sys
 data=json.load(sys.stdin)
 items=data.get('data', data if isinstance(data,list) else [])
@@ -119,32 +135,31 @@ for item in items:
     if item.get('attributes',{}).get('name')=='$NAME':
         print(item.get('id','')); break
 ")"
-  [ -n "$PROFILE_ID" ] || fail "既无法创建也无法复用描述文件（若提示 PLA，请先同意开发者协议）"
-  echo "    复用 profile id: $PROFILE_ID"
+    [ -n "$PROFILE_ID" ] || fail "既无法创建也无法复用描述文件（若提示 PLA，请先同意开发者协议）"
+    echo "    复用 profile id: $PROFILE_ID"
+  fi
 fi
 
 step "下载描述文件"
 asc profiles download --id "$PROFILE_ID" --output "$PROFILE_PATH" >/dev/null 2>&1 \
-  || fail "下载描述文件失败（id $PROFILE_ID）"
+  || fail "下载描述文件失败（id ${PROFILE_ID}）"
 
-step "校验描述文件包含 iCloud 容器与 App Group"
+step "校验描述文件包含 iCloud 容器"
 DECODED="$(security cms -D -i "$PROFILE_PATH" 2>/dev/null)" || fail "描述文件无法解码"
 printf '%s' "$DECODED" | grep -q "$CONTAINER" \
-  || fail "描述文件未包含 $CONTAINER（先在 App ID 上启用 iCloud 并勾选该容器，再重建描述文件）"
-printf '%s' "$DECODED" | grep -q "$APP_GROUP" \
-  || fail "描述文件未包含 App Group $APP_GROUP"
+  || fail "描述文件未包含 ${CONTAINER}（先在 App ID 上启用 iCloud 并勾选该容器，再重建描述文件）"
 printf '%s' "$DECODED" | grep -q "$BUNDLE" \
-  || fail "描述文件与 $BUNDLE 不匹配"
+  || fail "描述文件与 ${BUNDLE} 不匹配"
 PROFILE_NAME="$(printf '%s' "$DECODED" | plutil -extract Name raw - 2>/dev/null || echo "$NAME")"
 echo "    描述文件名称: $PROFILE_NAME"
 
-step "写入 GitHub secret APPLE_PROVISIONING_PROFILE（$REPO）"
+step "写入 GitHub secret APPLE_PROVISIONING_PROFILE（${REPO}）"
 base64 -i "$PROFILE_PATH" | gh secret set APPLE_PROVISIONING_PROFILE --repo "$REPO" \
   || fail "写入 secret 失败（gh 权限？）"
 
 echo
-echo "完成：APPLE_PROVISIONING_PROFILE 已配置（描述文件 $PROFILE_NAME）。"
+echo "完成：APPLE_PROVISIONING_PROFILE 已配置（描述文件 ${PROFILE_NAME}）。"
 echo "下一步："
-echo "  1) 确认 APPLE_APP_SPECIFIC_PASSWORD 已在仓库 Secrets 中填写（公证用，只有账号持有人能提供）"
+echo "  1) 配置一种公证凭据：APPLE_API_KEY_BASE64/ID/ISSUER，或 APPLE_ID + APPLE_APP_SPECIFIC_PASSWORD"
 echo "  2) 本地验收：Scripts/package_release.sh（需 TAG/DEVELOPMENT_TEAM 与描述文件已安装）"
 echo "  3) 双 Mac 验收：打 beta tag 或手动触发 Release workflow，安装签名包后在两台 Mac 上完成上传/发现/恢复"

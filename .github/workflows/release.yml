@@ -218,11 +218,38 @@ jobs:
             "$HOME/Library/MobileDevice/Provisioning Profiles/$UUID.mobileprovision"
           echo "PROVISIONING_PROFILE_SPECIFIER=$NAME" >> "$GITHUB_ENV"
           rm -f "$RUNNER_TEMP/codetime.provisionprofile"
+      - name: Require a complete notarization credential
+        env:
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          NOTARY_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD || secrets.NOTARY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          API_COUNT=0
+          [ -n "${APPLE_API_KEY_BASE64:-}" ] && API_COUNT=$((API_COUNT + 1))
+          [ -n "${APPLE_API_KEY_ID:-}" ] && API_COUNT=$((API_COUNT + 1))
+          [ -n "${APPLE_API_ISSUER:-}" ] && API_COUNT=$((API_COUNT + 1))
+          if [ "$API_COUNT" -eq 3 ]; then
+            echo "notarization credential: App Store Connect API key"
+            exit 0
+          fi
+          if [ "$API_COUNT" -ne 0 ]; then
+            echo "APPLE_API_KEY_BASE64/ID/ISSUER 必须三项同时配置（当前 $API_COUNT/3）" >&2
+            exit 1
+          fi
+          : "${APPLE_ID:?beta requires APPLE_API_KEY_BASE64/ID/ISSUER or APPLE_ID}"
+          : "${NOTARY_PASSWORD:?beta requires a notarization credential}"
+          echo "notarization credential: APPLE_ID/app-specific password"
       - name: Package pre-release
         env:
           TAG: ${{ needs.classify.outputs.tag }}
           CODETIME_REQUIRE_NOTARIZATION: ${{ needs.classify.outputs.channel == 'beta' && '1' || '0' }}
           CODETIME_BETA_ICLOUD: ${{ (needs.classify.outputs.channel == 'beta' || inputs.icloud_beta) && '1' || '0' }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           NOTARY_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD || secrets.NOTARY_PASSWORD }}
           DEVELOPMENT_TEAM: ${{ secrets.APPLE_TEAM_ID || secrets.DEVELOPMENT_TEAM }}
@@ -302,6 +329,9 @@ jobs:
           CERT_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
           CERT_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           DEVELOPMENT_TEAM: ${{ secrets.APPLE_TEAM_ID || secrets.DEVELOPMENT_TEAM }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           NOTARY_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD || secrets.NOTARY_PASSWORD }}
         run: |
@@ -309,8 +339,19 @@ jobs:
           : "${CERT_P12:?stable release requires APPLE_CERTIFICATE_P12 secret}"
           : "${CERT_PASSWORD:?stable release requires APPLE_CERTIFICATE_PASSWORD secret}"
           : "${DEVELOPMENT_TEAM:?stable release requires APPLE_TEAM_ID secret}"
-          : "${APPLE_ID:?stable release requires APPLE_ID secret}"
-          : "${NOTARY_PASSWORD:?stable release requires APPLE_APP_SPECIFIC_PASSWORD secret}"
+          API_COUNT=0
+          [ -n "${APPLE_API_KEY_BASE64:-}" ] && API_COUNT=$((API_COUNT + 1))
+          [ -n "${APPLE_API_KEY_ID:-}" ] && API_COUNT=$((API_COUNT + 1))
+          [ -n "${APPLE_API_ISSUER:-}" ] && API_COUNT=$((API_COUNT + 1))
+          if [ "$API_COUNT" -eq 3 ]; then
+            exit 0
+          fi
+          if [ "$API_COUNT" -ne 0 ]; then
+            echo "APPLE_API_KEY_BASE64/ID/ISSUER 必须三项同时配置（当前 $API_COUNT/3）" >&2
+            exit 1
+          fi
+          : "${APPLE_ID:?stable release requires an API key or APPLE_ID secret}"
+          : "${NOTARY_PASSWORD:?stable release requires an API key or app-specific password}"
       - name: Import Developer ID certificate
         env:
           CERT_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12 }}
@@ -347,7 +388,7 @@ jobs:
           # archive step cannot succeed, so fail here with an actionable message.
           if [ -z "${PROFILE_BASE64:-}" ]; then
             echo "缺少 APPLE_PROVISIONING_PROFILE secret：Developer ID + iCloud 必须有描述文件。" >&2
-            echo "在 developer.apple.com 创建 Developer ID 描述文件（含 iCloud 容器与 App Group），" >&2
+            echo "在 developer.apple.com 创建 Developer ID 描述文件（含 iCloud 容器），" >&2
             echo "下载后 base64 编码写入该 secret。" >&2
             exit 1
           fi
@@ -364,6 +405,9 @@ jobs:
       - name: Package, notarize and staple
         env:
           DEVELOPMENT_TEAM: ${{ secrets.APPLE_TEAM_ID || secrets.DEVELOPMENT_TEAM }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           NOTARY_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD || secrets.NOTARY_PASSWORD }}
           TAG: ${{ needs.classify.outputs.tag }}

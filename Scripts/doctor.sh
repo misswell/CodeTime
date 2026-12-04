@@ -17,7 +17,6 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REPO="misswell/CodeTime"
 BUNDLE="com.codetime.app"
 CONTAINER="iCloud.com.codetime.app"
-APP_GROUP="U8U443D7ZL.com.codetime.app"
 
 CHECKS=()   # "status|id|detail|next"
 add() { CHECKS+=("$1|$2|$3|$4"); }
@@ -57,7 +56,6 @@ if [ -d "$PROFILE_DIR" ]; then
     [ -n "$DECODED" ] || continue
     printf '%s' "$DECODED" | grep -q "$BUNDLE" || continue
     printf '%s' "$DECODED" | grep -q "$CONTAINER" || continue
-    printf '%s' "$DECODED" | grep -q "$APP_GROUP" || continue
     PROFILE_NAME="$(printf '%s' "$DECODED" | plutil -extract Name raw - 2>/dev/null || echo "?")"
     PROFILE_OK=1
     break
@@ -66,7 +64,7 @@ fi
 if [ "$PROFILE_OK" = "1" ]; then
   add PASS profile "本机已安装含 iCloud 的描述文件：${PROFILE_NAME:-?}" ""
 else
-  add BLOCKED profile "本机没有 $BUNDLE 的 Developer ID 描述文件（含 $CONTAINER 与 App Group）" \
+  add BLOCKED profile "本机没有 $BUNDLE 的 Developer ID 描述文件（含 $CONTAINER）" \
     "同意协议后运行 Scripts/setup_apple_provisioning.sh，并把描述文件安装到本机"
 fi
 
@@ -75,14 +73,36 @@ if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
   SECRETS="$(gh secret list --repo "$REPO" 2>/dev/null | cut -f1 | tr '\n' ' ')"
   MISSING=""
   for name in APPLE_CERTIFICATE_P12 APPLE_CERTIFICATE_PASSWORD APPLE_DEVELOPER_ID \
-              APPLE_TEAM_ID APPLE_ID APPLE_PROVISIONING_PROFILE APPLE_APP_SPECIFIC_PASSWORD; do
+              APPLE_PROVISIONING_PROFILE; do
     printf '%s' " $SECRETS " | grep -q " $name " || MISSING="$MISSING $name"
   done
-  if [ -z "$MISSING" ]; then
-    add PASS secrets "仓库 secrets 齐全" ""
+  if ! printf '%s' "$SECRETS" | grep -Eq '(^| )(APPLE_TEAM_ID|DEVELOPMENT_TEAM)( |$)'; then
+    MISSING="$MISSING APPLE_TEAM_ID|DEVELOPMENT_TEAM"
+  fi
+
+  API_KEY_COUNT=0
+  for name in APPLE_API_KEY_BASE64 APPLE_API_KEY_ID APPLE_API_ISSUER; do
+    printf '%s' " $SECRETS " | grep -q " $name " && API_KEY_COUNT=$((API_KEY_COUNT + 1))
+  done
+  APPLE_ID_COUNT=0
+  for name in APPLE_ID APPLE_APP_SPECIFIC_PASSWORD; do
+    printf '%s' " $SECRETS " | grep -q " $name " && APPLE_ID_COUNT=$((APPLE_ID_COUNT + 1))
+  done
+
+  if [ -n "$MISSING" ]; then
+    add BLOCKED secrets "缺少签名/profile secret：$MISSING" \
+      "运行 Scripts/setup_apple_provisioning.sh 补齐 profile；证书相关 secret 见发布文档"
+  elif [ "$API_KEY_COUNT" -eq 3 ] || [ "$APPLE_ID_COUNT" -eq 2 ]; then
+    add PASS secrets "签名、profile 与一种公证凭据 secret 齐全" ""
+  elif [ "$API_KEY_COUNT" -ne 0 ]; then
+    add BLOCKED secrets "APPLE_API_KEY_BASE64/ID/ISSUER 必须三项同时配置（当前 $API_KEY_COUNT/3）" \
+      "补齐 API Key 三项，或改用 APPLE_ID + APPLE_APP_SPECIFIC_PASSWORD"
+  elif [ "$APPLE_ID_COUNT" -ne 0 ]; then
+    add BLOCKED secrets "APPLE_ID + APPLE_APP_SPECIFIC_PASSWORD 必须同时配置（当前 $APPLE_ID_COUNT/2）" \
+      "补齐 App 专用密码，或配置 APPLE_API_KEY_BASE64/ID/ISSUER"
   else
-    add BLOCKED secrets "缺少 secret：$MISSING" \
-      "APPLE_PROVISIONING_PROFILE 由 setup 脚本写入；APPLE_APP_SPECIFIC_PASSWORD 需账号持有人填写"
+    add BLOCKED secrets "缺少公证凭据 secret" \
+      "配置 APPLE_API_KEY_BASE64/ID/ISSUER，或 APPLE_ID + APPLE_APP_SPECIFIC_PASSWORD"
   fi
 else
   add WARN secrets "无法查询仓库 secrets（gh 未认证）" "gh auth login"

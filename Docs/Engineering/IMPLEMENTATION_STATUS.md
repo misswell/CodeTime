@@ -68,7 +68,7 @@ v3 有界内存阶段的代码改动、规模目标与当前阻断见 [任务书
 | REL-001 | Release 渠道分类 | `.github/workflows/release.yml`、`Scripts/package_*.sh` | beta/rc/stable 分类；stable 要求签名、公证、stapling | 脚本静态检查 | PASS（静态） |
 | REL-002 | Stable 不允许缺少公证 | `Scripts/package_release.sh`、`Scripts/verify_release.sh` | 无 Developer ID / 公证凭据直接失败；发布后验证签名与票据 | 脚本静态检查 | PASS（静态） |
 | REL-003 | Kopia 二进制固定与校验 | `Scripts/fetch_kopia.sh` | 固定 0.23.1、SHA-256、架构、版本、签名与 sidecar 校验 | 脚本实际运行 | PASS |
-| SEC-001 | Entitlements 静态校验 | `Scripts/validate_entitlements.sh` | 校验 iCloud 容器、App Group、Keychain、Kopia 继承权限、Beta 不声明 iCloud | 脚本实际运行 | PASS |
+| SEC-001 | Entitlements 静态校验 | `Scripts/validate_entitlements.sh` | 校验 iCloud 容器、Keychain、Kopia 继承权限、Beta 不声明 iCloud | 脚本实际运行 | PASS |
 
 ## 第二轮整改（c81fda5 审查反馈）
 
