@@ -65,7 +65,7 @@ fi
 if [ "$PROFILE_OK" = "1" ]; then
   add PASS profile "本机已安装含 iCloud 的描述文件：${PROFILE_NAME:-?}" ""
 else
-  add BLOCKED profile "本机没有 $BUNDLE 的 Developer ID 描述文件（含 $CONTAINER）" \
+  add BLOCKED profile "本机没有 $BUNDLE 的 Developer ID 描述文件（含 ${CONTAINER}）" \
     "同意协议后运行 Scripts/setup_apple_provisioning.sh，并把描述文件安装到本机"
 fi
 

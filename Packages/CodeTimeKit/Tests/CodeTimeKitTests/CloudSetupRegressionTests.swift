@@ -543,7 +543,11 @@ final class CloudSetupRegressionTests: XCTestCase {
 
     // MARK: - CT-141 two-Mac acceptance evidence is real and unfakeable
 
-    private func runScript(_ path: String, _ args: [String]) -> (status: Int32, out: String) {
+    private func runScript(
+        _ path: String,
+        _ args: [String],
+        environmentOverrides: [String: String] = [:]
+    ) -> (status: Int32, out: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/bash")
         process.arguments = ["--noprofile", "--norc", path] + args
@@ -556,6 +560,9 @@ final class CloudSetupRegressionTests: XCTestCase {
         environment.removeValue(forKey: "BASH_ENV")
         environment.removeValue(forKey: "SHELLOPTS")
         environment.removeValue(forKey: "BASHOPTS")
+        environment.merge(environmentOverrides) { _, override in override }
+        environment["LANG"] = "en_US.UTF-8"
+        environment["LC_ALL"] = "en_US.UTF-8"
         process.environment = environment
 
         let output = Pipe()
@@ -568,7 +575,7 @@ final class CloudSetupRegressionTests: XCTestCase {
         }
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        return (process.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+        return (process.terminationStatus, String(decoding: data, as: UTF8.self))
     }
 
     func testCT141_AcceptanceHarnessDetectsMismatchAndRefusesFakeReport() throws {
@@ -746,6 +753,36 @@ final class CloudSetupRegressionTests: XCTestCase {
         let script = try String(contentsOfFile: doctor, encoding: .utf8)
         XCTAssertTrue(script.contains("com~apple~CloudDocs"))
         XCTAssertFalse(script.contains("defaults read MobileMeAccounts"))
+
+        // CI has no local signing identity/profile. Exercise that branch with
+        // an isolated HOME and a shadow `security`, otherwise a variable adjacent
+        // to full-width punctuation can be parsed as part of the variable name
+        // by macOS's Bash 3.2 and abort before any JSON is printed.
+        let isolatedHome = root.appendingPathComponent("doctor-home", isDirectory: true)
+        let shadowBin = root.appendingPathComponent("doctor-bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: isolatedHome, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: shadowBin, withIntermediateDirectories: true)
+        let shadowSecurity = shadowBin.appendingPathComponent("security")
+        try "#!/bin/sh\nexit 0\n".write(to: shadowSecurity, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o755],
+            ofItemAtPath: shadowSecurity.path
+        )
+        let isolated = runScript(
+            doctor,
+            ["--json"],
+            environmentOverrides: [
+                "HOME": isolatedHome.path,
+                "PATH": shadowBin.path + ":" + (ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"),
+            ]
+        )
+        guard !isolated.out.isEmpty else {
+            return XCTFail("无本机 profile 时 doctor --json 输出为空，exit=\(isolated.status)")
+        }
+        XCTAssertNotNil(
+            try JSONSerialization.jsonObject(with: Data(isolated.out.utf8)) as? [String: Any],
+            "无本机 profile 时 doctor --json 仍必须输出合法 JSON：\(isolated.out.prefix(200))"
+        )
     }
 
     /// CT-145: a saved window frame from a disconnected external display renders
