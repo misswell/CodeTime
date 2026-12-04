@@ -160,17 +160,15 @@ let keys: Set<URLResourceKey> = [
     .ubiquitousItemUploadingErrorKey,
 ]
 var lastError: Error?
-for _ in 0..<15 {
+for attempt in 0..<30 {
     do {
         let values = try url.resourceValues(forKeys: keys)
         if let error = values.ubiquitousItemUploadingError {
             lastError = error
-            print("upload_error=\(error.localizedDescription)")
-            print("upload_error_domain=\((error as NSError).domain)")
-            print("upload_error_code=\((error as NSError).code)")
-            exit(3)
-        }
-        if values.isUbiquitousItem == true, values.ubiquitousItemIsUploaded == true {
+            print("upload_retry=\(attempt + 1) error=\(error.localizedDescription)")
+            print("upload_retry_domain=\((error as NSError).domain)")
+            print("upload_retry_code=\((error as NSError).code)")
+        } else if values.isUbiquitousItem == true, values.ubiquitousItemIsUploaded == true {
             print("ubiquitous=true")
             print("uploaded=true")
             exit(0)

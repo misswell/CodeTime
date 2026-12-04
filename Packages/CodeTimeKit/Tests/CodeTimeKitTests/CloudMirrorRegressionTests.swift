@@ -1,5 +1,6 @@
 import XCTest
 import Foundation
+import os
 @testable import SharedModels
 @testable import CloudMirrorStore
 
@@ -240,6 +241,42 @@ final class CloudMirrorRegressionTests: XCTestCase {
             guard let storeError = error as? CloudStoreError, case .metadataUnavailable = storeError else {
                 return XCTFail("元数据读取失败必须显式报错，实际：\(error)")
             }
+        }
+    }
+
+    // CT-321: 首次 Provider 状态读取的 4355 是短暂排队错误。必须在超时窗口内
+    // 重试，并且只有连续确认 uploaded 后才能成功；持续错误仍然 fail-closed。
+    func testCT321_TransientProviderErrorIsRetriedUntilUploaded() async throws {
+        let transient = NSError(domain: NSCocoaErrorDomain, code: 4355, userInfo: [:])
+        let observations = OSAllocatedUnfairLock(initialState: [
+            UbiquitousUploadObservation.ubiquitous(isUploaded: false, uploadingError: transient),
+            .ubiquitous(isUploaded: true, uploadingError: nil),
+            .ubiquitous(isUploaded: true, uploadingError: nil),
+        ])
+        let tracker = UbiquitousUploadTracker()
+        let url = URL(fileURLWithPath: "/tmp/codetime-provider-retry")
+
+        try await tracker.waitForUpload(url, timeout: 2.0) {
+            observations.withLock { $0.removeFirst() }
+        }
+        XCTAssertEqual(observations.withLock { $0.count }, 0)
+
+        let persistent = OSAllocatedUnfairLock(
+            initialState: UbiquitousUploadObservation.ubiquitous(
+                isUploaded: false,
+                uploadingError: transient
+            )
+        )
+        await assertThrowsAsync(
+            try await tracker.waitForUpload(url, timeout: 0.05) {
+                persistent.withLock { $0 }
+            }
+        ) { error in
+            guard let storeError = error as? CloudStoreError,
+                  case .uploadIncomplete(let detail) = storeError else {
+                return XCTFail("持续 4355 必须报告上传未完成，实际：\(error)")
+            }
+            XCTAssertTrue(detail.contains("NSCocoaErrorDomain 4355"))
         }
     }
 

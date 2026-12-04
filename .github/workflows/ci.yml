@@ -4,6 +4,7 @@ on:
   push:
     branches: [main, 'codex/release-candidates/**']
   pull_request:
+  workflow_dispatch:
 
 env:
   KOPIA_VERSION: "0.23.1"

@@ -9,6 +9,12 @@ public struct NoopUploadTracker: CloudUploadTracking {
     public func waitForUpload(_ url: URL, timeout: TimeInterval) async throws {}
 }
 
+enum UbiquitousUploadObservation: @unchecked Sendable {
+    case missing
+    case notICloudItem
+    case ubiquitous(isUploaded: Bool, uploadingError: NSError?)
+}
+
 /// Strict iCloud upload tracker.
 ///
 /// Every uncertainty is an error: missing metadata, a non-ubiquitous file, a
@@ -23,64 +29,75 @@ public struct UbiquitousUploadTracker: CloudUploadTracking {
     }
 
     public func waitForUpload(_ url: URL, timeout: TimeInterval) async throws {
+        try await waitForUpload(url, timeout: timeout) {
+            try observation(of: url, stage: "provider-poll")
+        }
+    }
+
+    func waitForUpload(
+        _ url: URL,
+        timeout: TimeInterval,
+        observing: @escaping @Sendable () throws -> UbiquitousUploadObservation
+    ) async throws {
         let deadline = Date().addingTimeInterval(timeout)
-        var confirmedAt: Date?
+        var firstUploadedAt: Date?
+        var lastUploadingError: NSError?
         while Date() < deadline {
             try Task.checkCancellation()
-            let values = try observedValues(of: url, stage: "provider-poll")
-            guard values.isUbiquitousItem == true else {
-                // A missing item has no metadata at all; reporting "not in iCloud"
-                // would hide the real failure from the caller.
-                guard FileManager.default.fileExists(atPath: url.path) else {
-                    throw CloudStoreError.metadataUnavailable("\(url.lastPathComponent)：文件不存在，无法确认上传")
-                }
+            switch try observing() {
+            case .missing:
+                throw CloudStoreError.metadataUnavailable("\(url.lastPathComponent)：文件不存在，无法确认上传")
+            case .notICloudItem:
                 throw CloudStoreError.notICloudItem(url.lastPathComponent)
-            }
-            if let containerURL, !Self.isInsideContainer(url, container: containerURL) {
-                throw CloudStoreError.cloudContainerMismatch(url.path)
-            }
-            if let uploadError = values.ubiquitousItemUploadingError {
-                throw CloudStoreError.uploadIncomplete("\(url.lastPathComponent)：\(providerErrorDetail(uploadError))")
-            }
-            if values.ubiquitousItemIsUploaded == true {
-                // Re-confirm after a short interval so a transient "uploaded"
-                // observation is not trusted on its own.
-                if let first = confirmedAt, Date().timeIntervalSince(first) >= 0.2 {
-                    try Task.checkCancellation()
-                    let again = try observedValues(of: url, stage: "provider-reconfirmation")
-                    if let uploadError = again.ubiquitousItemUploadingError {
-                        throw CloudStoreError.uploadIncomplete("\(url.lastPathComponent)：\(providerErrorDetail(uploadError))")
-                    }
-                    guard again.isUbiquitousItem == true, again.ubiquitousItemIsUploaded == true else {
-                        confirmedAt = nil
-                        try await Task.sleep(nanoseconds: 200_000_000)
-                        continue
-                    }
-                    if let containerURL, !Self.isInsideContainer(url, container: containerURL) {
-                        throw CloudStoreError.cloudContainerMismatch(url.path)
-                    }
-                    return
+            case let .ubiquitous(isUploaded, uploadingError):
+                if let containerURL, !Self.isInsideContainer(url, container: containerURL) {
+                    throw CloudStoreError.cloudContainerMismatch(url.path)
                 }
-                confirmedAt = confirmedAt ?? Date()
+                lastUploadingError = uploadingError
+                if uploadingError != nil {
+                    // cloudd may report 4355 immediately after a coordinated write
+                    // while the item is still entering its upload queue. Keep polling
+                    // until the deadline and never publish on an unconfirmed result.
+                    firstUploadedAt = nil
+                } else if isUploaded {
+                    if let first = firstUploadedAt, Date().timeIntervalSince(first) >= 0.2 {
+                        return
+                    }
+                    firstUploadedAt = firstUploadedAt ?? Date()
+                } else {
+                    firstUploadedAt = nil
+                }
             }
             try await Task.sleep(nanoseconds: 300_000_000)
+        }
+        if let lastUploadingError {
+            throw CloudStoreError.uploadIncomplete(
+                "\(url.lastPathComponent)：\(providerErrorDetail(lastUploadingError))"
+            )
         }
         throw CloudStoreError.uploadNotConfirmed(url.lastPathComponent)
     }
 
-    private func observedValues(of url: URL, stage: String) throws -> URLResourceValues {
+    private func observation(of url: URL, stage: String) throws -> UbiquitousUploadObservation {
         let values = try Self.values(of: url, diagnostics: diagnostics)
         if let diagnostics {
-            let fresh = URL(fileURLWithPath: url.path)
-            let progress = try? fresh.resourceValues(forKeys: [.ubiquitousItemIsUploadingKey])
             diagnostics.record(stage, fields: [
                 "insideExpectedContainer": containerURL.map { Self.isInsideContainer(url, container: $0) } ?? false,
                 "isUbiquitousItem": values.isUbiquitousItem.map { $0 as Any } ?? NSNull(),
                 "isUploaded": values.ubiquitousItemIsUploaded.map { $0 as Any } ?? NSNull(),
-                "isUploading": progress?.ubiquitousItemIsUploading.map { $0 as Any } ?? NSNull(),
+                "isUploading": values.ubiquitousItemIsUploading.map { $0 as Any } ?? NSNull(),
             ], error: values.ubiquitousItemUploadingError)
         }
-        return values
+        guard values.isUbiquitousItem == true else {
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                return .missing
+            }
+            return .notICloudItem
+        }
+        return .ubiquitous(
+            isUploaded: values.ubiquitousItemIsUploaded == true,
+            uploadingError: values.ubiquitousItemUploadingError
+        )
     }
 
     private static func isInsideContainer(_ url: URL, container: URL) -> Bool {
@@ -95,6 +112,7 @@ public struct UbiquitousUploadTracker: CloudUploadTracking {
             return try url.resourceValues(forKeys: [
                 .isUbiquitousItemKey,
                 .ubiquitousItemIsUploadedKey,
+                .ubiquitousItemIsUploadingKey,
                 .ubiquitousItemUploadingErrorKey,
                 .ubiquitousItemContainerDisplayNameKey,
             ])
