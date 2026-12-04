@@ -546,20 +546,19 @@ final class CloudSetupRegressionTests: XCTestCase {
     private func runScript(_ path: String, _ args: [String]) -> (status: Int32, out: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/bash")
-        process.arguments = [path] + args
+        process.arguments = ["--noprofile", "--norc", path] + args
         process.standardInput = FileHandle.nullDevice
 
-        // A pipe can race process startup and make a failed launch look like an
-        // empty, successful script. Capture to a temporary file instead, and
-        // surface a real launch error with its status.
-        let outputURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("codetime-script-\(UUID().uuidString).log")
-        _ = FileManager.default.createFile(atPath: outputURL.path, contents: nil)
-        defer { try? FileManager.default.removeItem(at: outputURL) }
-        guard let output = try? FileHandle(forWritingTo: outputURL) else {
-            return (-1, "failed to open script output file")
-        }
-        defer { try? output.close() }
+        // GitHub's runner launches tests from a bash step with errexit active.
+        // Do not leak that shell state into child scripts that deliberately
+        // classify failing probes instead of exiting on their first status.
+        var environment = ProcessInfo.processInfo.environment
+        environment.removeValue(forKey: "BASH_ENV")
+        environment.removeValue(forKey: "SHELLOPTS")
+        environment.removeValue(forKey: "BASHOPTS")
+        process.environment = environment
+
+        let output = Pipe()
         process.standardOutput = output
         process.standardError = output
         do {
@@ -567,9 +566,8 @@ final class CloudSetupRegressionTests: XCTestCase {
         } catch {
             return (-1, "failed to launch script: \(error)")
         }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        try? output.close()
-        let data = (try? Data(contentsOf: outputURL)) ?? Data()
         return (process.terminationStatus, String(data: data, encoding: .utf8) ?? "")
     }
 
@@ -717,10 +715,13 @@ final class CloudSetupRegressionTests: XCTestCase {
         let doctor = repoRoot.appendingPathComponent("Scripts/doctor.sh").path
 
         let result = runScript(doctor, ["--json"])
+        guard !result.out.isEmpty else {
+            return XCTFail("doctor --json 输出为空，exit=\(result.status)")
+        }
         let data = try XCTUnwrap(result.out.data(using: .utf8))
         let json = try XCTUnwrap(
             try JSONSerialization.jsonObject(with: data) as? [String: Any],
-            "doctor --json 必须输出合法 JSON：\(result.out.prefix(200))"
+            "doctor --json 必须输出合法 JSON，exit=\(result.status)：\(result.out.prefix(200))"
         )
         XCTAssertNotNil(json["ready"] as? Bool)
         let blocked = try XCTUnwrap(json["blocked"] as? Int)
@@ -760,6 +761,9 @@ final class CloudSetupRegressionTests: XCTestCase {
         let doctor = repoRoot.appendingPathComponent("Scripts/doctor.sh").path
 
         let result = runScript(doctor, ["--json"])
+        guard !result.out.isEmpty else {
+            return XCTFail("doctor --json 输出为空，exit=\(result.status)")
+        }
         let data = try XCTUnwrap(result.out.data(using: .utf8))
         let json = try XCTUnwrap(
             try JSONSerialization.jsonObject(with: data) as? [String: Any]

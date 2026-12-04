@@ -8,6 +8,7 @@
 #
 # Usage: Scripts/doctor.sh [--json]
 # Exit: 0 = release-ready, 1 = blocked, 2 = usage error.
+set +e
 set -uo pipefail
 
 JSON=0
