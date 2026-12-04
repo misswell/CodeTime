@@ -1,0 +1,27 @@
+{
+  "app_build": "1",
+  "app_version": "1.0.0",
+  "assertions": {
+    "active_restore_blocks_delete": true,
+    "incomplete_reference_aborts": true,
+    "pack_protected": true,
+    "referenced_objects_protected": true,
+    "resume_idempotent": true
+  },
+  "candidate_sha256": "7769e134752c7207dfc7fc46ccbc47a0254e7e5b3bd40f5ffbafd16168c07944",
+  "commit": "07098944f01d9b36a4785a2452e39c1b75f2e1e7",
+  "device_id": "834A52C5-362A-4968-BD2C-011C4446319C",
+  "evidence_kind": "real",
+  "host": "apps.corel.com",
+  "measurements": {
+    "epoch": "85C05A69-5202-485B-B4F5-5FA5B8BE1C98",
+    "retained_object": "6ad8c34472e28b3b7d2c090c114f34d840f4c0db4c3a55a64cc727e29fcea164",
+    "retained_pack": "0ef749cb10a9df1fdc4ec50b99aa738248ed564df566093a5b642816e5ce53e2"
+  },
+  "observed_at": "2026-12-04T16:24:46Z",
+  "producer": "codetime-signed-app-icloud-v1",
+  "result": "passed",
+  "run_id": "6D6D2537-352D-4A78-9E80-25BF163A2DC0",
+  "scenario": "gc_safe_single_device",
+  "runtime_log_sha256": "ad9d5e132dcad9ad97206a25fb7345aadac9985fd7c1953aca5ebbfb7935d1f1"
+}
