@@ -31,7 +31,7 @@ jobs:
         run: |
           swift build --package-path Packages/CodeTimeKit
           xcodegen generate
-          xcodebuild -project CodeTime.xcodeproj -scheme CodeTime -configuration Debug \
+          xcodebuild -project CodeTime.xcodeproj -scheme Temvra -configuration Debug \
             -derivedDataPath .build/DerivedData build CODE_SIGNING_ALLOWED=NO
       - name: Unit tests
         run: ./Scripts/test.sh --filter 'SmokeTests|ExclusionMatcherTests|SQLiteStoreTests|SchemaMigrationTests'
@@ -47,7 +47,7 @@ jobs:
         run: ./Scripts/test.sh --filter 'SandboxMigrationRegressionTests'
       - name: Release build
         run: |
-          xcodebuild -project CodeTime.xcodeproj -scheme CodeTime -configuration Release \
+          xcodebuild -project CodeTime.xcodeproj -scheme Temvra -configuration Release \
             -derivedDataPath .build/ReleaseDerived build CODE_SIGNING_ALLOWED=NO
       - name: Validate entitlements and LaunchAgent
         run: |
