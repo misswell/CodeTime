@@ -193,7 +193,11 @@ README
 rm -f "$DIST/$NAME.zip" "$DIST/$NAME.zip.sha256" "$DIST/$NAME.dmg"
 create_beta_zip() {
   rm -f "$DIST/$NAME.zip"
-  ditto -c -k --keepParent "$STAGE/CodeTime.app" "$DIST/$NAME.zip"
+  # Keep extended attributes and resource forks out of the ZIP. Compatible zip
+  # readers otherwise materialize AppleDouble `._*` entries inside the signed
+  # bundle and invalidate its code signature after extraction.
+  /usr/bin/ditto --norsrc --noextattr -c -k --keepParent \
+    "$STAGE/CodeTime.app" "$DIST/$NAME.zip"
   (cd "$DIST" && shasum -a 256 "$NAME.zip" > "$NAME.zip.sha256")
 }
 

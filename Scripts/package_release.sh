@@ -130,7 +130,7 @@ xcodebuild \
   || { echo "签名或 entitlement 校验失败" >&2; exit 1; }
 
 ZIP="$DIST/$NAME.zip"
-ditto -c -k --keepParent "$APP" "$ZIP"
+/usr/bin/ditto --norsrc --noextattr -c -k --keepParent "$APP" "$ZIP"
 
 echo "提交公证…"
 submit_notarization "$ZIP"
@@ -141,7 +141,7 @@ xcrun stapler staple "$APP"
 xcrun stapler validate "$APP"
 
 rm -f "$ZIP" "$DIST/$NAME.dmg"
-ditto -c -k --keepParent "$APP" "$ZIP"
+/usr/bin/ditto --norsrc --noextattr -c -k --keepParent "$APP" "$ZIP"
 (cd "$DIST" && shasum -a 256 "$NAME.zip" > "$NAME.zip.sha256")
 
 DMG="$DIST/$NAME.dmg"

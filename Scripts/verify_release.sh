@@ -19,7 +19,10 @@ elif [ -f "$INPUT" ]; then
   (cd "$(dirname "$INPUT")" && shasum -a 256 -c "$(basename "$INPUT").sha256") \
     || fail "artifact checksum mismatch"
   note "artifact checksum verifies"
-  unzip -q "$INPUT" -d "$WORK"
+  # Verify the bytes users receive without materializing AppleDouble metadata
+  # beside signed resources. Such sidecars can make codesign reject an otherwise
+  # valid archive after extraction.
+  /usr/bin/ditto --norsrc --noextattr -x -k "$INPUT" "$WORK"
   APP="$WORK/CodeTime.app"
   [ -d "$APP" ] || APP="$(find "$WORK" -maxdepth 2 -name 'CodeTime.app' -type d -print -quit)"
   [ -d "$APP" ] || fail "zip does not contain CodeTime.app"

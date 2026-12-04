@@ -547,12 +547,29 @@ final class CloudSetupRegressionTests: XCTestCase {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/bash")
         process.arguments = [path] + args
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-        try? process.run()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.standardInput = FileHandle.nullDevice
+
+        // A pipe can race process startup and make a failed launch look like an
+        // empty, successful script. Capture to a temporary file instead, and
+        // surface a real launch error with its status.
+        let outputURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codetime-script-\(UUID().uuidString).log")
+        _ = FileManager.default.createFile(atPath: outputURL.path, contents: nil)
+        defer { try? FileManager.default.removeItem(at: outputURL) }
+        guard let output = try? FileHandle(forWritingTo: outputURL) else {
+            return (-1, "failed to open script output file")
+        }
+        defer { try? output.close() }
+        process.standardOutput = output
+        process.standardError = output
+        do {
+            try process.run()
+        } catch {
+            return (-1, "failed to launch script: \(error)")
+        }
         process.waitUntilExit()
+        try? output.close()
+        let data = (try? Data(contentsOf: outputURL)) ?? Data()
         return (process.terminationStatus, String(data: data, encoding: .utf8) ?? "")
     }
 
@@ -645,12 +662,23 @@ final class CloudSetupRegressionTests: XCTestCase {
             contentsOf: repoRoot.appendingPathComponent("project.yml"), encoding: .utf8
         )
         XCTAssertTrue(project.contains("BetaICloud:"), "缺少 BetaICloud 配置")
-        let betaICloudBlock = project.components(separatedBy: "BetaICloud:").last ?? ""
+        let betaICloudBlock = (project.components(separatedBy: "BetaICloud:").last ?? "")
+            .components(separatedBy: "\n        Release:").first ?? ""
         XCTAssertTrue(
             betaICloudBlock.contains("CODE_SIGN_ENTITLEMENTS: Apps/CodeTime/CodeTime.entitlements"),
             "BetaICloud 必须使用 Release entitlements"
         )
         XCTAssertTrue(betaICloudBlock.contains("ENABLE_HARDENED_RUNTIME: YES"))
+        XCTAssertTrue(
+            betaICloudBlock.contains("CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO"),
+            "BetaICloud 不得注入 get-task-allow"
+        )
+
+        let releaseBlock = project.components(separatedBy: "\n        Release:").last ?? ""
+        XCTAssertTrue(
+            releaseBlock.contains("CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO"),
+            "Release 不得注入 get-task-allow"
+        )
 
         // The packaging script selects the configuration and never passes
         // CODE_SIGN_ENTITLEMENTS on the command line (that leaks into the SwiftPM
@@ -663,6 +691,20 @@ final class CloudSetupRegressionTests: XCTestCase {
             script.contains("CODE_SIGN_ENTITLEMENTS=Apps/CodeTime/CodeTime.entitlements"),
             "不得在命令行覆盖 CODE_SIGN_ENTITLEMENTS（会污染 SwiftPM 目标）"
         )
+        XCTAssertTrue(
+            script.contains("/usr/bin/ditto --norsrc --noextattr"),
+            "ZIP 不得携带会破坏签名验证的 AppleDouble 元数据"
+        )
+        let releaseScript = try String(
+            contentsOf: repoRoot.appendingPathComponent("Scripts/package_release.sh"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(releaseScript.contains("/usr/bin/ditto --norsrc --noextattr"))
+        let verifier = try String(
+            contentsOf: repoRoot.appendingPathComponent("Scripts/verify_release.sh"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(verifier.contains("/usr/bin/ditto --norsrc --noextattr -x -k"))
     }
 
     // MARK: - CT-144 doctor reports accurate, actionable blockers

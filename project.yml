@@ -87,6 +87,7 @@ targets:
         BetaICloud:
           CODE_SIGN_STYLE: Manual
           CODE_SIGN_IDENTITY: "Apple Development"
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
           DEVELOPMENT_TEAM: U8U443D7ZL
           # Scoped to the app target only: passing PROVISIONING_PROFILE on the
           # xcodebuild command line would also hit SwiftPM targets, which reject it.
@@ -101,6 +102,9 @@ targets:
           # provisioning settings"). Developer ID needs no provisioning profile.
           CODE_SIGN_STYLE: Manual
           CODE_SIGN_IDENTITY: "Developer ID Application"
+          # Developer ID releases must never carry the debugger entitlement that
+          # Xcode otherwise injects. Apple notarization rejects it.
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
           # The team is a fallback for local builds; CI passes DEVELOPMENT_TEAM /
           # TEAM_ID from secrets and imports the certificate first.
           DEVELOPMENT_TEAM: U8U443D7ZL
