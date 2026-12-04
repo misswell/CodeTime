@@ -110,6 +110,30 @@ final class CloudSetupRegressionTests: XCTestCase {
         XCTAssertTrue(scheme.contains("BuildableName = \"Temvra.app\""))
         XCTAssertTrue(scheme.contains("BlueprintName = \"Temvra\""))
 
+        for relativePath in [
+            ".github/workflows/ci.yml",
+            ".github/workflows/release.yml",
+            "Scripts/build.sh",
+            "Scripts/package_beta.sh",
+            "Scripts/package_release.sh",
+            "Scripts/configure_icloud_signing.sh"
+        ] {
+            let buildEntryPoint = try String(
+                contentsOf: repoRoot.appendingPathComponent(relativePath),
+                encoding: .utf8
+            )
+            XCTAssertFalse(
+                buildEntryPoint.contains("-scheme CodeTime"),
+                "\(relativePath) must not invoke the retired CodeTime scheme"
+            )
+        }
+
+        let ciWorkflow = try String(
+            contentsOf: repoRoot.appendingPathComponent(".github/workflows/ci.yml"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(ciWorkflow.contains("-scheme Temvra"))
+
         let agentURL = repoRoot.appendingPathComponent(
             "Resources/LaunchAgents/com.codetime.agent.plist"
         )
