@@ -38,7 +38,7 @@ Scripts/validate_entitlements.sh path/to/CodeTime.app
 ```
 
 - [ ] Release entitlements 含 iCloud 容器、Keychain Access Group、用户选择文件读写。
-- [ ] Beta 不声明 iCloud。
+- [ ] 普通 Beta 不声明 iCloud；BetaICloud 任务使用专用 Target、Developer ID 描述文件并提供真实 Provider 证据。
 - [ ] Kopia entitlements 与嵌套签名有效。
 - [ ] `codesign --verify --deep --strict` 通过。
 - [ ] Developer ID Application 签名（stable）。

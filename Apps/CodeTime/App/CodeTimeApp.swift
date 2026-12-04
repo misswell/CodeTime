@@ -16,7 +16,9 @@ enum CodeTimeLauncher {
                     exit(3)
                 }
             }
-            dispatchMain()
+            // The acceptance workflow uses the same NSMetadataQuery upload
+            // confirmation as the app and requires an active main run loop.
+            RunLoop.main.run()
         } else if CommandLine.arguments.contains("--icloud-selftest") {
             ICloudSelfTest.run()
         } else if CommandLine.arguments.contains("--agent") || ProcessInfo.processInfo.environment["CODETIME_AGENT_MODE"] == "1" {

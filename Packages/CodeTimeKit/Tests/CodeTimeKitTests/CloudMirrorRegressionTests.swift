@@ -280,6 +280,142 @@ final class CloudMirrorRegressionTests: XCTestCase {
         }
     }
 
+    // CT-322: a stale URLResourceValues snapshot that reports 4355 may be
+    // cross-checked with a same-file NSMetadataQuery observation. The fallback
+    // must agree twice and returns unknown/contradictory data as failure.
+    func testCT322_StaleProviderErrorRequiresStableMetadataQueryConfirmation() async throws {
+        let transient = NSError(domain: NSCocoaErrorDomain, code: 4355, userInfo: [:])
+        let primary = UbiquitousUploadObservation.ubiquitous(
+            isUploaded: false,
+            uploadingError: transient
+        )
+        let observations = OSAllocatedUnfairLock<[UbiquitousUploadObservation?]>(initialState: [
+            nil,
+            .ubiquitous(isUploaded: true, uploadingError: nil),
+            .ubiquitous(isUploaded: true, uploadingError: nil),
+        ])
+        let tracker = UbiquitousUploadTracker()
+        let url = URL(fileURLWithPath: "/tmp/codetime-metadata-query")
+
+        try await tracker.waitForUpload(url, timeout: 2.0) {
+            primary
+        } metadataObserving: { _ in
+            observations.withLock { $0.removeFirst() }
+        }
+        XCTAssertEqual(observations.withLock { $0.count }, 0)
+
+        await assertThrowsAsync(
+            try await tracker.waitForUpload(url, timeout: 0.05) {
+                primary
+            } metadataObserving: { _ in
+                .ubiquitous(isUploaded: false, uploadingError: nil)
+            }
+        ) { error in
+            guard let storeError = error as? CloudStoreError,
+                  case .uploadIncomplete = storeError else {
+                return XCTFail("矛盾的第二来源必须保持 fail-closed，实际：\(error)")
+            }
+        }
+    }
+
+    // CT-323: URLResourceValues for a long-lived URL can remain notDownloaded.
+    // The polling loop must refresh the URL and accept the provider's current
+    // state without weakening the initial fail-closed state handling.
+    func testCT323_DownloadPollingUsesFreshURLAfterStaleNotDownloaded() async throws {
+        let original = URL(fileURLWithPath: "/tmp/codetime-stale-download")
+        let initial = UbiquitousDownloadObservation(
+            isUbiquitousItem: true,
+            status: .notDownloaded,
+            error: nil
+        )
+        let staleReads = OSAllocatedUnfairLock(initialState: 0)
+        let freshReads = OSAllocatedUnfairLock(initialState: 0)
+        let downloadsStarted = OSAllocatedUnfairLock(initialState: 0)
+
+        try await UbiquitousFiles.waitForConfirmedDownload(
+            original,
+            timeout: 1,
+            initial: initial,
+            refreshURL: { URL(fileURLWithPath: $0.path + "-fresh") },
+            observe: { url in
+                if url.path == original.path {
+                    staleReads.withLock { $0 += 1 }
+                    return initial
+                }
+                XCTAssertEqual(url.path, original.path + "-fresh")
+                freshReads.withLock { $0 += 1 }
+                return UbiquitousDownloadObservation(
+                    isUbiquitousItem: true,
+                    status: .current,
+                    error: nil
+                )
+            },
+            startDownload: { _ in downloadsStarted.withLock { $0 += 1 } },
+            pause: {}
+        )
+
+        XCTAssertEqual(staleReads.withLock { $0 }, 0)
+        XCTAssertEqual(freshReads.withLock { $0 }, 1)
+        XCTAssertEqual(downloadsStarted.withLock { $0 }, 1)
+    }
+
+    // CT-324: GC records are canonical millisecond dates. Encoding as canonical
+    // and decoding with Foundation's reference-date strategy turns the grace
+    // deadline into a date thousands of years away and blocks every sweep.
+    func testCT324_GCEpochCanonicalDatesRoundTripWithoutGracePeriodDrift() throws {
+        let createdAt = Date(timeIntervalSince1970: 1_800_000_000)
+        let graceUntil = createdAt.addingTimeInterval(30 * 24 * 3600)
+        let epoch = GCEpoch(
+            id: "epoch-canonical-date",
+            initiatorDeviceID: "device-A",
+            createdAt: createdAt,
+            graceUntil: graceUntil,
+            state: .gracePeriod,
+            candidates: GCCandidateSet(objects: ["orphan"]),
+            retainedSnapshots: [],
+            planDigest: "digest",
+            requiredDeviceIDs: ["device-A"]
+        )
+
+        let decoded = try JSONDecoder.canonical.decode(
+            GCEpoch.self,
+            from: JSONEncoder.canonical.encode(epoch)
+        )
+
+        XCTAssertEqual(decoded.createdAt.timeIntervalSince1970, createdAt.timeIntervalSince1970, accuracy: 0.001)
+        XCTAssertEqual(decoded.graceUntil.timeIntervalSince1970, graceUntil.timeIntervalSince1970, accuracy: 0.001)
+        XCTAssertLessThan(decoded.graceUntil, createdAt.addingTimeInterval(31 * 24 * 3600))
+    }
+
+    // CT-325: the metadata fallback must remain scoped to the exact filename;
+    // otherwise a large account enumerates the entire UbiquitousDocuments scope.
+    func testCT325_MetadataQueryPredicateIsFilenameScoped() {
+        let url = URL(fileURLWithPath: "/tmp/iCloud-Documents/object-123")
+        let predicate = UbiquitousMetadataQueryConfiguration.predicate(for: url)
+
+        XCTAssertTrue(predicate.evaluate(with: [NSMetadataItemFSNameKey: "object-123"]))
+        XCTAssertFalse(predicate.evaluate(with: [NSMetadataItemFSNameKey: "object-456"]))
+        XCTAssertFalse(predicate.evaluate(with: [:]))
+    }
+
+    // CT-326: the metadata fallback is error-path-only. Normal uploaded primary
+    // observations must not start a query or pay its provider index cost.
+    func testCT326_UploadedPrimaryPathDoesNotStartMetadataFallback() async throws {
+        let tracker = UbiquitousUploadTracker()
+        let metadataCalls = OSAllocatedUnfairLock(initialState: 0)
+        try await tracker.waitForUpload(
+            URL(fileURLWithPath: "/tmp/codetime-query-not-needed"),
+            timeout: 2
+        ) {
+            .ubiquitous(isUploaded: true, uploadingError: nil)
+        } metadataObserving: { _ in
+            metadataCalls.withLock { $0 += 1 }
+            return .ubiquitous(isUploaded: true, uploadingError: nil)
+        }
+
+        XCTAssertEqual(metadataCalls.withLock { $0 }, 0)
+    }
+
     // CT-007: 不可读取的 iCloud 文件不能被视为“不存在”，恢复必须报错。
     func testCT007_UnreadableCloudFileFailsClosed() async throws {
         let directory = try makeEnvironmentFile("placeholder", contents: "x")

@@ -1,5 +1,22 @@
 # 真实 iCloud 验收状态
 
+## 2026-12-04 Beta 6 签名候选单 Mac 验收
+
+**结果：签名应用真实 iCloud 上传、驱逐、重新下载、独立目录恢复与 GC 安全场景均通过。** 本次仍为单 Mac 验收；真实双 Mac 同步与恢复继续单独记录。
+
+| 检查 | 最新实测 |
+|---|---|
+| Developer ID BetaICloud 签名 | `codesign --verify --deep --strict` 通过；App Sandbox、CloudDocuments、iCloud 容器和描述文件 App ID、Team、Container 一致 |
+| Provider 上传 | 主 `URLResourceValues` 路径在协调写入后持续返回瞬态 `NSCocoaErrorDomain 4355`。严格 `NSMetadataQuery` fallback 按文件名收窄 scope，并仅在精确 URL、`isUploaded=true`、`isUploading=false`、无上传错误且连续两次确认时放行 |
+| 签名应用 preflight | `Scripts/icloud_preflight.sh --app <signed-app>` exit 0，`ICLOUD_SELFTEST_READY production_probe=true uploaded=true`，探测文件清理成功 |
+| 单 Mac 往返 | 13 个场景全部 `passed`：上传确认、上传中断与崩溃恢复、重启、缓存清理、驱逐后重新下载、恢复中断、独立目录恢复、文件 SHA-256、权限/mtime/符号链接、空间预算和 GC |
+| 驱逐与恢复 | Pack 从 `current` 驱逐为 `notDownloaded`，恢复扫描经 Provider 重新下载至 `current`；3 个文件（含隐藏文件和符号链接）恢复后 SHA-256 与源一致 |
+| GC | 单设备 epoch 到 `completed`；仅删除已验证孤儿对象，保留对象与 Pack 仍存在，重试新增删除 0 |
+
+签名包 preflight 证据位于发布 evidence 的 `icloud-metadata-query-final/icloud-preflight-final-short.stdout` 与 `.exit`，描述文件 UUID 为 `20260bfd-fdc1-4fa9-8b01-be2409cea2ba`。单 Mac 运行 `runtime.log` 的 13 个证据事件均为真实候选签名包，候选 ZIP SHA-256 为 `fb0c0b7d79050ee321a6d3fcd662982a3482e94e4e6a5633a75ae25ff158e129`。该候选由提交 `4f974c1994c2d072e6775132fb50281daf6001c8` 加本次未提交修复构建；发布时仍必须用最终提交重新构建、公证并生成同一候选的最终证据。
+
+`NSMetadataQuery` 只在 primary provider 读取报错后惰性启动，predicate 限定 `NSMetadataItemFSNameKey == url.lastPathComponent`，随后仍执行 standardized path 精确过滤。正常上传路径不创建查询；索引未发布、结果不唯一、字段不一致或确认不稳定时继续 fail-closed。
+
 ## 2026-12-03 20:59 最终稳定化复测
 
 诊断构建 `77ef1eb2bb48126d5b65a5492e187f77b9e12081` 的生产入口和独立最小入口均为 **BLOCKED**。两包的 Bundle ID、签名 entitlements 和 profile UUID 完全相同。两个入口均调用生产协调文件访问和上传跟踪器。

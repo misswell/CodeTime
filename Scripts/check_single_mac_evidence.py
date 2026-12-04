@@ -100,7 +100,9 @@ def validate_measurements(scenario: str, event: dict) -> None:
         source = measurements.get("source_sha256")
         restored = measurements.get("restored_sha256")
         checked = event.get("assertions", {}).get("checked_files")
-        if (not isinstance(source, dict) or len(source) != checked or source != restored
+        expected = event.get("assertions", {}).get("expected_files")
+        if (type(checked) is not int or checked <= 0 or checked != expected
+                or not isinstance(source, dict) or len(source) != checked or source != restored
                 or not all(valid_hash(value) for value in source.values())):
             fail("runtime source and restored SHA-256 maps differ")
 

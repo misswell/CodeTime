@@ -325,6 +325,12 @@
 | CT-318 | `testCT318_RecoveryReportsProviderEnumerationFailure` | 云端目录访问错误可见 | 是 | 否 |
 | CT-319 | `testCT319_ReuseReceiptSurvivesReopenAndRejectsSameSizeReplacement` | 复用记录可重开，数据修订变更触发完整校验 | 是 | 否 |
 | CT-320 | `testCT320_HandWrittenScenarioJSONAndAlteredLogAreRejected` | 发布门禁校验候选与运行日志 | 是 | 否 |
+| CT-321 | `testCT321_TransientProviderErrorIsRetriedUntilUploaded` | Provider 首次 4355 不得提前中止，确认前保持 fail-closed | 是 | 否 |
+| CT-322 | `testCT322_StaleProviderErrorRequiresStableMetadataQueryConfirmation` | stale URL 元数据仅在稳定、一致的第二来源确认后放行 | 是 | 否 |
+| CT-323 | `testCT323_DownloadPollingUsesFreshURLAfterStaleNotDownloaded` | 下载轮询重建 URL，避免缓存值长期停在 notDownloaded | 是 | 否 |
+| CT-324 | `testCT324_GCEpochCanonicalDatesRoundTripWithoutGracePeriodDrift` | GC 毫秒日期编码和解码往返且宽限期不漂移 | 是 | 否 |
+| CT-325 | `testCT325_MetadataQueryPredicateIsFilenameScoped` | MetadataQuery 按文件名收窄 scope，避免大账号全量枚举 | 是 | 否 |
+| CT-326 | `testCT326_UploadedPrimaryPathDoesNotStartMetadataFallback` | 正常上传主路径不创建 MetadataQuery fallback | 是 | 否 |
 
 ## V3 稳定性回归
 
@@ -333,5 +339,5 @@
 | `testDirectoryEntryLimitIsCheckedBeforeAnyUpload`、`testDirectoryByteLimitRejectsBeforeReadingLargeSparseFile` | 文件数或元数据预算超限时，在读取内容和写对象、Pack 或节点前拒绝备份。保留预算边界检查 | Release 极宽目录压力测试 |
 | `testInitialBulkIndexImportRollsBackAndRestoresWAL`、`testFullSQLiteImportPreservesPriorIndexAndPendingRecord` | 首次批量事务被打断或磁盘额度耗尽时，回滚索引、保留待修复记录；重试后提交，并核对日志模式 | 百万文件采样和实际 APFS 写满专项 |
 | `testNextBackupRetriesCommittedIndexAfterTransientFailure`、`testV3ConfirmedCommitSurvivesRealProcessDeathBeforeIndexImport` | 已确认 Commit 的本地导入失败后，下次备份前或重启时重建索引。原快照仅发布一次 | 签名包联网恢复 |
-| `CloudSetupRegressionTests`、`Scripts/icloud_preflight.sh` | 自检沿用生产写入和 Provider 确认链。上传失败时保留诊断并阻塞验收 | 签名包真实 iCloud 与单 Mac 往返 |
+| `CloudMirrorRegressionTests`、`CloudSetupRegressionTests`、`Scripts/icloud_preflight.sh` | 自检沿用生产写入与 Provider 确认链；4355 仅在文件名收窄、精确 URL 且稳定上传完成的 metadata fallback 下放行 | Developer ID 签名包真实 iCloud 上传、驱逐、重下载和单 Mac 往返 |
 | `Scripts/check_v3_performance.py --require-disk-high-water` | 首次和增量 Release 运行均要提供完整磁盘高水位证据，SQLite 目录超过 250 MB 或 1 GB 时失败 | 候选 SHA 的 10 万与百万文件工作流 |

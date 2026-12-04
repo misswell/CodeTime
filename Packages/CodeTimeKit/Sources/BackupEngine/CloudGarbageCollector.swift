@@ -986,7 +986,7 @@ public struct CloudGarbageCollector: Sendable {
     private func loadTombstones() async throws -> [V3Tombstone] {
         var result: [V3Tombstone] = []
         for payload in try await store.strictTombstonePayloads() {
-            guard let tombstone = try? JSONDecoder().decode(V3Tombstone.self, from: payload) else {
+            guard let tombstone = try? JSONDecoder.canonical.decode(V3Tombstone.self, from: payload) else {
                 throw V3GCError.unsafe("存在无法解析的墓碑记录，已停止清理")
             }
             result.append(tombstone)

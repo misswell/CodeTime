@@ -26,11 +26,11 @@ CodeTime 2.0 起默认使用**云端优先引擎（Cloud Format v3）**：
 | 按需恢复（单文件/目录/项目）、新 Mac 发现 | 已实现 | CT-155、CT-160、CT-164 |
 | 两阶段云端 GC、整包引用保护 | 已实现 | CT-163 |
 | v2→v3 迁移、旧历史保留、显式释放旧仓库 | 已实现 | CT-158、CT-162 |
-| 有界下载缓存与 iCloud 本地副本驱逐 | 已实现 | CT-156；真实 iCloud 驱逐行为未验收 |
+| 有界下载缓存与 iCloud 本地副本驱逐 | 已实现并通过签名包单 Mac 往返 | CT-156、CT-321…CT-326；真实 iCloud 驱逐后由 Provider 重新下载并通过 SHA-256 校验 |
 | Kopia 仓库、定时/手动快照、排除规则、保留策略（兼容模式） | 已实现 | 原有回归测试 |
 | SwiftUI 主界面、项目设置、时间机器、恢复、设置、菜单栏 | 已实现并编译通过 | 构建验证；未逐屏人工验收 |
 | LaunchAgent 后台代理、唤醒补跑、文件锁选主 | 已实现 | `--agent --once` 冒烟通过 |
-| Stable 单 Mac + iCloud Drive | 真机往返待验收 | 需要签名候选包和真实 iCloud 场景证据 |
+| Beta 6 单 Mac + iCloud Drive | Developer ID 签名候选通过 | 真实 Provider 上传确认、驱逐、重下载、独立目录恢复、SHA-256 与 GC 证据 |
 | 多设备历史发现 | 单机命名空间模拟通过 | 双 Mac 实测独立记录 |
 | FSEvents 实时触发 | 已实现（优化项） | CT-167；事件丢失仍由周期完整扫描兜底 |
 
@@ -77,7 +77,7 @@ Kopia 二进制（97 MB）不进入 Git 历史；`build.sh` / CI 会在缺失时
 ./Scripts/package_beta.sh
 ```
 
-本地脚本生成 ZIP、SHA-256 文件和 DMG，默认开发预览使用本地镜像。Beta 6 发布候选由 GitHub Actions 构建，需要带 iCloud entitlement 的 Developer ID 签名包、同一提交的性能报告及候选 ZIP 的真实单 Mac 往返证据。当前上传预检仍受 `4355` 阻断。 [发布检查清单](Docs/Engineering/RELEASE_CHECKLIST.md)
+本地脚本生成 ZIP、SHA-256 文件和 DMG，默认开发预览使用本地镜像。Beta 6 发布候选由 GitHub Actions 构建，需要带 iCloud entitlement 的 Developer ID 签名包、同一提交的性能报告及候选 ZIP 的真实单 Mac 往返证据。当 `URLResourceValues` 在协调写入后持续返回瞬态 `4355` 时，上传确认只会在同一 iCloud Documents scope、精确文件 URL、Provider 已上传且无上传错误的稳定 `NSMetadataQuery` 结果上放行；其余状态继续失败关闭。 [发布检查清单](Docs/Engineering/RELEASE_CHECKLIST.md)
 
 首次启动会生成恢复密钥并写入 macOS Keychain。**请立即离线保存恢复密钥**；它用于换机后解密 v3 历史。旧版恢复也用它解密 Kopia 仓库密码。
 

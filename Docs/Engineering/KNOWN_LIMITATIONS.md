@@ -6,13 +6,10 @@
 
 | 项目 | 原因 | 如何执行 |
 |---|---|---|
-| 单 Mac + iCloud Drive（Stable 门禁） | 已签名的 BetaICloud 可以访问容器，Provider 上传返回 4355 | 用候选包执行 [单 Mac 验收流程](../releases/SINGLE_MAC_ACCEPTANCE_TEMPLATE.md) |
 | 真实双 Mac 同步与恢复 | 需要第二台 Mac 和同一 iCloud 账号 | 使用 [双 Mac 验收模板](../releases/ICLOUD_ACCEPTANCE_TEMPLATE.md) 独立记录 |
 | 10 万文件排除预览（CT-036） | 默认门禁关闭，避免 CI 资源消耗 | `CODETIME_SCALE_TESTS=1 Scripts/test.sh --filter testCT036` |
 | 100 万文件扫描上限（CT-037） | 创建 100 万文件耗时且占用大量 inode | `CODETIME_STRESS_TESTS=1 Scripts/test.sh --filter testCT037`（建议独立卷；CT-138 起与常规 scale 开关分离） |
 | 磁盘满故障注入（CT-044） | 本机无可控小容量卷，无法安全制造 ENOSPC | 在独立 APFS 小容量卷或 CI 容器中运行；禁止在用户数据卷上注入 |
-| Developer ID 签名与公证 | 本环境未提供发布凭据 | 配置 `DEVELOPMENT_TEAM`、`APPLE_ID`、`NOTARY_PASSWORD` 后运行 `Scripts/package_release.sh` |
-| Stapling 与最终安装包验证 | 依赖公证结果 | `Scripts/verify_release.sh` |
 | 安装、升级、回退、卸载重装 | 需要真实安装环境与上一版本包 | 按 `RELEASE_CHECKLIST.md` 第 7 节执行 |
 | SwiftUI 界面视觉/交互验收 | 未在本环境启动应用逐屏检查 | 使用 Release 构建在 macOS 14/15 上人工检查 |
 
@@ -27,19 +24,15 @@ CT-045…CT-057、CT-058…CT-116、CT-117…CT-128、CT-129…CT-146、CT-147�
 
 ### 2.0 CodeTime 2.0 / Cloud Format v3
 
-- **真实 iCloud 未验收**：v3 的对象、包、节点、Manifest、Commit、spool 续传与恢复均由本地镜像和内存云双端测试覆盖；
-  真实 iCloud 的同步延迟、占位符下载、配额不足、账户切换、`evictUbiquitousItem` 实际释放行为未执行。
+- **单 Mac 真实 iCloud 已验收，双 Mac 与异常账户状态未验收**：v3 对象、包、节点、Manifest、Commit、spool、驱逐、重新下载和独立目录恢复已由 Developer ID 签名包在真实 iCloud 上执行；配额不足、账户切换和两台 Mac 并发同步仍未执行。
 - **双 Mac 未验收**：跨设备命名空间读取由 CT-164 在单机模拟（两个设备目录）；真实两台 Mac 的并发上传与恢复未执行。
 - **规模验收部分执行**：全随机 10 GiB 单文件、稀疏 100 GiB 单文件与 10 万小文件已真实执行，
   结果见 `V3_ACCEPTANCE_REPORT.md` §2.2；全随机 100 GB（需约 190 GB 空闲）与 1000 个
   历史版本仍未执行（磁盘空间不足）。
-- **真实 iCloud 被环境阻塞**。2026-11-30 的 2 MiB 探测返回 `NSCocoaErrorDomain 4355`。
-  2026-12-01 已用匹配的 Apple Development 描述文件签名 BetaICloud。应用取得账户 token 并定位容器，
-  2026-12-02 用同一签名包复测，Provider 上传自检仍返回 4355。单 Mac 签名候选包的驱逐、重下载和恢复 SHA-256 尚未验收。 [当前状态](ICLOUD_ACCEPTANCE_STATUS.md)
+- **iCloud 4355 采用严格交叉确认**。协调写入后 `URLResourceValues` 可能持续返回瞬态 4355；上传仅在 primary error 分支通过文件名收窄的 `NSMetadataQuery`、精确 URL、已上传、未上传中、无上传错误及连续稳定确认后放行。索引缺失或证据不完整仍失败关闭。 [当前状态](ICLOUD_ACCEPTANCE_STATUS.md)
 - **旧版回退待验收**。新版索引读取旧 v5 JSON 行。早期二进制对压缩索引行的原地读取没有兼容性保证，回退验收需要独立验证可重建索引和真实历史恢复。
-- **v3 GC 宽限期未真实验证**：两阶段逻辑由注入时钟测试；30 天真实等待与真实 iCloud 枚举完整性未执行。
-- **v3 本地副本驱逐**：`ICloudEvictionManager` 在本地镜像上会跳过非 ubiquitous 文件；真实 iCloud 上的释放结果与
-  “等待释放”提示未验收。
+- **v3 GC 真实时间宽限期未验证**：两阶段逻辑由注入时钟测试；签名包已执行真实 iCloud 单设备完成、保留引用和幂等重试，但未等待真实 30 天。
+- **v3 本地副本驱逐**：签名包已执行真实 iCloud `current → notDownloaded → current`；长时间后台等待与系统主动回收时序仍未做长时监控。
 - **旧版本临时恢复**：释放本地仓库后，恢复旧版本需要重新下载完整 v2 generation；下载时间与临时磁盘占用
   取决于旧仓库大小，界面会明确提示，但未在真实大仓库上测量。
 - **v3 跨设备去重**：每台设备写入独立命名空间；不同设备之间不做对象级去重（相同内容会在各自命名空间各存一份）。
@@ -75,8 +68,8 @@ CT-045…CT-057、CT-058…CT-116、CT-117…CT-128、CT-129…CT-146、CT-147�
 ### 2.4 Sandbox
 
 - Stable/Release 构建启用 App Sandbox、Hardened Runtime 与 iCloud entitlements。
-- Beta 为 ad-hoc 签名且不声明 iCloud，Debug 为本地开发配置；这三者的授权行为不同，不能互相替代验收。
-- Beta 用户若要使用云端功能，应使用带正确签名与 iCloud 权限的构建。
+- 普通 Beta 为 ad-hoc 签名且不声明 iCloud；BetaICloud 验收构建使用专用 Developer ID 签名与描述文件，Debug 为本地开发配置。这些授权行为不同，不能互相替代。
+- Beta 用户若要使用云端功能，应使用带正确签名与 iCloud 权限的 BetaICloud 或正式签名构建。
 
 ### 2.5 恢复
 
@@ -100,8 +93,7 @@ CT-045…CT-057、CT-058…CT-116、CT-117…CT-128、CT-129…CT-146、CT-147�
 
 | 风险 | 影响 | 缓解 |
 |---|---|---|
-| 真实 iCloud 未验收 | 极端同步时序可能与本地模拟不同 | 发布前必须完成双机验收；未完成则不发 Stable |
-| 未做公证 | 用户首次打开可能被 Gatekeeper 阻止 | Stable 脚本强制公证；缺凭据直接失败 |
+| 双 Mac 与异常账户状态未验收 | 极端跨设备同步、配额或账户切换可能与单 Mac 不同 | 双机独立验收；异常状态用真实账户条件补验 |
 | FSEvents 长时压测未做 | 极端事件丢失只能延迟触发 | 周期完整扫描兜底；数据完整性不受影响 |
 | 规模测试默认关闭 | 超大仓库性能未在 CI 持续监控 | 发布前手动运行 CT-036/037；必要时建立夜间任务 |
 | Beta ad-hoc 无 iCloud | Beta 用户无法验证云端功能 | 发布说明明确；云端验收使用 Release 构建 |

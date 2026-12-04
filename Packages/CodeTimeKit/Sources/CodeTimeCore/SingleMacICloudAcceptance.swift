@@ -35,6 +35,7 @@ public enum SingleMacICloudAcceptance {
             if fm.fileExists(atPath: context.cloud.path) {
                 try await ICloudCoordinatedFileAccess().remove(context.cloud)
             }
+            try? fm.removeItem(at: workspace)
         default: throw Failure("unknown acceptance phase")
         }
     }
@@ -225,6 +226,9 @@ public enum SingleMacICloudAcceptance {
             }
             try await expectStatus(.notDownloaded)
             let candidates = try await CloudRecoveryV3.scan(root: root, masterKey: key, access: ICloudCoordinatedFileAccess(), verifyData: true)
+            for candidate in candidates {
+                print("ICLOUD_ACCEPTANCE_DIAG recovery_candidate id=\(candidate.id) verification=\(candidate.verification) restorable=\(candidate.restorable) detail=\(candidate.detail)")
+            }
             guard candidates.first?.restorable == true else {
                 throw Failure("iCloud discovery did not finish downloading and verifying the pack")
             }
@@ -327,14 +331,18 @@ public enum SingleMacICloudAcceptance {
             }
             let created = try await collector(live).createTombstones(policies: policy)
             let later = Date().addingTimeInterval(31 * 86_400)
-            _ = try await collector(live).sweep(policies: policy, now: later)
-            _ = try await collector(live).acknowledgePendingEpochs(now: later)
-            _ = try await collector(live).sweep(policies: policy, now: later)
+            let firstSweep = try await collector(live).sweep(policies: policy, now: later)
+            let acknowledgements = try await collector(live).acknowledgePendingEpochs(now: later)
+            let secondSweep = try await collector(live).sweep(policies: policy, now: later)
             let retry = try await collector(live).sweep(policies: policy, now: later)
             let epochs = try await live.epochsStrict()
-            guard let epoch = epochs.first(where: { $0.id == created.epochID }), epoch.state == .completed,
+            let epoch = epochs.first(where: { $0.id == created.epochID })
+            let objectPresent = try await live.hasObject(objectID)
+            let packPresent = try await live.hasPack(packID)
+            print("ICLOUD_ACCEPTANCE_DIAG gc epoch=\(created.epochID) state=\(epoch?.state.rawValue ?? "missing") later=\(later.timeIntervalSince1970) createdAt=\(epoch?.createdAt.timeIntervalSince1970 ?? -1) graceUntil=\(epoch?.graceUntil.timeIntervalSince1970 ?? -1) retry_deleted_objects=\(retry.deletedObjects) retry_deleted_packs=\(retry.deletedPacks) object_present=\(objectPresent) pack_present=\(packPresent) created=\(created) first=\(firstSweep) ack=\(acknowledgements) second=\(secondSweep) retry=\(retry)")
+            guard let epoch, epoch.state == .completed,
                   retry.deletedObjects == 0, retry.deletedPacks == 0,
-                  try await live.hasObject(objectID), try await live.hasPack(packID) else {
+                  objectPresent, packPresent else {
                 throw Failure("GC completion, idempotency or retained references could not be verified")
             }
             try emit("gc_safe_single_device", [

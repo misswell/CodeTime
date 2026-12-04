@@ -10,7 +10,11 @@ enum ICloudSelfTest {
             let code = await execute()
             exit(code)
         }
-        dispatchMain()
+        // NSMetadataQuery completes its initial gathering on the main run loop.
+        // dispatchMain() services dispatch sources but does not provide the
+        // run-loop timers/ports that the iCloud query needs. This CLI-only entry
+        // mirrors the SwiftUI app's active main run loop.
+        RunLoop.main.run()
     }
 
     private static func execute() async -> Int32 {

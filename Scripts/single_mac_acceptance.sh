@@ -26,29 +26,38 @@ case "$cmd" in
     candidate="$1"; commit="$2"; output="$3"
     [[ "$commit" =~ ^[a-f0-9]{40}$ ]] || fail "commit must be a 40-character Git SHA"
     mkdir "$output"
-    scratch="$(mktemp -d "${TMPDIR:-/tmp}/codetime-release-acceptance.XXXXXXXX")"
+    # The signed, sandboxed candidate creates its own workspace inside its
+    # container. The invoking shell usually cannot create that sandbox path.
+    run_parent="${CODETIME_ACCEPTANCE_RUN_TMPDIR:-$HOME/Library/Containers/com.codetime.app/Data/tmp}"
+    scratch="$run_parent/codetime-release-acceptance-run.$(uuidgen | tr -d '-')"
+    app_scratch="$(mktemp -d "${CODETIME_ACCEPTANCE_APP_TMPDIR:-${TMPDIR:-/tmp}}/codetime-release-acceptance-app.XXXXXXXX")"
     cleanup() {
-      if [ -x "${bin:-}" ] && [ -f "$scratch/run/run.json" ]; then
-        "$bin" --icloud-release-acceptance cleanup "$scratch/run" >> "$log" 2>&1 || true
+      if [ "${CODETIME_ACCEPTANCE_KEEP_RUN:-0}" = "1" ]; then
+        echo "kept acceptance workspace: $scratch" >> "${log:-/dev/null}" 2>/dev/null || true
+      else
+        if [ -x "${bin:-}" ]; then
+          "$bin" --icloud-release-acceptance cleanup "$scratch" >> "$log" 2>&1 || true
+        fi
+        rm -rf "$scratch" 2>/dev/null || true
       fi
-      rm -rf "$scratch"
+      rm -rf "$app_scratch"
     }
     trap cleanup EXIT
-    ditto -x -k "$candidate" "$scratch"
-    app="$scratch/CodeTime.app"
+    /usr/bin/ditto --norsrc --noextattr -x -k "$candidate" "$app_scratch"
+    app="$app_scratch/CodeTime.app"
     bin="$app/Contents/MacOS/CodeTime"
     codesign --verify --deep --strict "$app"
     export CODETIME_ACCEPTANCE_CANDIDATE_SHA="$(shasum -a 256 "$candidate" | awk '{print $1}')"
     export CODETIME_ACCEPTANCE_COMMIT="$commit"
     log="$output/runtime.log"
-    "$bin" --icloud-release-acceptance backup "$scratch/run" > "$log" 2>&1 \
+    "$bin" --icloud-release-acceptance backup "$scratch" > "$log" 2>&1 \
       || { cat "$log" >&2; fail "iCloud backup run failed"; }
     crash_status=0
-    "$bin" --icloud-release-acceptance crash "$scratch/run" >> "$log" 2>&1 || crash_status=$?
+    "$bin" --icloud-release-acceptance crash "$scratch" >> "$log" 2>&1 || crash_status=$?
     [ "$crash_status" -eq 137 ] || { cat "$log" >&2; fail "expected SIGKILL during upload, got $crash_status"; }
-    "$bin" --icloud-release-acceptance verify "$scratch/run" >> "$log" 2>&1 \
+    "$bin" --icloud-release-acceptance verify "$scratch" >> "$log" 2>&1 \
       || { cat "$log" >&2; fail "iCloud verification run failed"; }
-    "$0" collect "$candidate" "$commit" "$log" "$output/evidence"
+    bash "$0" collect "$candidate" "$commit" "$log" "$output/evidence"
     ;;
 
   report)

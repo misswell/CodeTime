@@ -650,7 +650,7 @@ extension CloudObjectStoreV3: CloudGarbageCollectible {
             if try existsStrict(recordURL) {
                 let data = try await readStrict(recordURL)
                 do {
-                    var record = try JSONDecoder().decode(GCDeviceRecord.self, from: data)
+                    var record = try JSONDecoder.canonical.decode(GCDeviceRecord.self, from: data)
                     if record.deviceID != deviceID {
                         throw CloudObjectStoreV3Error.notConfirmed("设备记录 ID 不匹配：\(deviceID)")
                     }
@@ -687,7 +687,7 @@ extension CloudObjectStoreV3: CloudGarbageCollectible {
         let recordURL = layout.deviceRecordURL
         if try existsStrict(recordURL) {
             let data = try await readStrict(recordURL)
-            guard var record = try? JSONDecoder().decode(GCDeviceRecord.self, from: data) else {
+            guard var record = try? JSONDecoder.canonical.decode(GCDeviceRecord.self, from: data) else {
                 throw CloudObjectStoreV3Error.notConfirmed("device.json 不可解析")
             }
             if record.state == .retired { return }
@@ -714,7 +714,7 @@ extension CloudObjectStoreV3: CloudGarbageCollectible {
         let url = layout.epochURL(epoch.id)
         if try existsStrict(url) {
             let existingData = try await readStrict(url)
-            guard let existing = try? JSONDecoder().decode(GCEpoch.self, from: existingData) else {
+            guard let existing = try? JSONDecoder.canonical.decode(GCEpoch.self, from: existingData) else {
                 throw CloudObjectStoreV3Error.notConfirmed("GC Epoch 不可解析：\(epoch.id)")
             }
             // Only progress fields may change. The frozen plan and the required
@@ -736,7 +736,7 @@ extension CloudObjectStoreV3: CloudGarbageCollectible {
         var epochs: [GCEpoch] = []
         for name in names where name.hasSuffix(".json") {
             let data = try await readStrict(layout.epochsDir.appendingPathComponent(name))
-            do { epochs.append(try JSONDecoder().decode(GCEpoch.self, from: data)) }
+            do { epochs.append(try JSONDecoder.canonical.decode(GCEpoch.self, from: data)) }
             catch { throw CloudObjectStoreV3Error.notConfirmed("GC Epoch 损坏：\(name)") }
         }
         return epochs
@@ -758,7 +758,7 @@ extension CloudObjectStoreV3: CloudGarbageCollectible {
         for entry in entries where entry.pathExtension == "json" {
             let data = try await readStrict(entry)
             do {
-                let ack = try JSONDecoder().decode(GCEpochAck.self, from: data)
+                let ack = try JSONDecoder.canonical.decode(GCEpochAck.self, from: data)
                 acks[ack.deviceID] = ack.acknowledgedAt
             } catch {
                 throw CloudObjectStoreV3Error.notConfirmed("GC 确认记录损坏：\(entry.lastPathComponent)")
@@ -1100,7 +1100,7 @@ extension CloudObjectStoreV3 {
         guard try existsStrict(url) else { return nil }
         let data = try await readStrict(url)
         do {
-            return try JSONDecoder().decode(GCDeviceBarrier.self, from: data)
+            return try JSONDecoder.canonical.decode(GCDeviceBarrier.self, from: data)
         } catch {
             throw CloudObjectStoreV3Error.notConfirmed("GC Barrier 损坏：\(epochID)/\(deviceID)")
         }
@@ -1116,7 +1116,7 @@ extension CloudObjectStoreV3 {
             for entry in entries where entry.pathExtension == "json" {
                 let data = try await readStrict(entry)
                 do {
-                    barriers.append(try JSONDecoder().decode(GCDeviceBarrier.self, from: data))
+                    barriers.append(try JSONDecoder.canonical.decode(GCDeviceBarrier.self, from: data))
                 } catch {
                     throw CloudObjectStoreV3Error.notConfirmed("GC Barrier 损坏：\(entry.lastPathComponent)")
                 }
@@ -1142,7 +1142,7 @@ extension CloudObjectStoreV3 {
             guard case .exists(let files) = entries else { continue }
             for file in files where file.pathExtension == "json" {
                 let data = try await readStrict(file)
-                let barrier = try JSONDecoder().decode(GCDeviceBarrier.self, from: data)
+                let barrier = try JSONDecoder.canonical.decode(GCDeviceBarrier.self, from: data)
                 if barrier.phase != .released {
                     blocked.formUnion(barrier.candidateSnapshotIDs)
                 }

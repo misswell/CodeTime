@@ -29,15 +29,25 @@ public struct UbiquitousUploadTracker: CloudUploadTracking {
     }
 
     public func waitForUpload(_ url: URL, timeout: TimeInterval) async throws {
-        try await waitForUpload(url, timeout: timeout) {
-            try observation(of: url, stage: "provider-poll")
+        let metadataQuery = await UbiquitousMetadataQueryFallback()
+        do {
+            try await waitForUpload(url, timeout: timeout) {
+                try observation(of: url, stage: "provider-poll")
+            } metadataObserving: {
+                await metadataQuery.observation(of: $0, diagnostics: diagnostics)
+            }
+            await metadataQuery.stop()
+        } catch {
+            await metadataQuery.stop()
+            throw error
         }
     }
 
     func waitForUpload(
         _ url: URL,
         timeout: TimeInterval,
-        observing: @escaping @Sendable () throws -> UbiquitousUploadObservation
+        observing: @escaping @Sendable () throws -> UbiquitousUploadObservation,
+        metadataObserving: (@Sendable (URL) async -> UbiquitousUploadObservation?)? = nil
     ) async throws {
         let deadline = Date().addingTimeInterval(timeout)
         var firstUploadedAt: Date?
@@ -58,7 +68,18 @@ public struct UbiquitousUploadTracker: CloudUploadTracking {
                     // cloudd may report 4355 immediately after a coordinated write
                     // while the item is still entering its upload queue. Keep polling
                     // until the deadline and never publish on an unconfirmed result.
-                    firstUploadedAt = nil
+                    if let crossCheck = await metadataObserving?(url),
+                       case let .ubiquitous(crossCheckedUploaded, crossCheckError) = crossCheck,
+                       crossCheckedUploaded,
+                       crossCheckError == nil {
+                        if let first = firstUploadedAt,
+                           Date().timeIntervalSince(first) >= 0.2 {
+                            return
+                        }
+                        firstUploadedAt = firstUploadedAt ?? Date()
+                    } else {
+                        firstUploadedAt = nil
+                    }
                 } else if isUploaded {
                     if let first = firstUploadedAt, Date().timeIntervalSince(first) >= 0.2 {
                         return
@@ -123,6 +144,99 @@ public struct UbiquitousUploadTracker: CloudUploadTracking {
     }
 }
 
+enum UbiquitousMetadataQueryConfiguration {
+    static func predicate(for url: URL) -> NSPredicate {
+        NSPredicate(format: "%K == %@", NSMetadataItemFSNameKey, url.lastPathComponent)
+    }
+}
+
+/// A strict, lazy NSMetadataQuery fallback for the stale URLResourceValues
+/// snapshot that can follow a coordinated ubiquitous write. It is only created
+/// and queried after the primary provider read reports an upload error.
+@MainActor
+private final class UbiquitousMetadataQueryFallback {
+    private var query: NSMetadataQuery?
+    private var queryStarted = false
+    private var filename: String?
+
+    func observation(
+        of url: URL,
+        diagnostics: ICloudUploadDiagnostics?
+    ) -> UbiquitousUploadObservation? {
+        let query = preparedQuery(for: url, diagnostics: diagnostics)
+        query.disableUpdates()
+        defer { query.enableUpdates() }
+
+        let expectedPath = url.standardizedFileURL.path
+        let matches: [NSMetadataItem] = query.results.compactMap { value in
+            guard let item = value as? NSMetadataItem else { return nil }
+            let itemURL = item.value(forAttribute: NSMetadataItemURLKey) as? URL
+                ?? (item.value(forAttribute: NSMetadataItemPathKey) as? String)
+                    .map { URL(fileURLWithPath: $0) }
+            guard itemURL?.standardizedFileURL.path == expectedPath else { return nil }
+            return item
+        }
+        guard matches.count == 1, let item = matches.first else {
+            diagnostics?.record("provider-metadata-query", fields: [
+                "queryStarted": queryStarted,
+                "queryCount": query.resultCount,
+                "exactMatchCount": matches.count,
+                "confirmedUploaded": false,
+            ])
+            return nil
+        }
+
+        let isUploaded = (item.value(forAttribute: NSMetadataUbiquitousItemIsUploadedKey) as? NSNumber)?.boolValue
+        let isUploading = (item.value(forAttribute: NSMetadataUbiquitousItemIsUploadingKey) as? NSNumber)?.boolValue
+        let uploadingError = item.value(forAttribute: NSMetadataUbiquitousItemUploadingErrorKey) as? NSError
+        let confirmed = isUploaded == true && isUploading == false && uploadingError == nil
+        diagnostics?.record("provider-metadata-query", fields: [
+            "queryStarted": queryStarted,
+            "queryCount": query.resultCount,
+            "exactMatchCount": matches.count,
+            "isUploaded": isUploaded.map { $0 as Any } ?? NSNull(),
+            "isUploading": isUploading.map { $0 as Any } ?? NSNull(),
+            "confirmedUploaded": confirmed,
+        ], error: uploadingError)
+        guard let isUploaded, let isUploading else { return nil }
+        return .ubiquitous(
+            isUploaded: isUploaded && !isUploading && uploadingError == nil,
+            uploadingError: uploadingError
+        )
+    }
+
+    func stop() {
+        query?.stop()
+        query = nil
+        queryStarted = false
+        filename = nil
+    }
+
+    private func preparedQuery(
+        for url: URL,
+        diagnostics: ICloudUploadDiagnostics?
+    ) -> NSMetadataQuery {
+        if let query, filename == url.lastPathComponent { return query }
+        query?.stop()
+        let query = NSMetadataQuery()
+        query.searchScopes = [NSMetadataQueryUbiquitousDocumentsScope]
+        // Limit the provider-side index scan to the one random/content-addressed
+        // filename, then enforce the exact standardized URL below. If the item
+        // is not indexed yet, the writer keeps polling until its deadline.
+        query.predicate = UbiquitousMetadataQueryConfiguration.predicate(for: url)
+        query.notificationBatchingInterval = 0.2
+        queryStarted = query.start()
+        if !queryStarted {
+            diagnostics?.record("provider-metadata-query-start", fields: [
+                "started": false,
+            ])
+        }
+        self.query = query
+        filename = url.lastPathComponent
+        return query
+    }
+}
+
 func providerErrorDetail(_ error: Error) -> String {
     let value = error as NSError
     let detail = "\(value.domain) \(value.code)：\(value.localizedDescription)"
@@ -138,6 +252,15 @@ public enum CloudItemState: Sendable, Equatable {
     case notDownloaded
     case downloading
     case unavailable(String)
+}
+
+/// A value snapshot of the provider download state. Keeping this separate from
+/// `URLResourceValues` lets the regression test model a cached URL versus the
+/// fresh URL used by the production polling loop.
+struct UbiquitousDownloadObservation: @unchecked Sendable {
+    var isUbiquitousItem: Bool?
+    var status: URLUbiquitousItemDownloadingStatus?
+    var error: NSError?
 }
 
 public enum UbiquitousFiles {
@@ -175,54 +298,78 @@ public enum UbiquitousFiles {
     }
 
     public static func ensureDownloaded(_ url: URL, timeout: TimeInterval = 300) async throws {
-        let keys: Set<URLResourceKey> = [
-            .isUbiquitousItemKey,
-            .ubiquitousItemDownloadingStatusKey,
-            .ubiquitousItemDownloadingErrorKey,
-        ]
-        let initial: URLResourceValues
-        do {
-            initial = try url.resourceValues(forKeys: keys)
-        } catch {
-            throw CloudStoreError.metadataUnavailable("\(url.lastPathComponent)：\(error.localizedDescription)")
-        }
+        let initial = try downloadObservation(of: url)
+        try await waitForConfirmedDownload(
+            url,
+            timeout: timeout,
+            initial: initial,
+            refreshURL: { URL(fileURLWithPath: $0.path) },
+            observe: downloadObservation,
+            startDownload: {
+                do { try FileManager.default.startDownloadingUbiquitousItem(at: $0) }
+                catch {
+                    throw CloudStoreError.notDownloaded("\($0.lastPathComponent)：\(error.localizedDescription)")
+                }
+            },
+            pause: {
+                try await Task.sleep(nanoseconds: 300_000_000)
+            }
+        )
+    }
+
+    static func waitForConfirmedDownload(
+        _ url: URL,
+        timeout: TimeInterval,
+        initial: UbiquitousDownloadObservation,
+        refreshURL: @escaping @Sendable (URL) -> URL,
+        observe: @escaping @Sendable (URL) throws -> UbiquitousDownloadObservation,
+        startDownload: @escaping @Sendable (URL) throws -> Void,
+        pause: @escaping @Sendable () async throws -> Void
+    ) async throws {
         guard initial.isUbiquitousItem == true else {
             guard FileManager.default.fileExists(atPath: url.path) else {
                 throw CloudStoreError.metadataUnavailable("\(url.lastPathComponent)：文件不存在")
             }
             return
         }
-        if initial.ubiquitousItemDownloadingStatus == .current
-            || initial.ubiquitousItemDownloadingStatus == .downloaded {
+        if initial.status == .current || initial.status == .downloaded {
             return
         }
-        if let error = initial.ubiquitousItemDownloadingError {
+        if let error = initial.error {
             throw CloudStoreError.notDownloaded("\(url.lastPathComponent)：\(error.localizedDescription)")
         }
-        do {
-            try FileManager.default.startDownloadingUbiquitousItem(at: url)
-        } catch {
-            throw CloudStoreError.notDownloaded("\(url.lastPathComponent)：\(error.localizedDescription)")
-        }
+        try startDownload(url)
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             try Task.checkCancellation()
-            let current: URLResourceValues
-            do {
-                current = try url.resourceValues(forKeys: keys)
-            } catch {
-                throw CloudStoreError.metadataUnavailable("\(url.lastPathComponent)：\(error.localizedDescription)")
-            }
-            if let error = current.ubiquitousItemDownloadingError {
+            let current = try observe(refreshURL(url))
+            if let error = current.error {
                 throw CloudStoreError.notDownloaded("\(url.lastPathComponent)：\(error.localizedDescription)")
             }
-            if current.ubiquitousItemDownloadingStatus == .current
-                || current.ubiquitousItemDownloadingStatus == .downloaded {
+            if current.status == .current || current.status == .downloaded {
                 return
             }
-            try await Task.sleep(nanoseconds: 300_000_000)
+            try await pause()
         }
         throw CloudStoreError.notDownloaded(url.lastPathComponent)
+    }
+
+    private static func downloadObservation(of url: URL) throws -> UbiquitousDownloadObservation {
+        let keys: Set<URLResourceKey> = [
+            .isUbiquitousItemKey,
+            .ubiquitousItemDownloadingStatusKey,
+            .ubiquitousItemDownloadingErrorKey,
+        ]
+        do {
+            let values = try url.resourceValues(forKeys: keys)
+            return UbiquitousDownloadObservation(
+                isUbiquitousItem: values.isUbiquitousItem,
+                status: values.ubiquitousItemDownloadingStatus,
+                error: values.ubiquitousItemDownloadingError as NSError?
+            )
+        } catch {
+            throw CloudStoreError.metadataUnavailable("\(url.lastPathComponent)：\(error.localizedDescription)")
+        }
     }
 }
 

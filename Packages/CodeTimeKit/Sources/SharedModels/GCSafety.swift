@@ -253,3 +253,13 @@ public extension JSONEncoder {
         return encoder
     }
 }
+
+public extension JSONDecoder {
+    /// Companion to `JSONEncoder.canonical` for durable GC records whose dates
+    /// are encoded as milliseconds since the Unix epoch.
+    static var canonical: JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .millisecondsSince1970
+        return decoder
+    }
+}
