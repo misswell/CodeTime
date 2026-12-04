@@ -164,7 +164,7 @@ final class FifthRoundRegressionTests: XCTestCase {
         let content = """
         - 发布 tag：\(tag)
         - 构建 commit：\(commit ?? "7d5c3a1b9e2f4a6b8c0d1e2f3a4b5c6d7e8f9a0b")
-        \(sha.map { "- Candidate Artifact：CodeTime-1.0.0-macos-universal.zip\n- Candidate Artifact SHA-256：\($0)" } ?? "- Candidate Artifact：（未填写）")
+        \(sha.map { "- Candidate Artifact：Temvra-1.0.0-macos-universal.zip\n- Candidate Artifact SHA-256：\($0)" } ?? "- Candidate Artifact：（未填写）")
         - 执行时间：2026-11-08 12:00:00
         - 执行人：tester
 

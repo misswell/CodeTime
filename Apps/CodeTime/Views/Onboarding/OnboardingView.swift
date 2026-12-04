@@ -72,7 +72,7 @@ struct OnboardingView: View {
                     .foregroundStyle(.white)
             }
             VStack(alignment: .leading, spacing: 1) {
-                Text("CodeTime")
+                Text("Temvra")
                     .font(.system(size: 16, weight: .bold, design: .rounded))
                 Text("macOS 原生代码时间机器")
                     .font(.caption2)
@@ -116,7 +116,7 @@ struct OnboardingView: View {
         case .storage: return "继续"
         case .projects: return "继续"
         case .recoveryKey: return "继续"
-        case .firstBackup: return model.firstBackup.isFinished ? "进入 CodeTime" : "首次备份进行中…"
+        case .firstBackup: return model.firstBackup.isFinished ? "进入 Temvra" : "首次备份进行中…"
         }
     }
 
@@ -142,7 +142,7 @@ struct OnboardingView: View {
                 VStack(alignment: .leading, spacing: 7) {
                     Text("保护你的代码项目")
                         .font(.system(size: 26, weight: .bold, design: .rounded))
-                    Text("CodeTime 自动保存项目历史版本，即使误删文件、改错代码或更换 Mac，也能找回之前的版本。")
+                    Text("Temvra 自动保存项目历史版本，即使误删文件、改错代码或更换 Mac，也能找回之前的版本。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -757,7 +757,7 @@ struct CloudRecoverySheet: View {
                             .disabled(isRestoring || isScanning || isDetecting)
                     }
                     HStack(spacing: 8) {
-                        Text("CodeTime 会自动使用 iCloud Drive / CodeTime，无需手动选择文件夹。")
+                        Text("Temvra 会自动使用 iCloud Drive / CodeTime 数据目录，无需手动选择文件夹。")
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
                         Spacer()
@@ -1070,7 +1070,7 @@ struct CloudRecoverySheet: View {
         }
     }
 
-    /// CT-136: find the CodeTime folder in iCloud automatically. Only when the
+    /// CT-136: find the legacy CodeTime data folder in iCloud automatically.
     /// build/account/container cannot be used do we ask the user for a folder.
     private func autoDetectStorage() async {
         isDetecting = true
@@ -1093,8 +1093,8 @@ struct CloudRecoverySheet: View {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.canCreateDirectories = false
-        panel.prompt = "选择 CodeTime 目录"
-        panel.message = "选择 iCloud Drive 或本地镜像中的 CodeTime 文件夹"
+        panel.prompt = "选择 CodeTime 数据目录"
+        panel.message = "选择 iCloud Drive 或本地镜像中的 CodeTime 数据文件夹（Temvra 继续沿用）"
         if panel.runModal() == .OK {
             storageRoot = panel.url
             knownICloudRoot = false
@@ -1119,9 +1119,9 @@ struct CloudRecoverySheet: View {
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
         panel.prompt = "选择恢复位置"
-        panel.message = "选择恢复项目的父文件夹；CodeTime 会在其中创建项目目录"
+        panel.message = "选择恢复项目的父文件夹；Temvra 会在其中创建项目目录"
         guard panel.runModal() == .OK, let parent = panel.url else { return }
-        let destination = parent.appendingPathComponent("CodeTime-恢复-\(candidate.projectID.uuidString.prefix(8))")
+        let destination = parent.appendingPathComponent("Temvra-恢复-\(candidate.projectID.uuidString.prefix(8))")
         isRestoring = true
         errorMessage = nil
         Task {

@@ -7,28 +7,28 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		0F714445033CE5DE4BC38810 /* DiffViewerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 201D4855E5D218F44128F44D /* DiffViewerView.swift */; };
-		13600CE7028A4DCF5F00C634 /* ICloudSelfTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3730303C8FC66E16FCDA797C /* ICloudSelfTest.swift */; };
-		170990406D54A87653CA7BC2 /* ProjectEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC338252E04354F9D8F7F262 /* ProjectEditorView.swift */; };
-		30E9183BD3AD0EAC6EE17CBA /* Diagnostics in Frameworks */ = {isa = PBXBuildFile; productRef = 20E01511A7378FF76924FDFD /* Diagnostics */; };
-		49674D9C805C77DB24BFF5CD /* AgentRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8FCB9BCCA0B5B0D38CE735F3 /* AgentRunner.swift */; };
-		5B26C1D966C6888041D216A2 /* CodeTimeCore in Frameworks */ = {isa = PBXBuildFile; productRef = 4DF37BABEB36A0E23C290B96 /* CodeTimeCore */; };
-		5EA8B895E82ADC7F215F8065 /* ActivityRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0C5235DB6AE3A2CA20C30CDB /* ActivityRow.swift */; };
-		636D01EF09841ADEE5E69567 /* ProjectsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3BFA15193D6B5284A97C7E9 /* ProjectsView.swift */; };
-		67B575FFD2E296E65D5B2A09 /* DashboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 903B20DD0563F4788DC94BE1 /* DashboardView.swift */; };
-		6972BC7E633C67571929F7AE /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE046E3C80125C9970016D99 /* AppModel.swift */; };
-		77EE400A02E96AE065697AFE /* TimelineView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7CB37B2107E0A7F3F3619BC8 /* TimelineView.swift */; };
-		93A2BBFBAF8A3F09712BE505 /* DesignSystem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 79A0F006315E5B825ED73B4D /* DesignSystem.swift */; };
-		A656CC23CFDF50754BC77AAE /* LaunchAgentManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = F680740EF9F5365BF14C45E8 /* LaunchAgentManager.swift */; };
-		ADF4BAE24FD9F49085466553 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E382B9BD58BBA805236E863 /* SettingsView.swift */; };
-		B763CB9344A0572269FCBEA3 /* RestoreSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5874F154F37949185331A070 /* RestoreSheet.swift */; };
-		C9CFEA9EB5571EF92591BEBE /* LineDiff.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE05E2FCE14E241C58C80575 /* LineDiff.swift */; };
-		CC278B288280CB3FC384FF2C /* BackupEngine in Frameworks */ = {isa = PBXBuildFile; productRef = 9F1CFB3B4F02F6A98299874E /* BackupEngine */; };
-		DB41E79A8CFB3F498F0FFCA7 /* Kopia in Resources */ = {isa = PBXBuildFile; fileRef = C28631B81A40CCA3A22A3C05 /* Kopia */; };
-		DF119735A5E4C6484B6EDCAB /* CodeTimeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13327DE188950797D28C8FB6 /* CodeTimeApp.swift */; };
-		E0ED927DB482F192B1895F10 /* SharedModels in Frameworks */ = {isa = PBXBuildFile; productRef = 781FD7BBCEE67B33C5D50B46 /* SharedModels */; };
-		F110351B6C78FBC2ED9C8C65 /* OnboardingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95BFDDD7C50EC99FEC217DE3 /* OnboardingView.swift */; };
-		F274CADDCA514C92FBEBCE64 /* ActivityView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49B66F0026ECDDBF0F2216E8 /* ActivityView.swift */; };
+		08A27F1DEF730E79F4CB31C2 /* CodeTimeCore in Frameworks */ = {isa = PBXBuildFile; productRef = EEE66A8E48AB16B383AA35BA /* CodeTimeCore */; };
+		100F1BC0923D39461F267415 /* Kopia in Resources */ = {isa = PBXBuildFile; fileRef = C28631B81A40CCA3A22A3C05 /* Kopia */; };
+		12D549042680E8AE2C6FE59D /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE046E3C80125C9970016D99 /* AppModel.swift */; };
+		1C66512E9F4DC5B5AEF06C53 /* LaunchAgentManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = F680740EF9F5365BF14C45E8 /* LaunchAgentManager.swift */; };
+		254CA20A4A749B97C5A84EC8 /* ActivityRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0C5235DB6AE3A2CA20C30CDB /* ActivityRow.swift */; };
+		2B863A0C058EF15810E12C1F /* RestoreSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5874F154F37949185331A070 /* RestoreSheet.swift */; };
+		47EBF6D42FE51C6BE50A47CB /* TimelineView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7CB37B2107E0A7F3F3619BC8 /* TimelineView.swift */; };
+		4E0CA80E86593C27E9AFAFB9 /* CodeTimeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13327DE188950797D28C8FB6 /* CodeTimeApp.swift */; };
+		523A75776D848F733774B966 /* DashboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 903B20DD0563F4788DC94BE1 /* DashboardView.swift */; };
+		5F00F68BB57398A6F43F2298 /* SharedModels in Frameworks */ = {isa = PBXBuildFile; productRef = 8CC7F80578DBCA10307E9F41 /* SharedModels */; };
+		6221E94525612F02A349C095 /* Diagnostics in Frameworks */ = {isa = PBXBuildFile; productRef = DCA52E1B24B8B3FFF3892230 /* Diagnostics */; };
+		788F168CD87E8EF1EEECF58C /* ICloudSelfTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3730303C8FC66E16FCDA797C /* ICloudSelfTest.swift */; };
+		80BC7B12C1D9E6F2DB5BED93 /* ProjectsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3BFA15193D6B5284A97C7E9 /* ProjectsView.swift */; };
+		9A141E03E60A9D27E83BFA8F /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E382B9BD58BBA805236E863 /* SettingsView.swift */; };
+		9CDD9FC311A288D2B6C13AB3 /* BackupEngine in Frameworks */ = {isa = PBXBuildFile; productRef = 997EFB842A2F8727308AAECF /* BackupEngine */; };
+		C24937FE3B5E35FC7BD491D8 /* LineDiff.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE05E2FCE14E241C58C80575 /* LineDiff.swift */; };
+		C2D978CC07AA0F91D528E445 /* ProjectEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC338252E04354F9D8F7F262 /* ProjectEditorView.swift */; };
+		D39F141C3F9AEFFF3A226577 /* AgentRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8FCB9BCCA0B5B0D38CE735F3 /* AgentRunner.swift */; };
+		EC6471A932F3F599AE352F7F /* DiffViewerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 201D4855E5D218F44128F44D /* DiffViewerView.swift */; };
+		F0629FB119826273D14BE79F /* ActivityView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49B66F0026ECDDBF0F2216E8 /* ActivityView.swift */; };
+		F84EC725ED6E0322AD219EA2 /* OnboardingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95BFDDD7C50EC99FEC217DE3 /* OnboardingView.swift */; };
+		F99A389333D06478E78B571B /* DesignSystem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 79A0F006315E5B825ED73B4D /* DesignSystem.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -45,7 +45,6 @@
 		6FBD23232D0DBCFE95E7D4C3 /* CodeTime.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CodeTime.entitlements; sourceTree = "<group>"; };
 		79A0F006315E5B825ED73B4D /* DesignSystem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesignSystem.swift; sourceTree = "<group>"; };
 		7CB37B2107E0A7F3F3619BC8 /* TimelineView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimelineView.swift; sourceTree = "<group>"; };
-		88E426C0B16E8FB61094309C /* CodeTime.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = CodeTime.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		8FCB9BCCA0B5B0D38CE735F3 /* AgentRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentRunner.swift; sourceTree = "<group>"; };
 		903B20DD0563F4788DC94BE1 /* DashboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DashboardView.swift; sourceTree = "<group>"; };
 		95BFDDD7C50EC99FEC217DE3 /* OnboardingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingView.swift; sourceTree = "<group>"; };
@@ -55,18 +54,19 @@
 		C28631B81A40CCA3A22A3C05 /* Kopia */ = {isa = PBXFileReference; lastKnownFileType = folder; name = Kopia; path = Resources/Kopia; sourceTree = SOURCE_ROOT; };
 		C9B15B024617A29B7B0202E0 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		CE046E3C80125C9970016D99 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
+		E4B045AD0BB8A8FA25EAC59D /* Temvra.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Temvra.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		F680740EF9F5365BF14C45E8 /* LaunchAgentManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LaunchAgentManager.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
-		FC740FB117D227A85F8E4A62 /* Frameworks */ = {
+		9542381CE82D5EC71ECF98D0 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				5B26C1D966C6888041D216A2 /* CodeTimeCore in Frameworks */,
-				E0ED927DB482F192B1895F10 /* SharedModels in Frameworks */,
-				CC278B288280CB3FC384FF2C /* BackupEngine in Frameworks */,
-				30E9183BD3AD0EAC6EE17CBA /* Diagnostics in Frameworks */,
+				08A27F1DEF730E79F4CB31C2 /* CodeTimeCore in Frameworks */,
+				5F00F68BB57398A6F43F2298 /* SharedModels in Frameworks */,
+				9CDD9FC311A288D2B6C13AB3 /* BackupEngine in Frameworks */,
+				6221E94525612F02A349C095 /* Diagnostics in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -213,7 +213,7 @@
 		C9A5EDE19B5B7EC4B1F50744 /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				88E426C0B16E8FB61094309C /* CodeTime.app */,
+				E4B045AD0BB8A8FA25EAC59D /* Temvra.app */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -234,28 +234,28 @@
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
-		48B2DFB1766B05487B1BAA05 /* CodeTime */ = {
+		BB5FBC5027B7B0E2B62C8771 /* Temvra */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = 130218A985EC6FF18068F28C /* Build configuration list for PBXNativeTarget "CodeTime" */;
+			buildConfigurationList = 6B5D902FFAF5384DA853B76D /* Build configuration list for PBXNativeTarget "Temvra" */;
 			buildPhases = (
-				3D9C81BA012909A6EE46736B /* Sources */,
-				3F3985CE99BF07E0B753E02F /* Resources */,
-				FC740FB117D227A85F8E4A62 /* Frameworks */,
-				C5C27497DBA1B722ECBBCEB4 /* Bundle Agent and Sign Nested Binaries */,
+				845434787A86FD0B1D55E0A6 /* Sources */,
+				156C9A75CC16D0202D5B0ECE /* Resources */,
+				9542381CE82D5EC71ECF98D0 /* Frameworks */,
+				176683229DF7EE7A4D74FB6C /* Bundle Agent and Sign Nested Binaries */,
 			);
 			buildRules = (
 			);
 			dependencies = (
 			);
-			name = CodeTime;
+			name = Temvra;
 			packageProductDependencies = (
-				4DF37BABEB36A0E23C290B96 /* CodeTimeCore */,
-				781FD7BBCEE67B33C5D50B46 /* SharedModels */,
-				9F1CFB3B4F02F6A98299874E /* BackupEngine */,
-				20E01511A7378FF76924FDFD /* Diagnostics */,
+				EEE66A8E48AB16B383AA35BA /* CodeTimeCore */,
+				8CC7F80578DBCA10307E9F41 /* SharedModels */,
+				997EFB842A2F8727308AAECF /* BackupEngine */,
+				DCA52E1B24B8B3FFF3892230 /* Diagnostics */,
 			);
-			productName = CodeTime;
-			productReference = 88E426C0B16E8FB61094309C /* CodeTime.app */;
+			productName = Temvra;
+			productReference = E4B045AD0BB8A8FA25EAC59D /* Temvra.app */;
 			productType = "com.apple.product-type.application";
 		};
 /* End PBXNativeTarget section */
@@ -267,7 +267,7 @@
 				BuildIndependentTargetsInParallel = YES;
 				LastUpgradeCheck = 1430;
 				TargetAttributes = {
-					48B2DFB1766B05487B1BAA05 = {
+					BB5FBC5027B7B0E2B62C8771 = {
 						ProvisioningStyle = Manual;
 					};
 				};
@@ -289,24 +289,24 @@
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
-				48B2DFB1766B05487B1BAA05 /* CodeTime */,
+				BB5FBC5027B7B0E2B62C8771 /* Temvra */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
-		3F3985CE99BF07E0B753E02F /* Resources */ = {
+		156C9A75CC16D0202D5B0ECE /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				DB41E79A8CFB3F498F0FFCA7 /* Kopia in Resources */,
+				100F1BC0923D39461F267415 /* Kopia in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
-		C5C27497DBA1B722ECBBCEB4 /* Bundle Agent and Sign Nested Binaries */ = {
+		176683229DF7EE7A4D74FB6C /* Bundle Agent and Sign Nested Binaries */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
@@ -328,40 +328,54 @@
 /* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
-		3D9C81BA012909A6EE46736B /* Sources */ = {
+		845434787A86FD0B1D55E0A6 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				5EA8B895E82ADC7F215F8065 /* ActivityRow.swift in Sources */,
-				F274CADDCA514C92FBEBCE64 /* ActivityView.swift in Sources */,
-				49674D9C805C77DB24BFF5CD /* AgentRunner.swift in Sources */,
-				6972BC7E633C67571929F7AE /* AppModel.swift in Sources */,
-				DF119735A5E4C6484B6EDCAB /* CodeTimeApp.swift in Sources */,
-				67B575FFD2E296E65D5B2A09 /* DashboardView.swift in Sources */,
-				93A2BBFBAF8A3F09712BE505 /* DesignSystem.swift in Sources */,
-				0F714445033CE5DE4BC38810 /* DiffViewerView.swift in Sources */,
-				13600CE7028A4DCF5F00C634 /* ICloudSelfTest.swift in Sources */,
-				A656CC23CFDF50754BC77AAE /* LaunchAgentManager.swift in Sources */,
-				C9CFEA9EB5571EF92591BEBE /* LineDiff.swift in Sources */,
-				F110351B6C78FBC2ED9C8C65 /* OnboardingView.swift in Sources */,
-				170990406D54A87653CA7BC2 /* ProjectEditorView.swift in Sources */,
-				636D01EF09841ADEE5E69567 /* ProjectsView.swift in Sources */,
-				B763CB9344A0572269FCBEA3 /* RestoreSheet.swift in Sources */,
-				ADF4BAE24FD9F49085466553 /* SettingsView.swift in Sources */,
-				77EE400A02E96AE065697AFE /* TimelineView.swift in Sources */,
+				254CA20A4A749B97C5A84EC8 /* ActivityRow.swift in Sources */,
+				F0629FB119826273D14BE79F /* ActivityView.swift in Sources */,
+				D39F141C3F9AEFFF3A226577 /* AgentRunner.swift in Sources */,
+				12D549042680E8AE2C6FE59D /* AppModel.swift in Sources */,
+				4E0CA80E86593C27E9AFAFB9 /* CodeTimeApp.swift in Sources */,
+				523A75776D848F733774B966 /* DashboardView.swift in Sources */,
+				F99A389333D06478E78B571B /* DesignSystem.swift in Sources */,
+				EC6471A932F3F599AE352F7F /* DiffViewerView.swift in Sources */,
+				788F168CD87E8EF1EEECF58C /* ICloudSelfTest.swift in Sources */,
+				1C66512E9F4DC5B5AEF06C53 /* LaunchAgentManager.swift in Sources */,
+				C24937FE3B5E35FC7BD491D8 /* LineDiff.swift in Sources */,
+				F84EC725ED6E0322AD219EA2 /* OnboardingView.swift in Sources */,
+				C2D978CC07AA0F91D528E445 /* ProjectEditorView.swift in Sources */,
+				80BC7B12C1D9E6F2DB5BED93 /* ProjectsView.swift in Sources */,
+				2B863A0C058EF15810E12C1F /* RestoreSheet.swift in Sources */,
+				9A141E03E60A9D27E83BFA8F /* SettingsView.swift in Sources */,
+				47EBF6D42FE51C6BE50A47CB /* TimelineView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin XCBuildConfiguration section */
-		6FF9D3E5EB685CDF6F7C3796 /* BetaICloud */ = {
+		06886AC37E5FDD39203EA2EE /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = "Apps/CodeTime/CodeTime-Debug.entitlements";
+				COMBINE_HIDPI_IMAGES = YES;
+				INFOPLIST_FILE = Apps/CodeTime/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = com.codetime.app;
+				PRODUCT_NAME = Temvra;
+				SDKROOT = macosx;
+			};
+			name = Debug;
+		};
+		326E459B03ED721C996F20C1 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ARCHS = "arm64 x86_64";
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = Apps/CodeTime/CodeTime.entitlements;
-				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_IDENTITY = "Developer ID Application";
 				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
@@ -371,11 +385,11 @@
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
 				ONLY_ACTIVE_ARCH = NO;
 				PRODUCT_BUNDLE_IDENTIFIER = com.codetime.app;
-				PRODUCT_NAME = CodeTime;
-				PROVISIONING_PROFILE_SPECIFIER = "$(CODETIME_PROVISIONING_PROFILE)";
+				PRODUCT_NAME = Temvra;
+				PROVISIONING_PROFILE_SPECIFIER = "";
 				SDKROOT = macosx;
 			};
-			name = BetaICloud;
+			name = Release;
 		};
 		840224C0D5CE2C1AF73F46DC /* Beta */ = {
 			isa = XCBuildConfiguration;
@@ -441,6 +455,48 @@
 			};
 			name = Beta;
 		};
+		AFCF9414553731F31064E228 /* Beta */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = "arm64 x86_64";
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = "Apps/CodeTime/CodeTime-Beta.entitlements";
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
+				CODE_SIGN_STYLE = Manual;
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_HARDENED_RUNTIME = NO;
+				INFOPLIST_FILE = Apps/CodeTime/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
+				ONLY_ACTIVE_ARCH = NO;
+				PRODUCT_BUNDLE_IDENTIFIER = com.codetime.app;
+				PRODUCT_NAME = Temvra;
+				SDKROOT = macosx;
+			};
+			name = Beta;
+		};
+		B495E9AB6EFD11F47ADC79D9 /* BetaICloud */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = "arm64 x86_64";
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Apps/CodeTime/CodeTime.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
+				CODE_SIGN_STYLE = Manual;
+				COMBINE_HIDPI_IMAGES = YES;
+				DEVELOPMENT_TEAM = U8U443D7ZL;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = Apps/CodeTime/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
+				ONLY_ACTIVE_ARCH = NO;
+				PRODUCT_BUNDLE_IDENTIFIER = com.codetime.app;
+				PRODUCT_NAME = Temvra;
+				PROVISIONING_PROFILE_SPECIFIER = "$(CODETIME_PROVISIONING_PROFILE)";
+				SDKROOT = macosx;
+			};
+			name = BetaICloud;
+		};
 		BF19886DE8CF2AF1E8AB41B4 /* BetaICloud */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -505,20 +561,6 @@
 			};
 			name = BetaICloud;
 		};
-		C999C91B2BC81E205A109552 /* Debug */ = {
-			isa = XCBuildConfiguration;
-			buildSettings = {
-				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				CODE_SIGN_ENTITLEMENTS = "Apps/CodeTime/CodeTime-Debug.entitlements";
-				COMBINE_HIDPI_IMAGES = YES;
-				INFOPLIST_FILE = Apps/CodeTime/Info.plist;
-				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
-				PRODUCT_BUNDLE_IDENTIFIER = com.codetime.app;
-				PRODUCT_NAME = CodeTime;
-				SDKROOT = macosx;
-			};
-			name = Debug;
-		};
 		CB54120BE34A135C902AFBE3 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -580,28 +622,6 @@
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_STRICT_CONCURRENCY = minimal;
 				SWIFT_VERSION = 5.0;
-			};
-			name = Release;
-		};
-		DF4CD403162AC366427C9562 /* Release */ = {
-			isa = XCBuildConfiguration;
-			buildSettings = {
-				ARCHS = "arm64 x86_64";
-				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				CODE_SIGN_ENTITLEMENTS = Apps/CodeTime/CodeTime.entitlements;
-				CODE_SIGN_IDENTITY = "Developer ID Application";
-				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
-				CODE_SIGN_STYLE = Manual;
-				COMBINE_HIDPI_IMAGES = YES;
-				DEVELOPMENT_TEAM = U8U443D7ZL;
-				ENABLE_HARDENED_RUNTIME = YES;
-				INFOPLIST_FILE = Apps/CodeTime/Info.plist;
-				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
-				ONLY_ACTIVE_ARCH = NO;
-				PRODUCT_BUNDLE_IDENTIFIER = com.codetime.app;
-				PRODUCT_NAME = CodeTime;
-				PROVISIONING_PROFILE_SPECIFIER = "";
-				SDKROOT = macosx;
 			};
 			name = Release;
 		};
@@ -675,36 +695,16 @@
 			};
 			name = Debug;
 		};
-		EADFE6EE98E2B3D9D8808704 /* Beta */ = {
-			isa = XCBuildConfiguration;
-			buildSettings = {
-				ARCHS = "arm64 x86_64";
-				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				CODE_SIGN_ENTITLEMENTS = "Apps/CodeTime/CodeTime-Beta.entitlements";
-				CODE_SIGN_IDENTITY = "-";
-				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
-				CODE_SIGN_STYLE = Manual;
-				COMBINE_HIDPI_IMAGES = YES;
-				ENABLE_HARDENED_RUNTIME = NO;
-				INFOPLIST_FILE = Apps/CodeTime/Info.plist;
-				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
-				ONLY_ACTIVE_ARCH = NO;
-				PRODUCT_BUNDLE_IDENTIFIER = com.codetime.app;
-				PRODUCT_NAME = CodeTime;
-				SDKROOT = macosx;
-			};
-			name = Beta;
-		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
-		130218A985EC6FF18068F28C /* Build configuration list for PBXNativeTarget "CodeTime" */ = {
+		6B5D902FFAF5384DA853B76D /* Build configuration list for PBXNativeTarget "Temvra" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
-				EADFE6EE98E2B3D9D8808704 /* Beta */,
-				6FF9D3E5EB685CDF6F7C3796 /* BetaICloud */,
-				C999C91B2BC81E205A109552 /* Debug */,
-				DF4CD403162AC366427C9562 /* Release */,
+				AFCF9414553731F31064E228 /* Beta */,
+				B495E9AB6EFD11F47ADC79D9 /* BetaICloud */,
+				06886AC37E5FDD39203EA2EE /* Debug */,
+				326E459B03ED721C996F20C1 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Beta;
@@ -730,21 +730,21 @@
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
-		20E01511A7378FF76924FDFD /* Diagnostics */ = {
-			isa = XCSwiftPackageProductDependency;
-			productName = Diagnostics;
-		};
-		4DF37BABEB36A0E23C290B96 /* CodeTimeCore */ = {
-			isa = XCSwiftPackageProductDependency;
-			productName = CodeTimeCore;
-		};
-		781FD7BBCEE67B33C5D50B46 /* SharedModels */ = {
+		8CC7F80578DBCA10307E9F41 /* SharedModels */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = SharedModels;
 		};
-		9F1CFB3B4F02F6A98299874E /* BackupEngine */ = {
+		997EFB842A2F8727308AAECF /* BackupEngine */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = BackupEngine;
+		};
+		DCA52E1B24B8B3FFF3892230 /* Diagnostics */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = Diagnostics;
+		};
+		EEE66A8E48AB16B383AA35BA /* CodeTimeCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = CodeTimeCore;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

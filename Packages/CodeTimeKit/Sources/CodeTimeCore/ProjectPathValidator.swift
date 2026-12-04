@@ -65,9 +65,9 @@ public enum ProjectPathValidator {
         }
 
         var protectedRoots: [(URL, String)] = [
-            (appRoot, "CodeTime 数据目录"),
-            (appRoot.appendingPathComponent("repositories", isDirectory: true), "CodeTime 备份仓库"),
-            (appRoot.appendingPathComponent("recovery", isDirectory: true), "CodeTime 保护副本目录"),
+            (appRoot, "Temvra 数据目录"),
+            (appRoot.appendingPathComponent("repositories", isDirectory: true), "Temvra 备份仓库"),
+            (appRoot.appendingPathComponent("recovery", isDirectory: true), "Temvra 保护副本目录"),
         ]
         if let mirrorPath, !mirrorPath.isEmpty {
             protectedRoots.append((URL(fileURLWithPath: mirrorPath, isDirectory: true), "本地镜像目录"))

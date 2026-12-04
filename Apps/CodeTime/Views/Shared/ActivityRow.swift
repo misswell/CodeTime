@@ -131,7 +131,7 @@ struct HealthBanner: View {
 
     private var message: String {
         if model.projects.isEmpty {
-            return "添加代码目录后，CodeTime 会按计划自动生成加密快照。"
+            return "添加代码目录后，Temvra 会按计划自动生成加密快照。"
         }
         if hasError {
             let names = model.projects.filter { $0.status == .failed }.map(\.name).joined(separator: "、")

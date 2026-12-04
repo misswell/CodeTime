@@ -197,7 +197,7 @@ final class ICloudAcceptanceEvidenceTests: XCTestCase {
             "--tag", "v1.0.0",
             "--commit", commit,
             "--candidate-sha", candidate,
-            "--candidate-name", "CodeTime-1.0.0-macos-universal.zip",
+            "--candidate-name", "Temvra-1.0.0-macos-universal.zip",
             "--run", "12345",
             "--operator", "tester",
             "--out", workspace.appendingPathComponent("report-\(UUID().uuidString).md").path])

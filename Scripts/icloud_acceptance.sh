@@ -19,7 +19,7 @@
 #   Report (on either Mac, after verify passed):
 #     Scripts/icloud_acceptance.sh report --a A.json --b B.json \
 #        --tag v1.0.0 --commit <git sha> --candidate-sha <zip sha256> \
-#        --candidate-name CodeTime-1.0.0-macos-universal.zip \
+#        --candidate-name Temvra-1.0.0-macos-universal.zip \
 #        --run <workflow-run-id> --operator "<name>" \
 #        --out Docs/releases/v1.0.0-icloud-acceptance.md
 #

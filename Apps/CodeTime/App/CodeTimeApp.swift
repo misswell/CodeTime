@@ -48,7 +48,7 @@ struct CodeTimeApp: App {
             MenuBarView()
                 .environmentObject(model)
         } label: {
-            Label("CodeTime", systemImage: "clock.arrow.circlepath")
+            Label("Temvra", systemImage: "clock.arrow.circlepath")
         }
         .menuBarExtraStyle(.menu)
     }
@@ -107,7 +107,7 @@ struct RootView: View {
                 VStack(spacing: 16) {
                     ProgressView()
                         .controlSize(.large)
-                    Text("正在初始化 CodeTime")
+                    Text("正在初始化 Temvra")
                         .font(.headline)
                     Text("连接 Kopia 加密仓库、校验本地数据库与云端存储")
                         .font(.callout)
@@ -118,7 +118,7 @@ struct RootView: View {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 38))
                         .foregroundStyle(CT.warning)
-                    Text("CodeTime 无法启动")
+                    Text("Temvra 无法启动")
                         .font(.title3.bold())
                     Text(message)
                         .font(.callout)
@@ -226,7 +226,7 @@ struct SidebarView: View {
                         .foregroundStyle(.white)
                 }
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("CodeTime")
+                    Text("Temvra")
                         .font(.system(size: 15, weight: .bold, design: .rounded))
                     Text("代码时间机器")
                         .font(.caption2)
@@ -316,7 +316,7 @@ struct MenuBarView: View {
                 Text("最近备份：\(CodeTimeFormat.relative(last))")
             }
             Divider()
-            Button("打开 CodeTime") {
+            Button("打开 Temvra") {
                 openWindow(id: "main")
                 NSApp.activate(ignoringOtherApps: true)
             }
@@ -335,7 +335,7 @@ struct MenuBarView: View {
                 }
             }
             Divider()
-            Button("退出 CodeTime") {
+            Button("退出 Temvra") {
                 NSApp.terminate(nil)
             }
         }

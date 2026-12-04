@@ -103,7 +103,7 @@ struct RestoreSheet: View {
                                     .controlSize(.small)
                             }
 
-                            Text("请选择父目录。CodeTime 会在此位置创建独立导出。")
+                            Text("请选择父目录。Temvra 会在此位置创建独立导出。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -113,7 +113,7 @@ struct RestoreSheet: View {
                         HStack(spacing: 10) {
                             Image(systemName: "checkmark.shield")
                                 .foregroundStyle(CT.success)
-                            Text("CodeTime 对原始项目永久只读：恢复只写入你选择的独立位置，不改变当前开发代码。")
+                            Text("Temvra 对原始项目永久只读：恢复只写入你选择的独立位置，不改变当前开发代码。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -168,7 +168,7 @@ struct RestoreSheet: View {
         case .copy:
             return "把历史版本写入你选择的新位置，项目中的当前文件保持不变。"
         case .overwrite:
-            return "已禁用：CodeTime 对原始项目永久只读，不会覆盖项目中的任何文件。"
+            return "已禁用：Temvra 对原始项目永久只读，不会覆盖项目中的任何文件。"
         case .wholeProject:
             return "在所选位置创建独立目录，恢复历史版本中的文件与目录结构。"
         }
@@ -180,14 +180,14 @@ struct RestoreSheet: View {
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
         panel.prompt = "选择恢复位置"
-        panel.message = "选择父目录，CodeTime 会在其中创建独立导出"
+        panel.message = "选择父目录，Temvra 会在其中创建独立导出"
         guard panel.runModal() == .OK, let parent = panel.url else { return }
         selectedParent = parent
         let exportID = UUID().uuidString.prefix(8)
         let name = URL(fileURLWithPath: context.entryName).lastPathComponent
         let suffix = mode == .copy && !name.isEmpty && name.utf8.count < 160 ? "-\(name)" : ""
         copyDestination = parent.appendingPathComponent(
-            "CodeTime-恢复-\(exportID)\(suffix)", isDirectory: mode == .wholeProject
+            "Temvra-恢复-\(exportID)\(suffix)", isDirectory: mode == .wholeProject
         )
     }
 

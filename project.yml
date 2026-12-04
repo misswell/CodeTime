@@ -35,7 +35,7 @@ packages:
     path: Packages/CodeTimeKit
 
 targets:
-  CodeTime:
+  Temvra:
     type: application
     platform: macOS
     sources:
@@ -55,14 +55,14 @@ targets:
     info:
       path: Apps/CodeTime/Info.plist
       properties:
-        CFBundleDisplayName: CodeTime
-        CFBundleName: CodeTime
+        CFBundleDisplayName: Temvra
+        CFBundleName: Temvra
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         CodeTimeSourceCommit: "$(CODETIME_SOURCE_COMMIT)"
         LSMinimumSystemVersion: "14.0"
         LSApplicationCategoryType: public.app-category.developer-tools
-        NSHumanReadableCopyright: "Copyright © 2026 CodeTime contributors. Apache-2.0."
+        NSHumanReadableCopyright: "Copyright © 2026 Temvra contributors. Apache-2.0."
         NSHighResolutionCapable: true
         NSSupportsAutomaticTermination: false
         NSSupportsSuddenTermination: false
@@ -70,13 +70,13 @@ targets:
         NSUbiquitousContainers:
           iCloud.com.codetime.app:
             NSUbiquitousContainerIsDocumentScopePublic: true
-            NSUbiquitousContainerName: CodeTime
+            NSUbiquitousContainerName: Temvra
             NSUbiquitousContainerSupportedFolderLevels: Any
         ITSAppUsesNonExemptEncryption: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.codetime.app
-        PRODUCT_NAME: CodeTime
+        PRODUCT_NAME: Temvra
         CODE_SIGN_ENTITLEMENTS: Apps/CodeTime/CodeTime-Debug.entitlements
         COMBINE_HIDPI_IMAGES: YES
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks"
@@ -138,10 +138,10 @@ targets:
           fi
 
 schemes:
-  CodeTime:
+  Temvra:
     build:
       targets:
-        CodeTime: all
+        Temvra: all
     run:
       config: Debug
     archive:

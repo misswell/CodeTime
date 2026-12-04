@@ -82,7 +82,7 @@ final class ThirdRoundRegressionTests: XCTestCase {
         lines.append("- 发布 tag：\(tag)")
         if let commit { lines.append("- 构建 commit：\(commit)") }
         // CT-077: the report must bind the immutable candidate artifact.
-        lines.append("- Candidate Artifact：CodeTime-9.9.9-macos-universal.zip")
+        lines.append("- Candidate Artifact：Temvra-9.9.9-macos-universal.zip")
         lines.append("- Candidate Artifact SHA-256：\(String(repeating: "ab", count: 32))")
         lines.append("- 执行时间：2026-11-07 14:00:00")
         lines.append("- 执行人：regression-operator")

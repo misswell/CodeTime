@@ -85,7 +85,7 @@ CodeTime 管理的本地暂存、iCloud 备份仓库或用户明确指定的独�
 2. Kopia 配置位于同目录的 `kopia.config`；仓库密码在 Keychain（服务
    `com.codetime.app`，账户 `repository-password`）。
 3. 应用内置 Kopia：
-   `CodeTime.app/Contents/Resources/Kopia/kopia`。
+   `Temvra.app/Contents/Resources/Kopia/kopia`。
 4. 可使用该二进制执行只读检查：
 
 ```bash

@@ -38,7 +38,7 @@ jobs:
       - name: Integration tests
         run: ./Scripts/test.sh --filter 'KopiaEngineIntegrationTests|RepositoryReplicationTests|ServiceEndToEndTests|ProcessRunnerTests'
       - name: CloudMirrorStore and GC tests
-        run: ./Scripts/test.sh --filter 'CloudMirrorStoreTests|CloudMirrorRegressionTests|CloudAccessCoordinatorTests'
+        run: ./Scripts/test.sh --filter 'CloudMirrorStoreTests|CloudMirrorRegressionTests|CloudAccessCoordinatorTests|CloudSetupRegressionTests'
       - name: Restore and recovery tests
         run: ./Scripts/test.sh --filter 'RecoveryRegressionTests|SecondRoundRegressionTests'
       - name: Concurrency and persistence tests

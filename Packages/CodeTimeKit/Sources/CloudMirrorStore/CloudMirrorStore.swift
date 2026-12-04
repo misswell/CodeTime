@@ -147,7 +147,7 @@ public actor CloudMirrorStore: CloudStore {
             catch { throw CloudStoreError.invalidFormat("无法读取格式文件：\(error.localizedDescription)") }
             let format = try decoder.decode(CloudFormatFile.self, from: data)
             guard format.format == formatName else {
-                throw CloudStoreError.invalidFormat("不是 CodeTime 云端目录")
+                throw CloudStoreError.invalidFormat("不是 Temvra 云端目录")
             }
             guard format.version <= formatVersion else {
                 throw CloudStoreError.unsupportedFormat("版本 \(format.version)")

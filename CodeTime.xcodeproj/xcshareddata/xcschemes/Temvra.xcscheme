@@ -15,9 +15,9 @@
             buildForAnalyzing = "YES">
             <BuildableReference
                BuildableIdentifier = "primary"
-               BlueprintIdentifier = "48B2DFB1766B05487B1BAA05"
-               BuildableName = "CodeTime.app"
-               BlueprintName = "CodeTime"
+               BlueprintIdentifier = "BB5FBC5027B7B0E2B62C8771"
+               BuildableName = "Temvra.app"
+               BlueprintName = "Temvra"
                ReferencedContainer = "container:CodeTime.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
@@ -32,9 +32,9 @@
       <MacroExpansion>
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "48B2DFB1766B05487B1BAA05"
-            BuildableName = "CodeTime.app"
-            BlueprintName = "CodeTime"
+            BlueprintIdentifier = "BB5FBC5027B7B0E2B62C8771"
+            BuildableName = "Temvra.app"
+            BlueprintName = "Temvra"
             ReferencedContainer = "container:CodeTime.xcodeproj">
          </BuildableReference>
       </MacroExpansion>
@@ -55,9 +55,9 @@
          runnableDebuggingMode = "0">
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "48B2DFB1766B05487B1BAA05"
-            BuildableName = "CodeTime.app"
-            BlueprintName = "CodeTime"
+            BlueprintIdentifier = "BB5FBC5027B7B0E2B62C8771"
+            BuildableName = "Temvra.app"
+            BlueprintName = "Temvra"
             ReferencedContainer = "container:CodeTime.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
@@ -74,9 +74,9 @@
          runnableDebuggingMode = "0">
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "48B2DFB1766B05487B1BAA05"
-            BuildableName = "CodeTime.app"
-            BlueprintName = "CodeTime"
+            BlueprintIdentifier = "BB5FBC5027B7B0E2B62C8771"
+            BuildableName = "Temvra.app"
+            BlueprintName = "Temvra"
             ReferencedContainer = "container:CodeTime.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>

@@ -1,5 +1,5 @@
 #!/bin/bash
-# CodeTime release/acceptance doctor (CT-144).
+# Temvra release/acceptance doctor (CT-144).
 #
 # Prints exactly what is missing for a signed iCloud build and the two-Mac
 # acceptance, with the next command for each blocker. Nothing here changes
@@ -125,7 +125,7 @@ fi
 LOCKED="$(ioreg -n Root -d1 -a 2>/dev/null | grep -A1 ScreenIsLocked | tail -1 | grep -c true || true)"
 if [ "$LOCKED" = "1" ]; then
   add BLOCKED session "屏幕已锁定：Keychain 授权框无法点击，App 启动会阻塞" \
-    "解锁 Mac，重新打开 CodeTime，点「始终允许」"
+    "解锁 Mac，重新打开 Temvra，点「始终允许」"
 else
   add PASS session "屏幕已解锁（Keychain 授权可交互）" ""
 fi
@@ -141,10 +141,10 @@ if [ -n "$FRAME" ]; then
   MAIN_W="$(system_profiler SPDisplaysDataType 2>/dev/null \
     | awk -F': ' '/UI Looks like/ {split($2,a," "); if (a[1]+0>m) m=a[1]+0} END {printf "%d", m+0}')"
   if [ "${MAIN_W:-0}" -gt 0 ] && { [ "$WX" -lt 0 ] || [ "$WX" -ge "$MAIN_W" ]; }; then
-    add WARN window "CodeTime 窗口保存位置可能在屏幕外（x=${WX}，最宽屏幕 ${MAIN_W} pt）：启动会等到看门狗超时，钥匙串授权框也看不见" \
+    add WARN window "Temvra 窗口保存位置可能在屏幕外（x=${WX}，最宽屏幕 ${MAIN_W} pt）：启动会等到看门狗超时，钥匙串授权框也看不见" \
       "运行 Scripts/fix_window.sh 把窗口移回主屏（或删除偏好中的 NSWindow Frame main-AppWindow-1）"
   else
-    add PASS window "CodeTime 窗口位置在屏幕可见范围内" ""
+    add PASS window "Temvra 窗口位置在屏幕可见范围内" ""
   fi
 else
   add PASS window "没有保存的窗口位置（首次启动会居中显示）" ""
@@ -177,7 +177,7 @@ PY
   done
   printf '\n  ]\n}\n'
 else
-  echo "CodeTime doctor"
+  echo "Temvra doctor"
   echo "==============="
   for c in "${CHECKS[@]}"; do
     IFS='|' read -r status id detail next <<<"$c"

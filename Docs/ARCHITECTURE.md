@@ -91,7 +91,7 @@ Security / SharedModels`。模块边界与设计一致，只是合并为一个�
 
 ### 2.1 主应用
 
-`CodeTime.app` 包含主窗口、菜单栏、设置与（默认开启的）进程内调度器。
+`Temvra.app` 包含主窗口、菜单栏、设置与（默认开启的）进程内调度器。
 应用启动流程：
 
 1. 打开/迁移 SQLite（WAL）。
@@ -108,7 +108,7 @@ Security / SharedModels`。模块边界与设计一致，只是合并为一个�
 以 `--agent` 参数运行 **同一个应用二进制**：
 
 ```
-Contents/MacOS/CodeTime --agent
+Contents/MacOS/Temvra --agent
 ```
 
 原因：macOS Keychain 的默认 ACL 绑定创建条目的应用代码签名。独立 agent 二进制会

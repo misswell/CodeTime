@@ -184,7 +184,7 @@ public enum CloudSetupService {
                 return CloudSetupStatus(
                     state: .containerUnavailable,
                     title: "iCloud 服务暂时不可用",
-                    detail: "已登录且 iCloud Drive 正常，但 CodeTime 的 iCloud 容器无法访问。请稍后重试，或检查是否限制了该 App 的 iCloud 权限。",
+                    detail: "已登录且 iCloud Drive 正常，但 Temvra 的 iCloud 容器无法访问。请稍后重试，或检查是否限制了该 App 的 iCloud 权限。",
                     passedChecks: passed
                 )
             }

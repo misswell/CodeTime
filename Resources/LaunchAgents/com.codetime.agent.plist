@@ -5,7 +5,7 @@
     <key>Label</key>
     <string>com.codetime.agent</string>
     <key>BundleProgram</key>
-    <string>Contents/MacOS/CodeTime</string>
+    <string>Contents/MacOS/Temvra</string>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>

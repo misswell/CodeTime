@@ -19,8 +19,8 @@ if [[ "$TAG" != *"-beta."* && "$TAG" != *"-rc."* ]]; then
   exit 1
 fi
 DIST="$ROOT/dist"
-STAGE="$DIST/CodeTime-beta"
-NAME="CodeTime-${VERSION}-${PRERELEASE_ID}-macos-universal"
+STAGE="$DIST/Temvra-beta"
+NAME="Temvra-${VERSION}-${PRERELEASE_ID}-macos-universal"
 NOTARY_MODE=""
 NOTARY_ARGS=()
 NOTARY_KEY_TMP=""
@@ -139,7 +139,7 @@ xcodegen generate
 rm -rf "$DIST" .build/Beta
 xcodebuild \
   -project CodeTime.xcodeproj \
-  -scheme CodeTime \
+  -scheme Temvra \
   -configuration "$CONFIGURATION" \
   CODETIME_SOURCE_COMMIT="$(git rev-parse HEAD)" \
   -derivedDataPath .build/Beta \
@@ -147,7 +147,7 @@ xcodebuild \
   "${SIGN_OVERRIDE[@]:+${SIGN_OVERRIDE[@]}}" \
   build
 
-APP=".build/Beta/Build/Products/$CONFIGURATION/CodeTime.app"
+APP=".build/Beta/Build/Products/$CONFIGURATION/Temvra.app"
 [ -d "$APP" ] || { echo "missing built app: $APP" >&2; exit 1; }
 PLIST_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
 [ "$PLIST_VERSION" = "$VERSION" ] || {
@@ -168,18 +168,18 @@ fi
 xattr -cr "$APP" 2>/dev/null || true
 
 mkdir -p "$STAGE"
-cp -R "$APP" "$STAGE/CodeTime.app"
+cp -R "$APP" "$STAGE/Temvra.app"
 cat > "$STAGE/README.txt" <<README
-CodeTime ${VERSION} ${PRERELEASE_ID}
+Temvra ${VERSION} ${PRERELEASE_ID}
 ====================================
 
 这是开发者预览版，不是稳定版。请勿把它作为唯一的代码备份。
 
 安装
 ----
-1. 把 CodeTime.app 拖到「应用程序」。
+1. 把 Temvra.app 拖到「应用程序」。
 2. 首次打开如被 Gatekeeper 拦截：右键 → 打开，或执行
-   xattr -dr com.apple.quarantine /Applications/CodeTime.app
+   xattr -dr com.apple.quarantine /Applications/Temvra.app
 3. 首次启动会生成恢复密钥，请立即离线保存。
 
 本构建的限制
@@ -197,7 +197,7 @@ create_beta_zip() {
   # readers otherwise materialize AppleDouble `._*` entries inside the signed
   # bundle and invalidate its code signature after extraction.
   /usr/bin/ditto --norsrc --noextattr -c -k --keepParent \
-    "$STAGE/CodeTime.app" "$DIST/$NAME.zip"
+    "$STAGE/Temvra.app" "$DIST/$NAME.zip"
   (cd "$DIST" && shasum -a 256 "$NAME.zip" > "$NAME.zip.sha256")
 }
 
@@ -207,11 +207,11 @@ create_beta_dmg() {
   local app_kib image_kib
   # APFS can report fewer allocated blocks than the bundle needs when copied.
   # Allow room for the copied files and HFS+ metadata, including the large Kopia binary.
-  app_kib="$(/usr/bin/du -skA "$STAGE/CodeTime.app" | awk '{print $1}')"
+  app_kib="$(/usr/bin/du -skA "$STAGE/Temvra.app" | awk '{print $1}')"
   image_kib=$((app_kib + app_kib / 4 + 64 * 1024))
   hdiutil create -size "${image_kib}k" -fs HFS+ \
-    -volname "CodeTime ${VERSION} ${PRERELEASE_ID}" \
-    -srcfolder "$STAGE/CodeTime.app" -ov -format UDZO "$DIST/$NAME.dmg"
+    -volname "Temvra ${VERSION} ${PRERELEASE_ID}" \
+    -srcfolder "$STAGE/Temvra.app" -ov -format UDZO "$DIST/$NAME.dmg"
 }
 
 # DMG for drag-and-drop install, verified by a read-only mount.
@@ -219,13 +219,13 @@ create_beta_dmg
 hdiutil verify "$DIST/$NAME.dmg"
 MOUNT_CHECK="$(mktemp -d /tmp/codetime-dmg.XXXXXX)"
 if diskutil image attach --readOnly --mountOptions nobrowse --mountPoint "$MOUNT_CHECK" "$DIST/$NAME.dmg"; then
-  [ -d "$MOUNT_CHECK/CodeTime.app" ] || { echo "DMG does not contain CodeTime.app" >&2; hdiutil detach "$MOUNT_CHECK" -quiet || true; exit 1; }
-  if ! codesign --verify --deep --strict "$MOUNT_CHECK/CodeTime.app"; then
+  [ -d "$MOUNT_CHECK/Temvra.app" ] || { echo "DMG does not contain Temvra.app" >&2; hdiutil detach "$MOUNT_CHECK" -quiet || true; exit 1; }
+  if ! codesign --verify --deep --strict "$MOUNT_CHECK/Temvra.app"; then
     hdiutil detach "$MOUNT_CHECK" -quiet || true
     exit 1
   fi
   hdiutil detach "$MOUNT_CHECK" -quiet
-  echo "  ok  DMG contains a signature-valid CodeTime.app"
+  echo "  ok  DMG contains a signature-valid Temvra.app"
 else
   echo "DMG mount verification failed" >&2
   exit 1
@@ -250,8 +250,8 @@ if [ -n "$DEVID" ]; then
     echo "==> notarization credential: $NOTARY_MODE"
     echo "==> notarizing app"
     submit_notarization "$DIST/$NAME.zip"
-    xcrun stapler staple "$STAGE/CodeTime.app"
-    xcrun stapler validate "$STAGE/CodeTime.app"
+    xcrun stapler staple "$STAGE/Temvra.app"
+    xcrun stapler validate "$STAGE/Temvra.app"
     create_beta_zip
     echo "==> re-building DMG from stapled app and notarizing it"
     rm -f "$DIST/$NAME.dmg"

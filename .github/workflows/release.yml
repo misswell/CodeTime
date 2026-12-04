@@ -1,4 +1,4 @@
-name: Release CodeTime
+name: Release Temvra
 
 on:
   push:
@@ -30,7 +30,7 @@ on:
         required: false
         default: true
       candidate_run_id:
-        description: "For Beta publication, the successful Release CodeTime run that built the accepted candidate"
+        description: "For Beta publication, the successful Release Temvra run that built the accepted candidate"
         type: string
         required: false
       icloud_beta:
@@ -281,7 +281,7 @@ jobs:
           gh release create "$TAG" \
             --target "$GITHUB_SHA" \
             dist/*.zip dist/*.zip.sha256 dist/*.dmg \
-            --title "CodeTime ${TAG}" \
+            --title "Temvra ${TAG}" \
             --notes-file "$NOTES" \
             --prerelease $VERIFY
 
@@ -414,11 +414,11 @@ jobs:
           CODETIME_RELEASE_CHANNEL: stable
         run: ./Scripts/package_release.sh
       - name: Verify signed artifact
-        run: ./Scripts/verify_release.sh dist/CodeTime-*-macos-universal.zip
+        run: ./Scripts/verify_release.sh dist/Temvra-*-macos-universal.zip
       - name: Record artifact metadata
         id: artifact
         run: |
-          ZIP="$(ls dist/CodeTime-*-macos-universal.zip)"
+          ZIP="$(ls dist/Temvra-*-macos-universal.zip)"
           SHA256="$(shasum -a 256 "$ZIP" | awk '{print $1}')"
           NAME="$(basename "$ZIP")"
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
@@ -476,7 +476,7 @@ jobs:
           set -euo pipefail
           # CT-077: the SHA-256 of the EXACT downloaded artifact is compared
           # against the report — missing or mismatched SHA blocks the release.
-          ZIP="$(ls candidate/CodeTime-*-macos-universal.zip)"
+          ZIP="$(ls candidate/Temvra-*-macos-universal.zip)"
           export EXPECTED_ARTIFACT_SHA="$(shasum -a 256 "$ZIP" | awk '{print $1}')"
           echo "candidate artifact: $(basename "$ZIP") sha256=$EXPECTED_ARTIFACT_SHA"
           ./Scripts/require_single_mac_acceptance.sh "$TAG"
@@ -493,7 +493,7 @@ jobs:
       - name: Verify signing and notarization
         run: |
           set -euo pipefail
-          ZIP="$(ls candidate/CodeTime-*-macos-universal.zip)"
+          ZIP="$(ls candidate/Temvra-*-macos-universal.zip)"
           "$GITHUB_WORKSPACE/Scripts/verify_release.sh" "$ZIP"
       - name: Upload verified candidate
         uses: actions/upload-artifact@v4
@@ -537,6 +537,6 @@ jobs:
           gh release create "$TAG" \
             --target "$GITHUB_SHA" \
             dist/*.zip dist/*.zip.sha256 dist/*.dmg \
-            --title "CodeTime ${TAG}" \
+            --title "Temvra ${TAG}" \
             --notes-file "$NOTES" \
             --latest $VERIFY

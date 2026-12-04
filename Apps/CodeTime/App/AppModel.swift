@@ -375,7 +375,7 @@ final class AppModel: ObservableObject {
                 ignoreTargetConflicts: true
             )
             guard plan.hasDatabase || plan.repositoryCount > 0 else {
-                showToast("所选目录没有 CodeTime 数据", style: .warning)
+                showToast("所选目录没有 Temvra 数据", style: .warning)
                 return
             }
             let existingSnapshots = try await service.snapshots(limit: 1)
@@ -388,7 +388,7 @@ final class AppModel: ObservableObject {
                 target: service.paths.root,
                 allowReplaceRoot: true
             )
-            showToast("已记录迁移请求：请退出并重新打开 CodeTime 完成导入", style: .success)
+            showToast("已记录迁移请求：请退出并重新打开 Temvra 完成导入", style: .success)
         } catch {
             showToast("无法准备迁移：\(error.localizedDescription)", style: .error)
         }
@@ -444,7 +444,7 @@ final class AppModel: ObservableObject {
             case .requiresApproval:
                 showToast("后台代理需要在“系统设置 › 通用 › 登录项”中允许", style: .warning)
             case .notFound, .notRegistered, .unknown:
-                showToast(enabled ? "后台代理尚未注册，请重新打开 CodeTime" : "后台代理已关闭", style: enabled ? .warning : .success)
+                showToast(enabled ? "后台代理尚未注册，请重新打开 Temvra" : "后台代理已关闭", style: enabled ? .warning : .success)
             }
         } catch {
             settings.launchAgentEnabled = LaunchAgentManager.state == .enabled
@@ -501,7 +501,7 @@ final class AppModel: ObservableObject {
         }
         guard let result = box.value else {
             throw CodeTimeError.repositoryUnavailable(
-                "启动被系统授权阻塞：请在钥匙串访问对话框中点击「允许」后重新打开 CodeTime。"
+                "启动被系统授权阻塞：请在钥匙串访问对话框中点击「允许」后重新打开 Temvra。"
             )
         }
         return try result.get()

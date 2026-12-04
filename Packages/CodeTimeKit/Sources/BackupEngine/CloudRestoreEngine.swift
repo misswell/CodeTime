@@ -294,7 +294,7 @@ public struct CloudRestoreEngine: Sendable {
         // including an original project. A fresh destination is mandatory.
         guard !options.overwriteDestination else {
             throw CloudRestoreError.invalidPath(
-                "覆盖恢复已禁用：CodeTime 只允许恢复到独立的新目录"
+                "覆盖恢复已禁用：Temvra 只允许恢复到独立的新目录"
             )
         }
         // Refuse before reading the manifest: a destination that equals, lives

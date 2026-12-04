@@ -103,7 +103,7 @@ struct DashboardView: View {
                                         .foregroundStyle(.secondary)
                                     Text("添加第一个代码目录")
                                         .font(.callout.weight(.medium))
-                                    Text("CodeTime 不会修改你的 Git 工作区，也不会要求提交代码。")
+                                    Text("Temvra 不会修改你的 Git 工作区，也不会要求提交代码。")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .multilineTextAlignment(.center)
@@ -266,7 +266,7 @@ struct StorageSummaryCard: View {
                     }
                     if storage.isSpoolOversized {
                         Label(
-                            "待上传数据已达到软上限。存储位置恢复可用后，CodeTime 会继续处理待上传数据。",
+                            "待上传数据已达到软上限。存储位置恢复可用后，Temvra 会继续处理待上传数据。",
                             systemImage: "exclamationmark.triangle"
                         )
                         .font(.caption)

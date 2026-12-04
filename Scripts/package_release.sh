@@ -87,12 +87,12 @@ if [[ "$TAG" != "v${VERSION}" ]]; then
   exit 1
 fi
 DIST="$ROOT/dist"
-NAME="CodeTime-${VERSION}-macos-universal"
-APP=".build/CodeTime.xcarchive/Products/Applications/CodeTime.app"
+NAME="Temvra-${VERSION}-macos-universal"
+APP=".build/Temvra.xcarchive/Products/Applications/Temvra.app"
 
 "$ROOT/Scripts/fetch_kopia.sh"
 xcodegen generate
-rm -rf "$DIST" .build/CodeTime.xcarchive .build/DerivedData
+rm -rf "$DIST" .build/Temvra.xcarchive .build/DerivedData
 mkdir -p "$DIST"
 
 # A Developer ID build with iCloud entitlements REQUIRES a Developer ID
@@ -113,10 +113,10 @@ fi
 
 xcodebuild \
   -project CodeTime.xcodeproj \
-  -scheme CodeTime \
+  -scheme Temvra \
   -configuration Release \
   -derivedDataPath .build/DerivedData \
-  -archivePath .build/CodeTime.xcarchive \
+  -archivePath .build/Temvra.xcarchive \
   -allowProvisioningUpdates \
   DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" \
   CODE_SIGN_STYLE=Manual \
@@ -145,7 +145,7 @@ rm -f "$ZIP" "$DIST/$NAME.dmg"
 (cd "$DIST" && shasum -a 256 "$NAME.zip" > "$NAME.zip.sha256")
 
 DMG="$DIST/$NAME.dmg"
-hdiutil create -quiet -volname "CodeTime ${VERSION}" \
+hdiutil create -quiet -volname "Temvra ${VERSION}" \
   -srcfolder "$APP" -ov -format UDZO "$DMG"
 hdiutil verify -quiet "$DMG"
 submit_notarization "$DMG"

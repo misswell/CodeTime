@@ -60,7 +60,7 @@ public enum MigrationError: LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .sourceUnreadable(let detail): return "无法读取旧版数据目录：\(detail)"
-        case .nothingToMigrate: return "所选目录不是 CodeTime 数据目录（缺少数据库与仓库）"
+        case .nothingToMigrate: return "所选目录不是 Temvra 数据目录（缺少数据库与仓库）"
         case .targetNotEmpty(let detail): return "当前数据目录已有内容，拒绝合并：\(detail)"
         case .verificationFailed(let detail): return "迁移校验失败，已保留旧数据：\(detail)"
         case .cancelled: return "迁移已取消"

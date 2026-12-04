@@ -231,7 +231,7 @@ public enum CodeTimeError: LocalizedError, Sendable, Equatable {
         case .insufficientDiskSpace:
             return "释放磁盘空间后重试。原有数据未被修改。"
         case .pathOverlap:
-            return "请选择项目目录之外的位置，或排除 CodeTime 数据目录。"
+            return "请选择项目目录之外的位置，或排除 Temvra 数据目录。"
         case .retryExhausted:
             return "这是永久性错误，自动重试已停止。请处理原因后手动重试。"
         default:

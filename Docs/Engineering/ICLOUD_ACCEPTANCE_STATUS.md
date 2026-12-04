@@ -109,7 +109,7 @@ Scripts/icloud_preflight.sh
 1. 在系统设置核对 Apple 账户的 iCloud Drive 开关及明确提示。若系统要求认证或接受条款，由账户持有人在系统设置里完成。
 2. 验证签名 App：
    ```bash
-   .build/DerivedData/Build/Products/BetaICloud/CodeTime.app/Contents/MacOS/CodeTime --icloud-selftest
+   .build/DerivedData/Build/Products/BetaICloud/Temvra.app/Contents/MacOS/Temvra --icloud-selftest
    ```
    必须输出 `ICLOUD_SELFTEST_READY`（当前为 `NSCocoaErrorDomain 4355`）。
 3. 按 [单 Mac 验收流程](../releases/SINGLE_MAC_ACCEPTANCE_TEMPLATE.md) 使用候选包核对上传、真实驱逐、重新下载、独立目录恢复和 SHA-256。

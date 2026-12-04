@@ -44,8 +44,8 @@ case "$cmd" in
     }
     trap cleanup EXIT
     /usr/bin/ditto --norsrc --noextattr -x -k "$candidate" "$app_scratch"
-    app="$app_scratch/CodeTime.app"
-    bin="$app/Contents/MacOS/CodeTime"
+    app="$app_scratch/Temvra.app"
+    bin="$app/Contents/MacOS/Temvra"
     codesign --verify --deep --strict "$app"
     export CODETIME_ACCEPTANCE_CANDIDATE_SHA="$(shasum -a 256 "$candidate" | awk '{print $1}')"
     export CODETIME_ACCEPTANCE_COMMIT="$commit"

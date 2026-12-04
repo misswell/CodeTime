@@ -38,7 +38,7 @@ enum AgentRunner {
             guard lock.tryAcquire() else {
                 let owner = lock.currentOwner()
                 let detail = owner.map { "（PID \($0.pid)）" } ?? ""
-                FileHandle.standardError.write(Data("已有 CodeTimeAgent 实例在运行\(detail)，退出。\n".utf8))
+                FileHandle.standardError.write(Data("已有 Temvra 后台代理实例在运行\(detail)，退出。\n".utf8))
                 exit(0)
             }
             instanceLock = lock
@@ -133,7 +133,7 @@ enum AgentRunner {
                 }
             }
         } catch {
-            FileHandle.standardError.write(Data("CodeTimeAgent 启动失败：\(error.localizedDescription)\n".utf8))
+            FileHandle.standardError.write(Data("Temvra 后台代理启动失败：\(error.localizedDescription)\n".utf8))
             exit(1)
         }
     }

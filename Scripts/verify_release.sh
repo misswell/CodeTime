@@ -1,6 +1,6 @@
 #!/bin/bash
 # Post-sign/notarize verification for a stable release artifact.
-# Usage: verify_release.sh <CodeTime.app|CodeTime-*.zip>
+# Usage: verify_release.sh <Temvra.app|Temvra-*.zip>
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 INPUT="${1:-}"
@@ -23,9 +23,9 @@ elif [ -f "$INPUT" ]; then
   # beside signed resources. Such sidecars can make codesign reject an otherwise
   # valid archive after extraction.
   /usr/bin/ditto --norsrc --noextattr -x -k "$INPUT" "$WORK"
-  APP="$WORK/CodeTime.app"
-  [ -d "$APP" ] || APP="$(find "$WORK" -maxdepth 2 -name 'CodeTime.app' -type d -print -quit)"
-  [ -d "$APP" ] || fail "zip does not contain CodeTime.app"
+  APP="$WORK/Temvra.app"
+  [ -d "$APP" ] || APP="$(find "$WORK" -maxdepth 2 -name 'Temvra.app' -type d -print -quit)"
+  [ -d "$APP" ] || fail "zip does not contain Temvra.app"
 else
   fail "not found: $INPUT"
 fi
@@ -51,7 +51,7 @@ note "embedded Kopia runs and is universal"
 # binary would pass every other check). Bounded: we start it, confirm it stays
 # alive, then terminate it. Skippable for headless local runs.
 if [ "${CODETIME_SKIP_LAUNCH_SMOKE:-0}" != "1" ]; then
-  "$ROOT/Scripts/smoke_launch.sh" "$APP/Contents/MacOS/CodeTime" 3 \
+  "$ROOT/Scripts/smoke_launch.sh" "$APP/Contents/MacOS/Temvra" 3 \
     || fail "launch smoke test failed (the distributed app does not stay running)"
   note "app launches and stays running"
 fi

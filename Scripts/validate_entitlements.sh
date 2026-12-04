@@ -40,7 +40,7 @@ note "Kopia helper entitlements inherit the app sandbox"
 [ -f "$AGENT" ] || fail "missing LaunchAgent plist $AGENT"
 [ "$(/usr/libexec/PlistBuddy -c 'Print :Label' "$AGENT")" = "com.codetime.agent" ] \
   || fail "LaunchAgent label must be com.codetime.agent"
-[ "$(/usr/libexec/PlistBuddy -c 'Print :BundleProgram' "$AGENT")" = "Contents/MacOS/CodeTime" ] \
+[ "$(/usr/libexec/PlistBuddy -c 'Print :BundleProgram' "$AGENT")" = "Contents/MacOS/Temvra" ] \
   || fail "LaunchAgent BundleProgram must point at the app executable"
 note "LaunchAgent plist is embedded and points at the app bundle"
 

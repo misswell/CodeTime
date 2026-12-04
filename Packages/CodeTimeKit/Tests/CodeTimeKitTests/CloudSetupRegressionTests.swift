@@ -79,6 +79,50 @@ final class CloudSetupRegressionTests: XCTestCase {
         XCTAssertFalse(try plist("CodeTime-Debug.entitlements").contains("iCloud.com.codetime.app"))
     }
 
+    func testCT328_TemvraBrandingPreservesLegacyIdentity() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent()
+
+        let infoURL = repoRoot.appendingPathComponent("Apps/CodeTime/Info.plist")
+        let infoData = try Data(contentsOf: infoURL)
+        let info = try XCTUnwrap(
+            PropertyListSerialization.propertyList(from: infoData, format: nil) as? [String: Any]
+        )
+        XCTAssertEqual(info["CFBundleDisplayName"] as? String, "Temvra")
+        XCTAssertEqual(info["CFBundleName"] as? String, "Temvra")
+
+        let project = try String(
+            contentsOf: repoRoot.appendingPathComponent("project.yml"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(project.contains("PRODUCT_NAME: Temvra"))
+        XCTAssertTrue(project.contains("PRODUCT_BUNDLE_IDENTIFIER: com.codetime.app"))
+        XCTAssertTrue(project.contains("iCloud.com.codetime.app"))
+
+        let scheme = try String(
+            contentsOf: repoRoot.appendingPathComponent(
+                "CodeTime.xcodeproj/xcshareddata/xcschemes/Temvra.xcscheme"
+            ),
+            encoding: .utf8
+        )
+        XCTAssertTrue(scheme.contains("BuildableName = \"Temvra.app\""))
+        XCTAssertTrue(scheme.contains("BlueprintName = \"Temvra\""))
+
+        let agentURL = repoRoot.appendingPathComponent(
+            "Resources/LaunchAgents/com.codetime.agent.plist"
+        )
+        let agentData = try Data(contentsOf: agentURL)
+        let agent = try XCTUnwrap(
+            PropertyListSerialization.propertyList(from: agentData, format: nil) as? [String: Any]
+        )
+        XCTAssertEqual(agent["Label"] as? String, "com.codetime.agent")
+        XCTAssertEqual(agent["BundleProgram"] as? String, "Contents/MacOS/Temvra")
+
+        XCTAssertEqual(CloudSetupService.storageFolderName, "CodeTime")
+    }
+
     // MARK: - CT-130 environment matrix
 
     func testCT130_EnvironmentMatrixIsExplicit() async throws {
@@ -620,7 +664,7 @@ final class CloudSetupRegressionTests: XCTestCase {
             "report", "--a", a.path, "--b", bad.path,
             "--tag", "v1.0.0", "--commit", String(repeating: "a", count: 40),
             "--candidate-sha", String(repeating: "b", count: 64),
-            "--candidate-name", "CodeTime-1.0.0-macos-universal.zip",
+            "--candidate-name", "Temvra-1.0.0-macos-universal.zip",
             "--run", "123456", "--operator", "tester",
             "--out", report.path,
         ])
@@ -831,7 +875,7 @@ final class CloudSetupRegressionTests: XCTestCase {
     }
 
     /// CT-146: the first-run wizard must not probe TCC-protected folders.
-    /// Scanning ~/Documents raised "CodeTime.app 想访问'文稿'文件夹" the instant step 2
+    /// Scanning ~/Documents raised "Temvra.app 想访问'文稿'文件夹" the instant step 2
     /// opened — an authorization prompt the user never asked for, which also
     /// blocks the flow (§3.2: no reading other directories without consent).
     func testCT146_ProjectDiscoverySkipsTCCProtectedFolders() throws {

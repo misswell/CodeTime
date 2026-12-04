@@ -8,7 +8,7 @@
 #
 # Usage:
 #   Scripts/icloud_preflight.sh
-#   Scripts/icloud_preflight.sh --app /path/to/signed/CodeTime.app
+#   Scripts/icloud_preflight.sh --app /path/to/signed/Temvra.app
 #   Scripts/icloud_preflight.sh --peer-evidence /path/to/macB-evidence.json
 #
 # Exit codes: 0 = READY, 3 = BLOCKED, 2 = usage/environment error.
@@ -63,8 +63,8 @@ fi
 
 # 3. Real iCloud upload. Prefer the signed app: an unsigned CLI probe cannot
 # exercise the embedded iCloud entitlement and would under-report capability.
-APP="${EXPLICIT_APP:-$ROOT/.build/DerivedData/Build/Products/BetaICloud/CodeTime.app}"
-APP_BIN="$APP/Contents/MacOS/CodeTime"
+APP="${EXPLICIT_APP:-$ROOT/.build/DerivedData/Build/Products/BetaICloud/Temvra.app}"
+APP_BIN="$APP/Contents/MacOS/Temvra"
 matches_icloud_profile() {
   python3 - "$APP" "$PROFILE" <<'PY'
 import datetime

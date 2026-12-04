@@ -37,13 +37,13 @@ fi
 xcodegen generate
 xcodebuild \
   -project CodeTime.xcodeproj \
-  -scheme CodeTime \
+  -scheme Temvra \
   -configuration "$CONFIGURATION" \
   -derivedDataPath .build/DerivedData \
   "${SIGN_ARGS[@]:+${SIGN_ARGS[@]}}" \
   build
 
-APP=".build/DerivedData/Build/Products/$CONFIGURATION/CodeTime.app"
+APP=".build/DerivedData/Build/Products/$CONFIGURATION/Temvra.app"
 echo
 echo "构建完成: $APP"
 echo "运行: open \"$APP\""

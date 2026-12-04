@@ -25,7 +25,7 @@ struct ProjectsView: View {
                 EmptyStateView(
                     symbol: "folder.badge.plus",
                     title: "还没有项目",
-                    message: "选择代码目录后，CodeTime 会按计划自动创建加密快照，不会提交或修改你的 Git 工作区。",
+                    message: "选择代码目录后，Temvra 会按计划自动创建加密快照，不会提交或修改你的 Git 工作区。",
                     actionTitle: "选择目录…"
                 ) {
                     Task { await model.addProject() }
@@ -55,7 +55,7 @@ struct ProjectsView: View {
                 Task { await model.deleteProject(project) }
             }
         } message: { project in
-            Text("将从 CodeTime 中移除 \(project.name)，不会删除磁盘上的任何代码文件。已生成的本地与云端快照仍保留在仓库中。")
+            Text("将从 Temvra 中移除 \(project.name)，不会删除磁盘上的任何代码文件。已生成的本地与云端快照仍保留在仓库中。")
         }
     }
 }

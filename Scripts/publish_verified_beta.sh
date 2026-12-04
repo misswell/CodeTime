@@ -12,7 +12,7 @@ cd "$ROOT"
 ./Scripts/validate_release_tag.sh "$TAG" "${GITHUB_SHA:?expected candidate commit}"
 
 ATTEMPT="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" | jq -er --arg sha "$GITHUB_SHA" \
-  'select(.head_sha == $sha and .conclusion == "success" and .name == "Release CodeTime") | .run_attempt')"
+  'select(.head_sha == $sha and .conclusion == "success" and .name == "Release Temvra") | .run_attempt')"
 if [[ ! "$ATTEMPT" =~ ^[0-9]+$ ]]; then
   echo "Candidate execution attempt could not be verified" >&2
   exit 1
@@ -37,7 +37,7 @@ for FILES in 100000 1000000; do
     --require-restore --require-resource-samples --require-disk-high-water
 done
 gh run download "$RUN" --repo "$GITHUB_REPOSITORY" --name "codetime-$TAG" --dir "$WORK"
-NAME="CodeTime-${TAG#v}-macos-universal"
+NAME="Temvra-${TAG#v}-macos-universal"
 ZIP="$WORK/$NAME.zip"
 DMG="$WORK/$NAME.dmg"
 (cd "$WORK" && shasum -a 256 -c "$NAME.zip.sha256")
@@ -54,22 +54,22 @@ git archive origin/release-acceptance "$EVIDENCE" \
 ./Scripts/require_single_mac_acceptance.sh "$TAG"
 
 ditto -x -k "$ZIP" "$WORK/zip"
-APP="$WORK/zip/CodeTime.app"
+APP="$WORK/zip/Temvra.app"
 ./Scripts/validate_entitlements.sh "$APP"
 codesign --verify --strict "$DMG"
 xcrun stapler validate "$APP"
 xcrun stapler validate "$DMG"
 spctl --assess --type execute --verbose=2 "$APP"
 spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG"
-lipo -verify_arch arm64 x86_64 "$APP/Contents/MacOS/CodeTime"
+lipo -verify_arch arm64 x86_64 "$APP/Contents/MacOS/Temvra"
 lipo -verify_arch arm64 x86_64 "$APP/Contents/Resources/Kopia/kopia"
 hdiutil verify "$DMG"
 mkdir "$MOUNT"
 hdiutil attach -readonly -nobrowse -mountpoint "$MOUNT" "$DMG"
 MOUNTED=1
-codesign --verify --deep --strict "$MOUNT/CodeTime.app"
-cmp "$APP/Contents/MacOS/CodeTime" "$MOUNT/CodeTime.app/Contents/MacOS/CodeTime"
-cmp "$APP/Contents/Resources/Kopia/kopia" "$MOUNT/CodeTime.app/Contents/Resources/Kopia/kopia"
+codesign --verify --deep --strict "$MOUNT/Temvra.app"
+cmp "$APP/Contents/MacOS/Temvra" "$MOUNT/Temvra.app/Contents/MacOS/Temvra"
+cmp "$APP/Contents/Resources/Kopia/kopia" "$MOUNT/Temvra.app/Contents/Resources/Kopia/kopia"
 hdiutil detach "$MOUNT" -quiet
 MOUNTED=0
 
@@ -78,5 +78,5 @@ cat "Docs/releases/$TAG.md" > "$NOTES"
 printf '\nZIP 中的应用与 DMG 均已通过公证票据和 Gatekeeper 校验。\n' | tee -a "$NOTES"
 
 gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
-  --target "$GITHUB_SHA" --title "CodeTime $TAG" --notes-file "$NOTES" \
+  --target "$GITHUB_SHA" --title "Temvra $TAG" --notes-file "$NOTES" \
   "$ZIP" "$ZIP.sha256" "$DMG"

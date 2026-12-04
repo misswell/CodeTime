@@ -36,7 +36,7 @@
 
 当前应用与后台代理是**同一签名二进制**：
 
-- UI：`CodeTime.app/Contents/MacOS/CodeTime`
+- UI：`Temvra.app/Contents/MacOS/Temvra`
 - 代理：同一可执行文件 + `CODETIME_AGENT_MODE=1`（LaunchAgent）
 
 这保证 Keychain 条目的默认 ACL 对两者都有效，不会出现“窗口能读、后台代理弹授权”

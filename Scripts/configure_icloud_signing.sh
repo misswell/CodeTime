@@ -177,7 +177,7 @@ echo "installed_profile=$PROFILE_UUID"
 # 8. Build BetaICloud with explicit manual signing and verify the result.
 xcodebuild \
   -project "$ROOT/CodeTime.xcodeproj" \
-  -scheme CodeTime \
+  -scheme Temvra \
   -configuration BetaICloud \
   -derivedDataPath "$ROOT/.build/DerivedData" \
   CODE_SIGN_STYLE=Manual \
@@ -189,7 +189,7 @@ xcodebuild \
     fail "BetaICloud build failed"
   }
 
-APP="$ROOT/.build/DerivedData/Build/Products/BetaICloud/CodeTime.app"
+APP="$ROOT/.build/DerivedData/Build/Products/BetaICloud/Temvra.app"
 [ -d "$APP" ] || fail "built app not found: $APP"
 codesign --verify --deep --strict "$APP" >/dev/null 2>&1 || fail "code signature verification failed"
 codesign -d --entitlements :- "$APP" > "$TMP/app-entitlements.plist" 2>/dev/null || true

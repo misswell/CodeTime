@@ -198,7 +198,7 @@ public struct CloudFirstEngineAdapter: BackupEngine {
         // must never become a bypass around the service-level policy.
         guard !overwrite else {
             throw CodeTimeError.unsupported(
-                "CodeTime 对原始项目永久只读，覆盖恢复已禁用；请恢复到独立目录"
+                "Temvra 对原始项目永久只读，覆盖恢复已禁用；请恢复到独立目录"
             )
         }
         let projectID = try await projectID(for: snapshotID)

@@ -428,7 +428,7 @@ public actor CodeTimeService {
         try await recordActivity(ActivityEvent(
             kind: .system,
             level: .info,
-            message: "CodeTime 已启动",
+            message: "Temvra 已启动",
             details: version
         ))
         await syncProjectActivityMonitors()
@@ -2266,7 +2266,7 @@ public actor CodeTimeService {
         // outright rather than being an opt-in that can still damage sources.
         if request.mode == .overwrite {
             throw CodeTimeError.unsupported(
-                "CodeTime 对原始项目永久只读，不允许覆盖项目中的文件；请选择独立的新目录执行恢复副本"
+                "Temvra 对原始项目永久只读，不允许覆盖项目中的文件；请选择独立的新目录执行恢复副本"
             )
         }
         // Reject before creating a job, lease, or target lock. The check is
@@ -2289,7 +2289,7 @@ public actor CodeTimeService {
                         conflictsWith: "该位置与原始项目 \(source) 重叠；恢复只能写入独立目录"
                     )
                 case .overlapsProtectedRoot(let path, let root):
-                    throw CodeTimeError.pathOutsideProject("\(path)（与 CodeTime 数据目录 \(root) 重叠）")
+                    throw CodeTimeError.pathOutsideProject("\(path)（与 Temvra 数据目录 \(root) 重叠）")
                 default:
                     throw error
                 }
@@ -2399,7 +2399,7 @@ public actor CodeTimeService {
                 // before a job exists, but the engine branch must never become a
                 // bypass if the request is refactored later.
                 throw CodeTimeError.unsupported(
-                    "CodeTime 对原始项目永久只读，覆盖恢复已禁用；请恢复到独立目录"
+                    "Temvra 对原始项目永久只读，覆盖恢复已禁用；请恢复到独立目录"
                 )
             case .copy, .wholeProject:
                 let path = request.mode == .wholeProject ? nil : request.relativePath
@@ -3398,8 +3398,8 @@ public actor CodeTimeService {
     ) async throws {
         let source = try Self.sourceRootURL(for: project)
         var writeRoots: [(URL, String)] = [
-            (paths.root, "CodeTime 数据目录"),
-            (paths.lifecycleDir, "CodeTime 生命周期锁目录"),
+            (paths.root, "Temvra 数据目录"),
+            (paths.lifecycleDir, "Temvra 生命周期锁目录"),
         ]
         if let repository {
             writeRoots.append((URL(fileURLWithPath: repository.path, isDirectory: true), "备份仓库"))
@@ -3677,7 +3677,7 @@ public actor CodeTimeService {
                     conflictsWith: "该位置与原始项目 \(source) 重叠；恢复只能写入独立目录"
                 )
             case .overlapsProtectedRoot(let path, let root):
-                throw CodeTimeError.pathOutsideProject("\(path)（与 CodeTime 数据目录 \(root) 重叠）")
+                throw CodeTimeError.pathOutsideProject("\(path)（与 Temvra 数据目录 \(root) 重叠）")
             default:
                 throw error
             }

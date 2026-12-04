@@ -148,7 +148,7 @@ final class SingleMacAcceptanceEvidenceTests: XCTestCase {
             "--tag", "v1.0.0",
             "--commit", commit,
             "--candidate-sha", candidate,
-            "--candidate-name", "CodeTime-1.0.0-macos-universal.zip",
+            "--candidate-name", "Temvra-1.0.0-macos-universal.zip",
             "--run", "12345",
             "--operator", "tester",
             "--out", report.path,
@@ -256,7 +256,7 @@ final class SingleMacAcceptanceEvidenceTests: XCTestCase {
         let text = """
         - 发布 tag：v1.0.0
         - 构建 commit：\(commit)
-        - Candidate Artifact：CodeTime-1.0.0-macos-universal.zip
+        - Candidate Artifact：Temvra-1.0.0-macos-universal.zip
         - Candidate Artifact SHA-256：\(candidate)
         - 执行时间：2026-11-12 00:00:00
         - 执行人：tester

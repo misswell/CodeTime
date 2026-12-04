@@ -1,10 +1,10 @@
-# CodeTime
+# Temvra
 
-**macOS 原生代码时间机器。** 选择代码目录，CodeTime 会像 Time Machine 一样自动保存历史版本，把加密后的不可变对象同步到 iCloud Drive，并允许你回到任意一个保留的时间点。
+**macOS 原生代码时间机器，原名 CodeTime。** 选择代码目录，Temvra 会像 Time Machine 一样自动保存历史版本，把加密后的不可变对象同步到 iCloud Drive，并允许你回到任意一个保留的时间点。
 
 不依赖 Git 提交，不修改 Git 工作区，不使用第三方云服务。
 
-CodeTime 2.0 起默认使用**云端优先引擎（Cloud Format v3）**：
+Temvra 默认使用**云端优先引擎（Cloud Format v3）**：
 
 ```
 项目目录 ──▶ FastCDC 内容分块 ──▶ 压缩+AEAD 加密 ──▶ 待上传 spool ──▶ iCloud Drive/CodeTime/v3
@@ -62,7 +62,7 @@ CodeTime 2.0 起默认使用**云端优先引擎（Cloud Format v3）**：
 ./Scripts/build.sh
 
 # 2. 运行
-open .build/DerivedData/Build/Products/Debug/CodeTime.app
+open .build/DerivedData/Build/Products/Debug/Temvra.app
 
 # 3. 运行核心测试（真实 Kopia + 云端镜像 + 换机恢复）
 ./Scripts/test.sh
@@ -100,6 +100,18 @@ Debug 构建不启用 App Sandbox 与 iCloud entitlement，因此只能使用“
 | 覆盖前保护副本 | `.../recovery/<时间戳>/<项目>/<文件>` |
 | iCloud 镜像 | `iCloud Drive/CodeTime/` |
 
+## 从 CodeTime 改名
+
+Temvra 是对外产品名。为避免已有安装、Keychain、后台代理和 iCloud 备份失去关联，以下内部标识继续沿用 CodeTime：
+
+- Bundle ID：`com.codetime.app`
+- iCloud 容器：`iCloud.com.codetime.app`
+- 应用数据：`~/Library/Application Support/CodeTime/`
+- iCloud 数据目录：`iCloud Drive/CodeTime/`
+- SQLite、App Group、Keychain 和 LaunchAgent 标识
+
+安装 `Temvra.app` 后可以直接继续使用原有项目和备份。确认新版本正常后，再手动移除旧 `CodeTime.app`。
+
 SQLite 用于本地索引与任务状态。新备份使用 [Cloud Format v3](Docs/CLOUD_FORMAT_V3.md)，旧版 Kopia 备份使用 [v2 格式](Docs/CLOUD_FORMAT.md)。
 
 ## 工程结构
@@ -124,11 +136,11 @@ CodeTime/
 
 ## 设计取舍
 
-- **不使用独立 `CodeTimeAgent` 可执行文件启动后台任务。** LaunchAgent 以 `--agent` 模式运行主应用二进制。这样 UI 与代理共享同一签名与 Keychain ACL，避免两个二进制互相触发 Keychain 授权弹窗。调度仍由独立进程完成，通过 SQLite + `flock` 文件锁选主。
+- **不使用独立代理可执行文件启动后台任务。** LaunchAgent 以 `--agent` 模式运行主应用二进制。这样 UI 与代理共享同一签名与 Keychain ACL，避免两个二进制互相触发 Keychain 授权弹窗。调度仍由独立进程完成，通过 SQLite + `flock` 文件锁选主。
 - **不使用 XPC。** v1 通过共享 SQLite、`repository.lock`、`scheduler.lock` 与 `DistributedNotificationCenter` 协调；崩溃恢复由持久化任务记录保证。XPC 可在不改变数据模型的前提下后续加入。
 - **v3 云端历史保存在 iCloud。** 本地保留 SQLite 索引、未确认上传的加密 spool、有界下载缓存及恢复暂存。完整的本地 Kopia 仓库仅用于旧版。
 - **排除规则不实现 `!` 取反。** Kopia 的忽略列表不支持取反（已实测），预览与真实备份必须保持同一语义。
-- **iCloud 的“已上传”只是信号。** 跨 Mac 恢复仍需要完整性校验与恢复演练，CodeTime 将两者分开记录。
+- **iCloud 的“已上传”只是信号。** 跨 Mac 恢复仍需要完整性校验与恢复演练，Temvra 将两者分开记录。
 
 ## 已知限制
 

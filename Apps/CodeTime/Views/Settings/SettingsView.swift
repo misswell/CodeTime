@@ -92,7 +92,7 @@ private struct GeneralSettingsView: View {
                         .frame(width: 160)
                     }
                     Divider()
-                    Toggle("启动 CodeTime 后检查是否需要补跑", isOn: binding(\.autoBackupOnLaunch))
+                    Toggle("启动 Temvra 后检查是否需要补跑", isOn: binding(\.autoBackupOnLaunch))
                     Toggle("使用后台代理（LaunchAgent）", isOn: Binding(
                         get: { model.settings.launchAgentEnabled },
                         set: { value in
@@ -145,7 +145,7 @@ private struct GeneralSettingsView: View {
 
                 SettingsCard(title: "关于") {
                     HStack {
-                        Label("CodeTime 1.0", systemImage: "clock.arrow.circlepath")
+                        Label("Temvra 1.0", systemImage: "clock.arrow.circlepath")
                         Spacer()
                     }
                     if let version = model.bootstrap?.kopiaVersion {
@@ -185,7 +185,7 @@ private struct GeneralSettingsView: View {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.prompt = "选择旧数据目录"
-        panel.message = "选择 Beta 版本的 Application Support/CodeTime 目录"
+        panel.message = "选择 Beta 版本的 Application Support/CodeTime 数据目录（Temvra 继续沿用）"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         Task { await model.requestLegacyMigration(source: url) }
     }
@@ -222,7 +222,7 @@ private struct CloudSettingsView: View {
                 // MARK: 备份位置（普通用户只需要这一块）
                 SettingsCard(
                     title: "备份位置",
-                    subtitle: "CodeTime 自动管理目录、加密与同步，无需手动选择文件夹。"
+                    subtitle: "Temvra 自动管理目录、加密与同步，无需手动选择文件夹。"
                 ) {
                     HStack(spacing: 10) {
                         Image(systemName: iconState.symbol)
@@ -402,7 +402,7 @@ private struct CloudSettingsView: View {
                                 Spacer()
                             }
                             if storage.isSpoolOversized {
-                                Text("待上传数据已达到软上限，新备份会暂停。请等待 iCloud 恢复；CodeTime 不会删除这些数据。")
+                                Text("待上传数据已达到软上限，新备份会暂停。请等待 iCloud 恢复；Temvra 不会删除这些数据。")
                                     .font(.caption)
                                     .foregroundStyle(.orange)
                             }
@@ -656,7 +656,7 @@ private struct SecuritySettingsView: View {
                             .font(.system(size: 20))
                             .foregroundStyle(CT.warning)
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("在全新 Mac 上，只需要恢复密钥与 iCloud 中的 CodeTime 目录即可重建仓库。")
+                            Text("在全新 Mac 上，只需要恢复密钥与 iCloud 中的 CodeTime 数据目录即可重建仓库。")
                                 .font(.callout)
                             Text("恢复密钥保存在本机 Keychain；云端清单使用独立派生的 AES-256-GCM 密钥。")
                                 .font(.caption)
@@ -671,17 +671,17 @@ private struct SecuritySettingsView: View {
                 }
 
                 SettingsCard(title: "加密模型") {
-                    SecurityFact(symbol: "lock.fill", title: "内容加密", detail: "Kopia 使用 AES-256-GCM 加密仓库内容，CodeTime 不替换其算法。")
+                    SecurityFact(symbol: "lock.fill", title: "内容加密", detail: "Kopia 使用 AES-256-GCM 加密仓库内容，Temvra 不替换其算法。")
                     SecurityFact(symbol: "key.fill", title: "密钥派生", detail: "云端清单密钥通过 HKDF-SHA256 从恢复密钥与独立 Salt 派生。")
                     SecurityFact(symbol: "checkmark.seal.fill", title: "清单认证", detail: "清单 AAD 绑定仓库 ID 与版本 ID，无法跨版本重放。")
                     SecurityFact(symbol: "externaldrive.badge.checkmark", title: "本地凭据", detail: "Kopia 仓库密码与恢复密钥存入 macOS Keychain（AfterFirstUnlock）。")
                 }
 
                 SettingsCard(title: "安全边界", subtitle: "请确认理解以下限制。") {
-                    Text("如果恢复密钥丢失，且本机 Keychain 也不可用，CodeTime 无法找回 Kopia 仓库密码与备份内容。")
+                    Text("如果恢复密钥丢失，且本机 Keychain 也不可用，Temvra 无法找回 Kopia 仓库密码与备份内容。")
                         .font(.callout)
                         .foregroundStyle(CT.warning)
-                    Text("iCloud 报告“已上传”只代表同步完成的信号，不等于异机恢复一定成功；CodeTime 需要额外的完整性校验与恢复演练。")
+                    Text("iCloud 报告“已上传”只代表同步完成的信号，不等于异机恢复一定成功；Temvra 需要额外的完整性校验与恢复演练。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

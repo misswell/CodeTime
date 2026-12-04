@@ -332,6 +332,7 @@
 | CT-325 | `testCT325_MetadataQueryPredicateIsFilenameScoped` | MetadataQuery 按文件名收窄 scope，避免大账号全量枚举 | 是 | 否 |
 | CT-326 | `testCT326_UploadedPrimaryPathDoesNotStartMetadataFallback` | 正常上传主路径不创建 MetadataQuery fallback | 是 | 否 |
 | CT-327 | `testCT327_DefaultUploadTimeoutCoversInitialICloudQueueBacklog` | 生产 V3 上传确认窗口覆盖首次 iCloud 排队长尾，超时仍失败关闭 | 是 | 否 |
+| CT-328 | `testCT328_TemvraBrandingPreservesLegacyIdentity` | 对外品牌与应用二进制改为 Temvra，Bundle ID、iCloud 容器、LaunchAgent 与数据目录保持兼容 | 是 | 否 |
 
 ## V3 稳定性回归
 

@@ -17,7 +17,7 @@ public enum RepositoryDiscovery {
             }
             if !discovered.isEmpty {
                 throw CodeTimeError.repositoryUnavailable(
-                    "已登记仓库丢失，同时发现不同 ID 的本地仓库；请手动选择，CodeTime 不会自动切换"
+                    "已登记仓库丢失，同时发现不同 ID 的本地仓库；请手动选择，Temvra 不会自动切换"
                 )
             }
             return stored

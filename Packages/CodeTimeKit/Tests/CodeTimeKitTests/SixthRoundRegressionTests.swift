@@ -90,7 +90,7 @@ final class SixthRoundRegressionTests: XCTestCase {
         let text = """
         - 发布 tag：\(tag)
         - 构建 commit：\(commit)
-        - Candidate Artifact：CodeTime-1.0.0-macos-universal.zip
+        - Candidate Artifact：Temvra-1.0.0-macos-universal.zip
         - Candidate Artifact SHA-256：\(sha)
         - 执行时间：2026-11-08 12:00:00
         - 执行人：tester

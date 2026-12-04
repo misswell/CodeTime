@@ -24,7 +24,7 @@ Beta 构建运行归档候选包。真实单 Mac 验收通过后，在 `release-
 
 ## 2. 构建
 
-- [ ] Debug 构建通过：`xcodebuild -project CodeTime.xcodeproj -scheme CodeTime -configuration Debug build`。
+- [ ] Debug 构建通过：`xcodebuild -project CodeTime.xcodeproj -scheme Temvra -configuration Debug build`。
 - [ ] Release（未签名/本地签名）构建通过。
 - [ ] Release 使用 App Sandbox + Hardened Runtime。
 - [ ] `Resources/Kopia/kopia` 为固定版本、universal、已签名。
@@ -34,7 +34,7 @@ Beta 构建运行归档候选包。真实单 Mac 验收通过后，在 `release-
 
 ```bash
 Scripts/validate_entitlements.sh
-Scripts/validate_entitlements.sh path/to/CodeTime.app
+Scripts/validate_entitlements.sh path/to/Temvra.app
 ```
 
 - [ ] Release entitlements 含 iCloud 容器、Keychain Access Group、用户选择文件读写。

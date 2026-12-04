@@ -236,9 +236,9 @@ public actor KopiaBackupEngine: BackupEngine {
         case .uninitialized:
             break
         case .missing:
-            throw CodeTimeError.repositoryMissing("本地仓库目录已丢失，CodeTime 不会自动创建空仓库")
+            throw CodeTimeError.repositoryMissing("本地仓库目录已丢失，Temvra 不会自动创建空仓库")
         case .corrupted:
-            throw CodeTimeError.repositoryCorrupted("仓库内容无法连接或元数据损坏，CodeTime 不会覆盖现有数据")
+            throw CodeTimeError.repositoryCorrupted("仓库内容无法连接或元数据损坏，Temvra 不会覆盖现有数据")
         case .initializing:
             throw CodeTimeError.repositoryStateForbidden(state: state.displayName, operation: "备份")
         case .recovering, .recoveryFailed:
@@ -397,7 +397,7 @@ public actor KopiaBackupEngine: BackupEngine {
         // Shrink the parallelism estimate for very large roots so kopia does not
         // exhaust file descriptors; the user profile remains the upper bound.
         let parallelism = max(1, min(8, configuration.defaultParallelism))
-        let description = "CodeTime · \(trigger.displayName)"
+        let description = "Temvra · \(trigger.displayName)"
         let result = try await kopia(
             [
                 "snapshot", "create", root.path,
