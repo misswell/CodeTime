@@ -47,7 +47,7 @@ public actor CloudMirrorStore: CloudStore {
             passwordProvider: any RepositoryPasswordProviding,
             uploadTracker: any CloudUploadTracking = NoopUploadTracker(),
             coordinatedIO: Bool = false,
-            uploadTimeout: TimeInterval = 900,
+            uploadTimeout: TimeInterval = CloudAccessCoordinator.defaultUploadTimeout,
             lockURL: URL? = nil,
             publishLockURL: URL? = nil,
             warningHandler: (@Sendable (String) -> Void)? = nil,

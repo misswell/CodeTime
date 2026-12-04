@@ -10,6 +10,11 @@ import CodeTimeSecurity
 /// packs all use this type; a provider state is never inferred from "the file
 /// exists in the container".
 public struct CloudAccessCoordinator: Sendable {
+    /// Initial iCloud backups can queue for much longer than two minutes even
+    /// when the provider is healthy. This remains a bounded confirmation wait:
+    /// callers must never infer success from the timeout.
+    public static let defaultUploadTimeout: TimeInterval = 900
+
     public enum UploadDisposition: Sendable, Equatable {
         case missing
         /// A plain local mirror file has no iCloud upload step; once written it is
@@ -39,7 +44,7 @@ public struct CloudAccessCoordinator: Sendable {
         access: CloudFileAccess,
         tracker: CloudUploadTracking,
         eviction: ICloudEvictionManager?,
-        uploadTimeout: TimeInterval = 120,
+        uploadTimeout: TimeInterval = Self.defaultUploadTimeout,
         evictionObserver: (@Sendable (EvictionOutcome) -> Void)? = nil,
         leaseManager: LocalCopyLeaseManager = LocalCopyLeaseManager(),
         expectsUbiquitous: Bool = false,

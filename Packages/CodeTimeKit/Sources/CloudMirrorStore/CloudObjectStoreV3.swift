@@ -63,6 +63,8 @@ public enum CloudObjectStoreV3Error: LocalizedError, Sendable, Equatable {
 /// Object names are `objectID` (HMAC of the content), so nothing in iCloud
 /// discloses the plaintext hash or the project path.
 public struct CloudObjectStoreV3: Sendable {
+    public static let defaultUploadTimeout = CloudAccessCoordinator.defaultUploadTimeout
+
     public struct Layout: Sendable {
         public let root: URL
         public let deviceID: String
@@ -184,7 +186,7 @@ public struct CloudObjectStoreV3: Sendable {
         masterKey: Data,
         access: CloudFileAccess = LocalFileAccess(),
         tracker: CloudUploadTracking = NoopUploadTracker(),
-        uploadTimeout: TimeInterval = 120,
+        uploadTimeout: TimeInterval = Self.defaultUploadTimeout,
         eviction: ICloudEvictionManager? = nil,
         evictionObserver: (@Sendable (EvictionOutcome) -> Void)? = nil,
         objectValidator: (@Sendable (Data, String) -> Bool)? = nil,

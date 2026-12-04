@@ -331,6 +331,7 @@
 | CT-324 | `testCT324_GCEpochCanonicalDatesRoundTripWithoutGracePeriodDrift` | GC 毫秒日期编码和解码往返且宽限期不漂移 | 是 | 否 |
 | CT-325 | `testCT325_MetadataQueryPredicateIsFilenameScoped` | MetadataQuery 按文件名收窄 scope，避免大账号全量枚举 | 是 | 否 |
 | CT-326 | `testCT326_UploadedPrimaryPathDoesNotStartMetadataFallback` | 正常上传主路径不创建 MetadataQuery fallback | 是 | 否 |
+| CT-327 | `testCT327_DefaultUploadTimeoutCoversInitialICloudQueueBacklog` | 生产 V3 上传确认窗口覆盖首次 iCloud 排队长尾，超时仍失败关闭 | 是 | 否 |
 
 ## V3 稳定性回归
 

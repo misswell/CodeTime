@@ -11,6 +11,23 @@ final class CloudAccessCoordinatorTests: XCTestCase {
     private let masterKey = Data("coordinator-key".utf8)
     private let projectID = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
 
+    final class RecordingUploadTracker: CloudUploadTracking, @unchecked Sendable {
+        private let lock = NSLock()
+        private var recordedTimeout: TimeInterval?
+
+        func waitForUpload(_ url: URL, timeout: TimeInterval) async throws {
+            lock.lock()
+            recordedTimeout = timeout
+            lock.unlock()
+        }
+
+        func timeout() -> TimeInterval? {
+            lock.lock()
+            defer { lock.unlock() }
+            return recordedTimeout
+        }
+    }
+
     override func setUpWithError() throws {
         try super.setUpWithError()
         workspace = FileManager.default.temporaryDirectory
@@ -76,6 +93,21 @@ final class CloudAccessCoordinatorTests: XCTestCase {
             expectedHash: CanonicalHashing.sha256Hex(bytes)
         )
         XCTAssertEqual(probe.snapshot(), [url])
+    }
+
+    func testCT327_DefaultUploadTimeoutCoversInitialICloudQueueBacklog() async throws {
+        let tracker = RecordingUploadTracker()
+        let coordinator = CloudAccessCoordinator(
+            access: LocalFileAccess(),
+            tracker: tracker,
+            eviction: nil
+        )
+
+        try await coordinator.waitForUpload(workspace.appendingPathComponent("queued.bin"))
+
+        XCTAssertEqual(tracker.timeout(), CloudAccessCoordinator.defaultUploadTimeout)
+        XCTAssertGreaterThan(tracker.timeout() ?? 0, 120)
+        XCTAssertEqual(CloudObjectStoreV3.defaultUploadTimeout, 900)
     }
 
     func testCT176_NodesManifestsAndCommitsAllEvictAfterConfirmation() async throws {

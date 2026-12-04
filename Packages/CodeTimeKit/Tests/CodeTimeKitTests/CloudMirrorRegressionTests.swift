@@ -277,6 +277,8 @@ final class CloudMirrorRegressionTests: XCTestCase {
                 return XCTFail("持续 4355 必须报告上传未完成，实际：\(error)")
             }
             XCTAssertTrue(detail.contains("NSCocoaErrorDomain 4355"))
+            XCTAssertTrue(detail.contains("本地加密备份已安全保留"))
+            XCTAssertFalse(detail.contains("codetime-provider-retry"))
         }
     }
 

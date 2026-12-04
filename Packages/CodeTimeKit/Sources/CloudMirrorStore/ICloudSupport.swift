@@ -92,11 +92,22 @@ public struct UbiquitousUploadTracker: CloudUploadTracking {
             try await Task.sleep(nanoseconds: 300_000_000)
         }
         if let lastUploadingError {
+            if Self.isTemporarilyUnavailableProviderError(lastUploadingError) {
+                throw CloudStoreError.uploadIncomplete(
+                    "iCloud 正在排队处理上传，尚未得到 Provider 确认。"
+                    + "本地加密备份已安全保留，请稍后重试。"
+                    + "（\(providerErrorDetail(lastUploadingError))）"
+                )
+            }
             throw CloudStoreError.uploadIncomplete(
                 "\(url.lastPathComponent)：\(providerErrorDetail(lastUploadingError))"
             )
         }
         throw CloudStoreError.uploadNotConfirmed(url.lastPathComponent)
+    }
+
+    private static func isTemporarilyUnavailableProviderError(_ error: NSError) -> Bool {
+        error.domain == NSCocoaErrorDomain && error.code == 4355
     }
 
     private func observation(of url: URL, stage: String) throws -> UbiquitousUploadObservation {
