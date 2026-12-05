@@ -134,13 +134,28 @@ final class SoftwareUpdate: ObservableObject {
 
         operation = Task { [weak self] in
             guard let self else { return }
-            let workspace = FileManager.default.temporaryDirectory
+            let temporaryDirectory = FileManager.default.temporaryDirectory
+            // An updater that could not take over leaves its workspace behind.
+            if let leftovers = try? FileManager.default.contentsOfDirectory(
+                at: temporaryDirectory,
+                includingPropertiesForKeys: nil
+            ) {
+                for leftover in leftovers
+                where leftover.lastPathComponent.hasPrefix("Temvra-update-") {
+                    try? FileManager.default.removeItem(at: leftover)
+                }
+            }
+            let workspace = temporaryDirectory
                 .appendingPathComponent("Temvra-update-\(UUID().uuidString)", isDirectory: true)
             var handedToUpdater = false
             var preparationStarted = false
+            var jobFile: URL?
             defer {
                 if !handedToUpdater {
                     try? FileManager.default.removeItem(at: workspace)
+                    if let jobFile {
+                        try? FileManager.default.removeItem(at: jobFile)
+                    }
                 }
                 operation = nil
             }
@@ -201,24 +216,14 @@ final class SoftwareUpdate: ObservableObject {
                     )
                 }.value
 
-                let currentUpdater = TemvraUpdateIdentity.updaterApp(in: destination)
+                let installedUpdater = TemvraUpdateIdentity.updaterApp(in: destination)
                 guard FileManager.default.isExecutableFile(
                     atPath: TemvraUpdateIdentity.updaterExecutable(in: destination).path
                 ),
-                Bundle(url: currentUpdater)?.bundleIdentifier
+                Bundle(url: installedUpdater)?.bundleIdentifier
                     == TemvraUpdateIdentity.updaterBundleIdentifier else {
                     throw TemvraUpdateError.helperMissing
                 }
-
-                let installerDirectory = workspace.appendingPathComponent("installer", isDirectory: true)
-                try FileManager.default.createDirectory(
-                    at: installerDirectory,
-                    withIntermediateDirectories: true,
-                    attributes: [.posixPermissions: 0o700]
-                )
-                let copiedUpdater = installerDirectory
-                    .appendingPathComponent(TemvraUpdateIdentity.updaterAppName, isDirectory: true)
-                try FileManager.default.copyItem(at: currentUpdater, to: copiedUpdater)
 
                 state = .installing
                 preparationStarted = true
@@ -226,21 +231,52 @@ final class SoftwareUpdate: ObservableObject {
                 try Task.checkCancellation()
 
                 let paths = try AppPaths.standard()
+                let job = TemvraUpdateJob(
+                    parentPID: ProcessInfo.processInfo.processIdentifier,
+                    sourceApplication: sourceApplication,
+                    destinationApplication: destination,
+                    version: release.version.description,
+                    workspace: workspace,
+                    failureMarker: failureMarkerURL,
+                    lifecycleLock: paths.lifecycleLockPath,
+                    updateRequest: paths.updateRequest
+                )
+                let file = TemvraUpdateJob.file(inLifecycleDir: paths.lifecycleDir)
+                jobFile = file
+                // LaunchServices starts the updater on behalf of a sandboxed app
+                // without its arguments, so the job is also left in a file.
+                try job.write(to: file)
+                // The sandbox quarantines everything this app writes and the
+                // system refuses to launch a quarantined copy, so the updater
+                // runs from the installed bundle. It removes the flag from the
+                // new bundle itself, after validating it.
                 try await launchUpdater(
-                    at: copiedUpdater,
+                    at: installedUpdater,
                     arguments: [
-                        String(ProcessInfo.processInfo.processIdentifier),
-                        sourceApplication.path,
-                        destination.path,
-                        release.version.description,
-                        workspace.path,
-                        failureMarkerURL.path,
-                        paths.lifecycleLockPath.path,
-                        paths.updateRequest.path,
+                        String(job.parentPID),
+                        job.sourceApplication.path,
+                        job.destinationApplication.path,
+                        job.version,
+                        job.workspace.path,
+                        job.failureMarker.path,
+                        job.lifecycleLock.path,
+                        job.updateRequest.path,
                     ]
                 )
                 handedToUpdater = true
-                await Task.yield()
+                // AppKit refuses to terminate while the update sheet is on
+                // screen, and the updater only waits briefly for this process.
+                // Nothing may run here once the updater holds the lifecycle
+                // lock, so a termination that is still refused ends in exit.
+                showUpdate = false
+                let deadline = Date().addingTimeInterval(3)
+                while Date() < deadline,
+                      NSApplication.shared.windows.contains(where: { $0.attachedSheet != nil }) {
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                    exit(EXIT_SUCCESS)
+                }
                 NSApplication.shared.terminate(nil)
             } catch {
                 if preparationStarted {

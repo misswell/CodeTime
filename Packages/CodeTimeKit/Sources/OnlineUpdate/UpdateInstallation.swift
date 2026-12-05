@@ -4,13 +4,15 @@ import Foundation
 public enum TemvraUpdateInstallation {
     /// Replaces the app on the same volume using an atomic exchange. The previous
     /// complete bundle is retained until the new process has passed launch checks.
+    /// `prepare` receives the validated copy before anything is replaced.
     public static func install(
         source: URL,
         destination: URL,
         validate: (URL) throws -> Void,
         beforeLaunch: () throws -> Void,
         launch: (URL) throws -> Void,
-        rollbackLaunch: (URL) throws -> Void
+        rollbackLaunch: (URL) throws -> Void,
+        prepare: (URL) throws -> Void = { _ in }
     ) throws {
         let manager = FileManager.default
         let parent = destination.deletingLastPathComponent()
@@ -25,6 +27,7 @@ public enum TemvraUpdateInstallation {
 
         try manager.copyItem(at: source, to: incoming)
         try validate(incoming)
+        try prepare(incoming)
         guard renameatx_np(
             AT_FDCWD,
             incoming.path,

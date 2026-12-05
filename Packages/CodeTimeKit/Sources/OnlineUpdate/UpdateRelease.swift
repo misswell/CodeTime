@@ -125,6 +125,7 @@ public enum TemvraUpdateError: LocalizedError, Sendable {
     case launchFailed
     case rollbackFailed(String)
     case commandFailed
+    case updateJobUnavailable(String)
 
     public var errorDescription: String? {
         switch self {
@@ -156,6 +157,8 @@ public enum TemvraUpdateError: LocalizedError, Sendable {
             return "更新失败，旧版本恢复也失败：\(detail)"
         case .commandFailed:
             return "更新包无法解压或验证。"
+        case .updateJobUnavailable(let detail):
+            return "在线更新任务描述不可用：\(detail)"
         }
     }
 }

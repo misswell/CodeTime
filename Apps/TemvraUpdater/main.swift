@@ -4,10 +4,15 @@ import Foundation
 import OnlineUpdate
 
 private enum UpdaterError: LocalizedError {
-    case invalidArguments
+    // The detail names the rejected check so that a failed hand-off can be
+    // diagnosed from the log. It only ever holds local paths.
+    case invalidArguments(String)
 
     var errorDescription: String? {
-        "在线更新安装器收到无效参数。"
+        switch self {
+        case .invalidArguments(let detail):
+            return "在线更新安装器收到无效参数：\(detail)"
+        }
     }
 }
 
@@ -23,10 +28,36 @@ private struct UpdaterArguments {
 
     init() throws {
         let values = CommandLine.arguments
+        if values.count == 1 {
+            // LaunchServices starts the updater on behalf of the sandboxed
+            // client without its arguments, so the job comes from the file the
+            // client left next to the lifecycle lock.
+            let jobFile = TemvraUpdateJob.file(
+                inLifecycleDir: TemvraUpdateJob.clientLifecycleDir()
+            )
+            let job: TemvraUpdateJob
+            do {
+                job = try TemvraUpdateJob.read(from: jobFile)
+            } catch {
+                throw UpdaterError.invalidArguments(error.localizedDescription)
+            }
+            try? FileManager.default.removeItem(at: jobFile)
+            parentPID = job.parentPID
+            sourceApplication = job.sourceApplication.standardizedFileURL
+            destinationApplication = job.destinationApplication.standardizedFileURL
+            version = job.version
+            workspace = job.workspace.standardizedFileURL
+            failureMarker = job.failureMarker.standardizedFileURL
+            lifecycleLock = job.lifecycleLock.standardizedFileURL
+            updateRequest = job.updateRequest.standardizedFileURL
+            return
+        }
         guard values.count == 9,
               let parentPID = pid_t(values[1]),
               parentPID > 0 else {
-            throw UpdaterError.invalidArguments
+            throw UpdaterError.invalidArguments(
+                "expected 8 arguments, received \(max(values.count - 1, 0))"
+            )
         }
 
         self.parentPID = parentPID
@@ -40,25 +71,61 @@ private struct UpdaterArguments {
     }
 
     func validatePaths() throws {
-        let executable = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
-        let expectedUpdater = workspace
-            .appendingPathComponent("installer", isDirectory: true)
-            .appendingPathComponent(TemvraUpdateIdentity.updaterAppName, isDirectory: true)
+        // The sandbox quarantines everything the client writes and the system
+        // refuses to launch such a copy, so the updater always runs from the
+        // installed bundle it is about to replace.
+        let executable = Bundle.main.executableURL
+            ?? URL(fileURLWithPath: CommandLine.arguments[0])
+        let expectedUpdater = TemvraUpdateIdentity.updaterApp(in: destinationApplication)
+            .appendingPathComponent("Contents/MacOS", isDirectory: true)
         let expectedSource = workspace
             .appendingPathComponent("package", isDirectory: true)
             .appendingPathComponent("Temvra.app", isDirectory: true)
         let destinationParent = destinationApplication.deletingLastPathComponent()
-        guard workspace.lastPathComponent.hasPrefix("Temvra-update-"),
-              sourceApplication == expectedSource,
-              executable.deletingLastPathComponent()
-                  == expectedUpdater.appendingPathComponent("Contents/MacOS"),
-              destinationApplication.pathExtension == "app",
-              !destinationApplication.path.hasPrefix(workspace.path + "/"),
-              !destinationApplication.path.contains("/AppTranslocation/"),
-              destinationApplication.resolvingSymlinksInPath() == destinationApplication,
-              FileManager.default.isWritableFile(atPath: destinationParent.path) else {
-            throw UpdaterError.invalidArguments
+
+        var rejected: [String] = []
+        if !workspace.lastPathComponent.hasPrefix("Temvra-update-") {
+            rejected.append("workspace name")
         }
+        if sourceApplication != expectedSource {
+            // URL standardization only yields the directory form of a path
+            // that this process can see, so the file system answer is logged.
+            var information = stat()
+            let visible = lstat(sourceApplication.path, &information) == 0
+                ? "is a directory" : "lstat errno \(errno)"
+            rejected.append(
+                "source \(sourceApplication.path) \(visible), expected \(expectedSource.path)"
+            )
+        }
+        // Bundle, LaunchServices and the client disagree on the `/private`
+        // prefix and on the trailing slash of a directory, so both sides go
+        // through the same normalization.
+        if Self.directoryPath(executable.deletingLastPathComponent())
+            != Self.directoryPath(expectedUpdater) {
+            rejected.append("updater \(executable.path)")
+        }
+        if destinationApplication.pathExtension != "app" {
+            rejected.append("destination extension")
+        }
+        if destinationApplication.path.hasPrefix(workspace.path + "/") {
+            rejected.append("destination inside workspace")
+        }
+        if destinationApplication.path.contains("/AppTranslocation/") {
+            rejected.append("translocated destination")
+        }
+        if destinationApplication.resolvingSymlinksInPath() != destinationApplication {
+            rejected.append("symbolic links in destination")
+        }
+        if !FileManager.default.isWritableFile(atPath: destinationParent.path) {
+            rejected.append("unwritable \(destinationParent.path)")
+        }
+        guard rejected.isEmpty else {
+            throw UpdaterError.invalidArguments(rejected.joined(separator: "; "))
+        }
+    }
+
+    private static func directoryPath(_ url: URL) -> String {
+        URL(fileURLWithPath: url.path).standardizedFileURL.path
     }
 }
 
@@ -204,11 +271,11 @@ private func runUpdater() {
         try lifecycleLock.acquire(timeout: 60)
         defer { lifecycleLock.release() }
 
-        guard !NSRunningApplication.runningApplications(
-            withBundleIdentifier: TemvraUpdateIdentity.bundleIdentifier
-        ).contains(where: { !$0.isTerminated }) else {
-            throw TemvraUpdateError.parentRunning
-        }
+        // Other Temvra processes must be gone before the bundle is replaced.
+        try TemvraUpdateProcesses.waitForOthers(
+            bundleIdentifier: TemvraUpdateIdentity.bundleIdentifier,
+            excluding: arguments.parentPID
+        )
 
         let currentInfo = try TemvraUpdatePackage.info(at: arguments.destinationApplication)
         guard let currentVersion = currentInfo["TemvraReleaseVersion"] as? String,
@@ -243,7 +310,10 @@ private func runUpdater() {
                 lifecycleLock.release()
             },
             launch: launchAndVerify,
-            rollbackLaunch: { _ in }
+            rollbackLaunch: { _ in },
+            prepare: { incoming in
+                try TemvraUpdatePackage.clearQuarantine(at: incoming)
+            }
         )
 
         try? FileManager.default.removeItem(at: arguments.failureMarker)

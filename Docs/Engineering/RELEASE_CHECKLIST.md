@@ -130,6 +130,11 @@ Scripts/fetch_kopia.sh
 - [ ] GitHub Release asset 必须包含精确的名称、大小和 `sha256` digest。
 - [ ] 错误名称、错误 URL、缺失 digest、降级版本和修改后的签名均在替换前拒绝。
 - [ ] 下载后验证应用标识、`TemvraReleaseVersion`、arm64/x86_64、Developer ID、Hardened Runtime、公证票据和 Gatekeeper。
+- [ ] 客户端预检在 App Sandbox 内通过（带沙盒 entitlement 的 harness 或真实应用）；非沙盒命令行复现不计。
+- [ ] 更新器从已安装 App 的 `Contents/Library/LoginItems/` 原位启动。沙盒写入的副本会被系统隔离、转置并拒绝执行，不能用容器内的副本代替。
+- [ ] 交接后应用在更新器的等待时限（45 秒）内真正退出。更新面板未收起时 AppKit 拒绝终止应用，验收时确认日志中没有 “App termination blocked by modal sheet”。
+- [ ] 更新器经系统启动后拿得到任务。沙盒客户端的启动参数不会被转发，任务描述通过生命周期目录里的文件交接；`open --args` 能传参，不能代替真实流程。
+- [ ] 更新包由沙盒客户端真实解压，安装后的新包不含 `com.apple.quarantine`；命令行解压的包不携带隔离标记，不能替代该项验收。
 - [ ] 安装前等待应用任务、Kopia 子进程和 LaunchAgent 安全退出，并取得生命周期独占锁。
 - [ ] 新版本启动失败时恢复旧应用；恢复失败时保留旧版本隐藏备份并显示路径。
 - [ ] 在临时安装副本验证成功更新、启动失败回滚和设置修订冲突重试。

@@ -60,7 +60,13 @@ public enum TemvraUpdatePackage {
 
         try run("/usr/bin/ditto", ["--norsrc", "--noextattr", "-x", "-k", archive.path, directory.path])
         let application = directory.appendingPathComponent("Temvra.app", isDirectory: true)
-        try validate(application, version: release.version.description)
+        // The client is sandboxed and `xcrun stapler` cannot execute there. The
+        // non-sandboxed updater runs stapler and Gatekeeper before any replacement.
+        try validate(
+            application,
+            version: release.version.description,
+            performSystemTrustAssessment: false
+        )
         return application
     }
 
@@ -93,8 +99,8 @@ public enum TemvraUpdatePackage {
               TemvraUpdateVersion(releaseVersion) == expectedVersion,
               updaterInfo["CFBundleIdentifier"] as? String == TemvraUpdateIdentity.updaterBundleIdentifier,
               updaterInfo["CFBundleExecutable"] as? String == TemvraUpdateIdentity.updaterExecutableName,
-              FileManager.default.isExecutableFile(atPath: executable.path),
-              FileManager.default.isExecutableFile(atPath: updater.path) else {
+              hasExecutablePermission(executable),
+              hasExecutablePermission(updater) else {
             throw TemvraUpdateError.invalidApplication
         }
 
@@ -126,6 +132,16 @@ public enum TemvraUpdatePackage {
         }
     }
 
+    /// The sandbox quarantines every file the client writes
+    /// (`LSQuarantineTypeSandboxed`). The kernel refuses to execute such files
+    /// without a user-approved launch and LaunchServices relocates quarantined
+    /// bundles, and copying the package keeps the flag. The non-sandboxed
+    /// updater removes it from the bundle that already passed the signature,
+    /// ticket and Gatekeeper checks.
+    public static func clearQuarantine(at application: URL) throws {
+        _ = try run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", application.path])
+    }
+
     public static func teamIdentifier(of application: URL) throws -> String {
         var code: SecStaticCode?
         guard SecStaticCodeCreateWithPath(application as CFURL, [], &code) == errSecSuccess,
@@ -147,18 +163,70 @@ public enum TemvraUpdatePackage {
         return teamIdentifier
     }
 
-    static func architectureVerificationArguments(for binary: URL) -> [[String]] {
-        ["arm64", "x86_64"].map { architecture in
-            [binary.path, "-verify_arch", architecture]
+    /// The App Sandbox denies `access(X_OK)` for files the app extracted into its
+    /// own container, so the permission bits are read instead.
+    static func hasExecutablePermission(_ binary: URL) -> Bool {
+        var information = stat()
+        guard lstat(binary.path, &information) == 0,
+              information.st_mode & S_IFMT == S_IFREG,
+              information.st_mode & S_IXUSR != 0 else {
+            return false
         }
+        return true
     }
 
+    /// Reads the Mach-O headers in-process. `/usr/bin/lipo` is an `xcrun` shim
+    /// that refuses to run inside the App Sandbox, and its `-verify_arch`
+    /// argument handling differs between macOS versions.
+    static func architectures(of binary: URL) throws -> Set<String> {
+        let file = try FileHandle(forReadingFrom: binary)
+        defer { try? file.close() }
+        let header = try file.read(upToCount: 8 + 20 * 16) ?? Data()
+
+        func uint32(_ offset: Int, bigEndian: Bool) -> UInt32? {
+            guard header.count >= offset + 4 else { return nil }
+            return header[offset..<offset + 4].enumerated().reduce(UInt32(0)) { value, byte in
+                let position = bigEndian ? 3 - byte.offset : byte.offset
+                return value | UInt32(byte.element) << (UInt32(position) * 8)
+            }
+        }
+        func name(_ cpuType: UInt32) -> String? {
+            switch cpuType {
+            case 0x0100000C: return "arm64"
+            case 0x01000007: return "x86_64"
+            default: return nil
+            }
+        }
+
+        // Universal binaries carry a big-endian fat header followed by
+        // 20-byte `fat_arch` records whose first field is the CPU type.
+        if uint32(0, bigEndian: true) == 0xCAFEBABE,
+           let count = uint32(4, bigEndian: true) {
+            var names = Set<String>()
+            for index in 0..<min(count, 16) {
+                if let cpuType = uint32(8 + Int(index) * 20, bigEndian: true),
+                   let architecture = name(cpuType) {
+                    names.insert(architecture)
+                }
+            }
+            return names
+        }
+
+        // Thin little-endian Mach-O files put the CPU type after the 32-bit magic.
+        if let magic = uint32(0, bigEndian: false),
+           magic == 0xFEEDFACF || magic == 0xFEEDFACE,
+           let cpuType = uint32(4, bigEndian: false),
+           let architecture = name(cpuType) {
+            return [architecture]
+        }
+        return []
+    }
+
+    private static let requiredArchitectures: Set<String> = ["arm64", "x86_64"]
+
     private static func verifyUniversalBinary(_ binary: URL) throws {
-        // `lipo -verify_arch` expects exactly one architecture per invocation on
-        // current macOS. Passing both at once makes every valid universal app fail
-        // update validation.
-        for arguments in architectureVerificationArguments(for: binary) {
-            try run("/usr/bin/lipo", arguments)
+        guard try architectures(of: binary).isSuperset(of: requiredArchitectures) else {
+            throw TemvraUpdateError.invalidApplication
         }
     }
 
