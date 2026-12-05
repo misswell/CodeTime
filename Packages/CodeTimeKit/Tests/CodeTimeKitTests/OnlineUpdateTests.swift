@@ -89,6 +89,17 @@ final class OnlineUpdateTests: XCTestCase {
         }
     }
 
+    func testUniversalArchitectureValidationUsesOneArchitecturePerLipoCall() {
+        let binary = URL(fileURLWithPath: "/tmp/Temvra")
+        XCTAssertEqual(
+            TemvraUpdatePackage.architectureVerificationArguments(for: binary),
+            [
+                ["/tmp/Temvra", "-verify_arch", "arm64"],
+                ["/tmp/Temvra", "-verify_arch", "x86_64"],
+            ]
+        )
+    }
+
     func testAtomicInstallationKeepsOldAppWhenLaunchFails() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("OnlineUpdateInstall-\(UUID().uuidString)", isDirectory: true)

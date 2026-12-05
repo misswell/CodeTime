@@ -109,8 +109,8 @@ public enum TemvraUpdatePackage {
             }
         }
 
-        try run("/usr/bin/lipo", [executable.path, "-verify_arch", "arm64", "x86_64"])
-        try run("/usr/bin/lipo", [updater.path, "-verify_arch", "arm64", "x86_64"])
+        try verifyUniversalBinary(executable)
+        try verifyUniversalBinary(updater)
         try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--verbose=2", application.path])
 
         let signer: String
@@ -145,6 +145,21 @@ public enum TemvraUpdatePackage {
             throw TemvraUpdateError.signature
         }
         return teamIdentifier
+    }
+
+    static func architectureVerificationArguments(for binary: URL) -> [[String]] {
+        ["arm64", "x86_64"].map { architecture in
+            [binary.path, "-verify_arch", architecture]
+        }
+    }
+
+    private static func verifyUniversalBinary(_ binary: URL) throws {
+        // `lipo -verify_arch` expects exactly one architecture per invocation on
+        // current macOS. Passing both at once makes every valid universal app fail
+        // update validation.
+        for arguments in architectureVerificationArguments(for: binary) {
+            try run("/usr/bin/lipo", arguments)
+        }
     }
 
     public static func verifySignature(_ application: URL, teamIdentifier: String) throws {
