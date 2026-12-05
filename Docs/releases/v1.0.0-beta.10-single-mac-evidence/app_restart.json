@@ -1,0 +1,23 @@
+{
+  "app_build": "1",
+  "app_version": "1.0.0",
+  "assertions": {
+    "snapshot_readable_after_restart": true
+  },
+  "candidate_sha256": "86b82fb54598562e651594d6027adaa79642124d4dd1ce42d9755af838bcaa07",
+  "commit": "7aa450c1ebc79c0bada06d4fc23d9fd49068347b",
+  "device_id": "B18963BA-8DD2-4711-91B3-0BC3EB5D338F",
+  "evidence_kind": "real",
+  "host": "gfmba.local",
+  "measurements": {
+    "backup_pid": 87823,
+    "restarted_pid": 88155,
+    "root_node": "16f468dfb1cbdab33ca1cd454c38cc53dd1eea3ea4f203e859e5a97eeb4ed77d"
+  },
+  "observed_at": "2026-12-05T06:01:50Z",
+  "producer": "codetime-signed-app-icloud-v1",
+  "result": "passed",
+  "run_id": "58E2C653-3AA7-4646-BC90-83FD481E3EF1",
+  "scenario": "app_restart",
+  "runtime_log_sha256": "954bdb58066252657f7f38431c9f8a1dfc4d64d9c2b1416aec8d244e34cf796a"
+}
