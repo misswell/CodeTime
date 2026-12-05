@@ -124,6 +124,8 @@ Scripts/fetch_kopia.sh
 
 - [ ] “检查更新…”只由用户触发，不执行后台自动检查、静默下载或自动安装。
 - [ ] beta 安装可发现更新 beta/rc/stable，stable 安装只发现更新 stable。
+- [ ] 从上一已发布安装包启动并走完整客户端 UI 路径完成更新；不得只直接调用新版更新器。
+- [ ] 在线更新算法变更时核对旧客户端是否能跨越该版本；客户端已固化缺陷无法远端修复时，在 Release Notes 明确手动迁移步骤。
 - [ ] GitHub Release asset 必须包含精确的名称、大小和 `sha256` digest。
 - [ ] 错误名称、错误 URL、缺失 digest、降级版本和修改后的签名均在替换前拒绝。
 - [ ] 下载后验证应用标识、`TemvraReleaseVersion`、arm64/x86_64、Developer ID、Hardened Runtime、公证票据和 Gatekeeper。
