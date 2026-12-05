@@ -62,10 +62,16 @@ xcrun stapler validate "$APP"
 xcrun stapler validate "$DMG"
 spctl --assess --type execute --verbose=2 "$APP"
 spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG"
-lipo "$APP/Contents/MacOS/Temvra" -verify_arch arm64 x86_64
-lipo "$APP/Contents/Resources/Kopia/kopia" -verify_arch arm64 x86_64
-lipo "$APP/Contents/Library/LoginItems/TemvraUpdater.app/Contents/MacOS/TemvraUpdater" \
-  -verify_arch arm64 x86_64
+verify_arch() {
+  local binary="$1"
+  for architecture in arm64 x86_64; do
+    lipo "$binary" -verify_arch "$architecture"
+  done
+}
+
+verify_arch "$APP/Contents/MacOS/Temvra"
+verify_arch "$APP/Contents/Resources/Kopia/kopia"
+verify_arch "$APP/Contents/Library/LoginItems/TemvraUpdater.app/Contents/MacOS/TemvraUpdater"
 hdiutil verify "$DMG"
 mkdir "$MOUNT"
 hdiutil attach -readonly -nobrowse -mountpoint "$MOUNT" "$DMG"
