@@ -13,6 +13,7 @@ let package = Package(
         .library(name: "CodeTimeSecurity", targets: ["CodeTimeSecurity"]),
         .library(name: "GitIntegration", targets: ["GitIntegration"]),
         .library(name: "Diagnostics", targets: ["Diagnostics"]),
+        .library(name: "OnlineUpdate", targets: ["OnlineUpdate"]),
     ],
     targets: [
         .systemLibrary(name: "CSQLite", path: "Sources/CSQLite"),
@@ -27,6 +28,7 @@ let package = Package(
         .target(name: "CloudMirrorStore", dependencies: ["SharedModels", "CodeTimeSecurity"]),
         .target(name: "GitIntegration", dependencies: ["SharedModels"]),
         .target(name: "Diagnostics", dependencies: ["SharedModels"]),
+        .target(name: "OnlineUpdate"),
         .target(
             name: "CodeTimeCore",
             dependencies: [
@@ -49,7 +51,10 @@ let package = Package(
         ),
         .testTarget(
             name: "CodeTimeKitTests",
-            dependencies: ["CodeTimeCore", "SharedModels", "Persistence", "CodeTimeSecurity", "BackupEngine", "CloudMirrorStore", "CSQLite"]
+            dependencies: [
+                "CodeTimeCore", "SharedModels", "Persistence", "CodeTimeSecurity",
+                "BackupEngine", "CloudMirrorStore", "CSQLite", "OnlineUpdate",
+            ]
         ),
     ],
     swiftLanguageModes: [.v5]

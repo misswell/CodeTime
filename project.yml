@@ -24,6 +24,7 @@ settings:
     MACOSX_DEPLOYMENT_TARGET: "14.0"
     MARKETING_VERSION: "1.0.0"
     CURRENT_PROJECT_VERSION: "1"
+    TEMVRA_RELEASE_VERSION: "$(MARKETING_VERSION)"
     CODE_SIGN_STYLE: Manual
     CODE_SIGN_IDENTITY: "-"
     DEVELOPMENT_TEAM: ""
@@ -52,6 +53,11 @@ targets:
         product: BackupEngine
       - package: CodeTimeKit
         product: Diagnostics
+      - package: CodeTimeKit
+        product: OnlineUpdate
+      - target: TemvraUpdater
+        embed: false
+        link: false
     info:
       path: Apps/CodeTime/Info.plist
       properties:
@@ -59,6 +65,7 @@ targets:
         CFBundleName: Temvra
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        TemvraReleaseVersion: "$(TEMVRA_RELEASE_VERSION)"
         CodeTimeSourceCommit: "$(CODETIME_SOURCE_COMMIT)"
         LSMinimumSystemVersion: "14.0"
         LSApplicationCategoryType: public.app-category.developer-tools
@@ -119,7 +126,7 @@ targets:
           ONLY_ACTIVE_ARCH: NO
           ARCHS: "arm64 x86_64"
     postBuildScripts:
-      - name: Bundle Agent and Sign Nested Binaries
+      - name: Bundle Online Updater, Agent, and Sign Nested Binaries
         basedOnDependencyAnalysis: false
         script: |
           set -e
@@ -132,10 +139,68 @@ targets:
           if [ -z "$IDENTITY" ]; then IDENTITY="-"; fi
           OPTS=""
           if [ "$IDENTITY" != "-" ]; then OPTS="--options runtime --timestamp"; fi
+
+          UPDATER_SOURCE="$BUILT_PRODUCTS_DIR/TemvraUpdater.app"
+          UPDATER_DEST="$APP_DIR/Library/LoginItems/TemvraUpdater.app"
+          if [ -d "$UPDATER_SOURCE" ]; then
+            rm -rf "$UPDATER_DEST"
+            mkdir -p "$(dirname "$UPDATER_DEST")"
+            /usr/bin/ditto --norsrc --noextattr "$UPDATER_SOURCE" "$UPDATER_DEST"
+            codesign --force $OPTS --sign "$IDENTITY" "$UPDATER_DEST"
+          fi
+
           if [ "$CONFIGURATION" = "Release" ]; then OPTS="$OPTS --entitlements $SRCROOT/Resources/Kopia/kopia.entitlements"; fi
           if [ -f "$APP_DIR/Resources/Kopia/kopia" ]; then
             codesign --force $OPTS --sign "$IDENTITY" "$APP_DIR/Resources/Kopia/kopia"
           fi
+
+  TemvraUpdater:
+    type: application
+    platform: macOS
+    sources:
+      - path: Apps/TemvraUpdater
+    dependencies:
+      - package: CodeTimeKit
+        product: OnlineUpdate
+    info:
+      path: Apps/TemvraUpdater/Info.plist
+      properties:
+        CFBundleDisplayName: Temvra Updater
+        CFBundleName: TemvraUpdater
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        TemvraReleaseVersion: "$(TEMVRA_RELEASE_VERSION)"
+        LSMinimumSystemVersion: "14.0"
+        LSUIElement: true
+        NSHighResolutionCapable: true
+        NSSupportsAutomaticTermination: false
+        NSSupportsSuddenTermination: false
+        NSPrincipalClass: NSApplication
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.codetime.app.updater
+        PRODUCT_NAME: TemvraUpdater
+        SKIP_INSTALL: YES
+        CREATE_INFOPLIST_SECTION_IN_BINARY: NO
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks"
+      configs:
+        Beta:
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
+          ENABLE_HARDENED_RUNTIME: NO
+          ONLY_ACTIVE_ARCH: NO
+          ARCHS: "arm64 x86_64"
+        BetaICloud:
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
+          DEVELOPMENT_TEAM: U8U443D7ZL
+          ENABLE_HARDENED_RUNTIME: YES
+          ONLY_ACTIVE_ARCH: NO
+          ARCHS: "arm64 x86_64"
+        Release:
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
+          DEVELOPMENT_TEAM: U8U443D7ZL
+          ENABLE_HARDENED_RUNTIME: YES
+          ONLY_ACTIVE_ARCH: NO
+          ARCHS: "arm64 x86_64"
 
 schemes:
   Temvra:

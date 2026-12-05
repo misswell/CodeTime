@@ -275,6 +275,41 @@ final class CloudSetupRegressionTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: mirror.path), "切换失败不得删除数据")
     }
 
+    func testCT131_StorageMutationUsesLatestRevisionWithoutSelfConflict() async throws {
+        let paths = try makePaths()
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let kopia = repoRoot.appendingPathComponent("Resources/Kopia/kopia")
+        guard FileManager.default.isExecutableFile(atPath: kopia.path) else {
+            throw XCTSkip("KOPIA_PATH 未设置")
+        }
+        let service = try CodeTimeService(
+            paths: paths,
+            keychain: keychain,
+            kopiaBinaryURL: kopia
+        )
+        _ = try await service.bootstrap()
+
+        let mirror = root.appendingPathComponent("mirror-revision", isDirectory: true)
+        try FileManager.default.createDirectory(at: mirror, withIntermediateDirectories: true)
+        _ = try await service.setLocalMirror(mirror)
+        let before = try await service.currentSettings()
+        XCTAssertGreaterThan(before.configRevision, 0)
+
+        // Regression: configureStorage/disableICloudBackup used to increment the
+        // revision locally and then pass that new value as the CAS expectation,
+        // producing "expected r3, current r2" before iCloud could be enabled.
+        try await service.disableICloudBackup()
+        let after = try await service.currentSettings()
+        XCTAssertFalse(after.iCloudEnabled)
+        XCTAssertEqual(after.configRevision, before.configRevision + 1)
+        XCTAssertEqual(after.localMirrorPath, mirror.path)
+    }
+
     func testCT131_StorageModeDerivationMatchesLegacySettings() {
         XCTAssertEqual(
             BackupDestination.derived(
@@ -735,7 +770,9 @@ final class CloudSetupRegressionTests: XCTestCase {
             contentsOf: repoRoot.appendingPathComponent("project.yml"), encoding: .utf8
         )
         XCTAssertTrue(project.contains("BetaICloud:"), "缺少 BetaICloud 配置")
-        let betaICloudBlock = (project.components(separatedBy: "BetaICloud:").last ?? "")
+        let appTargetBlock = (project.components(separatedBy: "\n  Temvra:").dropFirst().first ?? "")
+            .components(separatedBy: "\n  TemvraUpdater:").first ?? ""
+        let betaICloudBlock = (appTargetBlock.components(separatedBy: "\n        BetaICloud:").dropFirst().first ?? "")
             .components(separatedBy: "\n        Release:").first ?? ""
         XCTAssertTrue(
             betaICloudBlock.contains("CODE_SIGN_ENTITLEMENTS: Apps/CodeTime/CodeTime.entitlements"),
@@ -747,10 +784,19 @@ final class CloudSetupRegressionTests: XCTestCase {
             "BetaICloud 不得注入 get-task-allow"
         )
 
-        let releaseBlock = project.components(separatedBy: "\n        Release:").last ?? ""
+        let releaseBlock = appTargetBlock
+            .components(separatedBy: "\n        Release:").dropFirst().first ?? ""
         XCTAssertTrue(
             releaseBlock.contains("CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO"),
             "Release 不得注入 get-task-allow"
+        )
+        let releaseEntitlements = try String(
+            contentsOf: repoRoot.appendingPathComponent("Apps/CodeTime/CodeTime.entitlements"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(
+            releaseEntitlements.contains("com.apple.security.network.client"),
+            "Sandbox Release 需要出站网络权限才能检查并下载在线更新"
         )
 
         // The packaging script selects the configuration and never passes

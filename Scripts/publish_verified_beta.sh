@@ -41,6 +41,7 @@ NAME="Temvra-${TAG#v}-macos-universal"
 ZIP="$WORK/$NAME.zip"
 DMG="$WORK/$NAME.dmg"
 (cd "$WORK" && shasum -a 256 -c "$NAME.zip.sha256")
+(cd "$WORK" && shasum -a 256 -c "$NAME.dmg.sha256")
 export EXPECTED_ARTIFACT_SHA="$(shasum -a 256 "$ZIP" | awk '{print $1}')"
 
 git fetch origin +release-acceptance:refs/remotes/origin/release-acceptance
@@ -61,8 +62,10 @@ xcrun stapler validate "$APP"
 xcrun stapler validate "$DMG"
 spctl --assess --type execute --verbose=2 "$APP"
 spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG"
-lipo -verify_arch arm64 x86_64 "$APP/Contents/MacOS/Temvra"
-lipo -verify_arch arm64 x86_64 "$APP/Contents/Resources/Kopia/kopia"
+lipo "$APP/Contents/MacOS/Temvra" -verify_arch arm64 x86_64
+lipo "$APP/Contents/Resources/Kopia/kopia" -verify_arch arm64 x86_64
+lipo "$APP/Contents/Library/LoginItems/TemvraUpdater.app/Contents/MacOS/TemvraUpdater" \
+  -verify_arch arm64 x86_64
 hdiutil verify "$DMG"
 mkdir "$MOUNT"
 hdiutil attach -readonly -nobrowse -mountpoint "$MOUNT" "$DMG"
@@ -70,6 +73,8 @@ MOUNTED=1
 codesign --verify --deep --strict "$MOUNT/Temvra.app"
 cmp "$APP/Contents/MacOS/Temvra" "$MOUNT/Temvra.app/Contents/MacOS/Temvra"
 cmp "$APP/Contents/Resources/Kopia/kopia" "$MOUNT/Temvra.app/Contents/Resources/Kopia/kopia"
+cmp "$APP/Contents/Library/LoginItems/TemvraUpdater.app/Contents/MacOS/TemvraUpdater" \
+  "$MOUNT/Temvra.app/Contents/Library/LoginItems/TemvraUpdater.app/Contents/MacOS/TemvraUpdater"
 hdiutil detach "$MOUNT" -quiet
 MOUNTED=0
 
@@ -79,4 +84,4 @@ printf '\nZIP 中的应用与 DMG 均已通过公证票据和 Gatekeeper 校验�
 
 gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
   --target "$GITHUB_SHA" --title "Temvra $TAG" --notes-file "$NOTES" \
-  "$ZIP" "$ZIP.sha256" "$DMG"
+  "$ZIP" "$ZIP.sha256" "$DMG" "$DMG.sha256"

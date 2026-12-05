@@ -47,6 +47,15 @@ ARCHS="$(/usr/bin/lipo -archs "$KOPIA" 2>/dev/null || true)"
 [[ "$ARCHS" == *arm64* && "$ARCHS" == *x86_64* ]] || fail "embedded Kopia is not universal: $ARCHS"
 note "embedded Kopia runs and is universal"
 
+UPDATER_APP="$APP/Contents/Library/LoginItems/TemvraUpdater.app"
+UPDATER="$UPDATER_APP/Contents/MacOS/TemvraUpdater"
+[ -x "$UPDATER" ] || fail "embedded TemvraUpdater is missing"
+codesign --verify --strict "$UPDATER" || fail "embedded TemvraUpdater signature is invalid"
+UPDATER_ARCHS="$(/usr/bin/lipo -archs "$UPDATER" 2>/dev/null || true)"
+[[ "$UPDATER_ARCHS" == *arm64* && "$UPDATER_ARCHS" == *x86_64* ]] \
+  || fail "embedded TemvraUpdater is not universal: $UPDATER_ARCHS"
+note "embedded online updater is signed and universal"
+
 # CT-142: the distributed bundle must actually launch (a signed-but-crashing
 # binary would pass every other check). Bounded: we start it, confirm it stays
 # alive, then terminate it. Skippable for headless local runs.

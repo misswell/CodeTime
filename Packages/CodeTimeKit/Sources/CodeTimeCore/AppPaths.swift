@@ -28,6 +28,9 @@ public struct AppPaths: Sendable {
     public let lifecycleDir: URL
     public let migrationLock: URL
     public let migrationRequest: URL
+    /// Cooperative stop marker used while a signed online updater replaces the
+    /// application bundle. The LaunchAgent exits without a migration request.
+    public let updateRequest: URL
     /// The unified shared/exclusive lifecycle lock file path.
     public let lifecycleLockPath: URL
     /// Shared (backup/restore) vs exclusive (GC/migration) runtime lock.
@@ -56,6 +59,7 @@ public struct AppPaths: Sendable {
         self.agentLock = lifecycleDir.appendingPathComponent("agent.lock")
         self.migrationLock = lifecycleDir.appendingPathComponent("migration.lock")
         self.migrationRequest = lifecycleDir.appendingPathComponent("migration-request.json")
+        self.updateRequest = lifecycleDir.appendingPathComponent("online-update-request")
         self.lifecycleLockPath = lifecycleDir.appendingPathComponent("lifecycle.lock")
         self.runtimeLease = lifecycleDir.appendingPathComponent("runtime-lease.lock")
     }

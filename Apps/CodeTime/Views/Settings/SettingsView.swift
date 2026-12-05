@@ -39,7 +39,7 @@ struct SettingsView: View {
     }
 }
 
-private struct SettingsCard<Content: View>: View {
+struct SettingsCard<Content: View>: View {
     var title: String
     var subtitle: String?
     @ViewBuilder var content: Content
@@ -74,6 +74,8 @@ private struct GeneralSettingsView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 14) {
+                OnlineUpdateSettingsCard()
+
                 SettingsCard(title: "自动备份", subtitle: "后台调度使用“下次应执行时间 + 串行任务”，不会在唤醒后反复补跑。") {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
@@ -145,7 +147,10 @@ private struct GeneralSettingsView: View {
 
                 SettingsCard(title: "关于") {
                     HStack {
-                        Label("Temvra 1.0", systemImage: "clock.arrow.circlepath")
+                        Label(
+                            "Temvra \(SoftwareUpdate.shared.currentVersion)",
+                            systemImage: "clock.arrow.circlepath"
+                        )
                         Spacer()
                     }
                     if let version = model.bootstrap?.kopiaVersion {

@@ -50,5 +50,7 @@
 			<string>Any</string>
 		</dict>
 	</dict>
+	<key>TemvraReleaseVersion</key>
+	<string>$(TEMVRA_RELEASE_VERSION)</string>
 </dict>
 </plist>

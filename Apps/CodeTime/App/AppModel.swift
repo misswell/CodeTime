@@ -5,6 +5,7 @@ import SharedModels
 import BackupEngine
 import CodeTimeCore
 import Diagnostics
+import OnlineUpdate
 
 enum SidebarSection: String, CaseIterable, Identifiable {
     case dashboard
@@ -269,6 +270,9 @@ final class AppModel: ObservableObject {
         do {
             let paths = try AppPaths.standard()
             try paths.createDirectories()
+            // The replacement app consumes this marker before the non-sandboxed
+            // updater restarts the registered LaunchAgent.
+            try? FileManager.default.removeItem(at: paths.updateRequest)
             // CT-072: The stable migration lock (outside the replaceable root)
             // blocks SQLite access while a whole-root swap is in progress.
             if FileManager.default.fileExists(atPath: paths.migrationLock.path) {
@@ -361,6 +365,80 @@ final class AppModel: ObservableObject {
             } else {
                 phase = .failed(message)
             }
+        }
+    }
+
+    var canPrepareForOnlineUpdate: Bool {
+        if case .ready = phase {
+            return !isBusy && activeProjectIDs.isEmpty && !firstBackup.isRunning
+        }
+        return false
+    }
+
+    var onlineUpdateBlockReason: String {
+        if case .ready = phase {} else {
+            return "Temvra 尚未完成启动。"
+        }
+        if firstBackup.isRunning {
+            return "请等待首次备份完成。"
+        }
+        if isBusy || !activeProjectIDs.isEmpty {
+            return "请等待当前备份、恢复或校验任务完成。"
+        }
+        return ""
+    }
+
+    /// Stops accepting scheduled work and waits for the shared lifecycle lock to
+    /// prove that no other Temvra process is writing data. The non-sandboxed
+    /// updater repeats the exclusive-lock check after this UI process exits.
+    func prepareForOnlineUpdate() async throws {
+        guard canPrepareForOnlineUpdate else {
+            throw TemvraUpdateError.operationInProgress(onlineUpdateBlockReason)
+        }
+        guard let service else {
+            throw TemvraUpdateError.operationInProgress("Temvra 服务尚未就绪")
+        }
+
+        if let scheduler {
+            let remaining = await scheduler.stopAndDrain(timeout: 30)
+            guard remaining.isEmpty else {
+                throw TemvraUpdateError.operationInProgress(remaining.joined(separator: "、"))
+            }
+        }
+        let decision = await LifecycleCoordinator(service).prepareForExit(timeout: 30)
+        if case .unsafeToExit(let remaining) = decision {
+            throw TemvraUpdateError.operationInProgress(remaining.joined(separator: "、"))
+        }
+        schedulerActive = false
+
+        let paths = try AppPaths.standard()
+        try FileManager.default.createDirectory(
+            at: paths.lifecycleDir,
+            withIntermediateDirectories: true
+        )
+        try Data().write(to: paths.updateRequest, options: .atomic)
+
+        let agentLock = RepositoryLock(path: paths.agentLock.path)
+        let deadline = Date().addingTimeInterval(45)
+        while !agentLock.tryAcquire() {
+            if Date() >= deadline {
+                try? FileManager.default.removeItem(at: paths.updateRequest)
+                throw TemvraUpdateError.lifecycleBusy
+            }
+            try await Task.sleep(nanoseconds: 200_000_000)
+        }
+        agentLock.release()
+    }
+
+    func cancelOnlineUpdatePreparation() {
+        Task {
+            if let paths = try? AppPaths.standard() {
+                try? FileManager.default.removeItem(at: paths.updateRequest)
+            }
+            scheduler = nil
+            await startScheduler()
+            try? LaunchAgentManager.setEnabled(false)
+            try? LaunchAgentManager.setEnabled(settings.launchAgentEnabled)
         }
     }
 

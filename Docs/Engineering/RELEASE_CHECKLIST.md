@@ -4,7 +4,7 @@
 
 | 标签 | 渠道 | 要求 |
 |---|---|---|
-| `v1.0.0-beta.7` | 预发布 | 全量回归、候选提交性能及资源报告、Developer ID 签名与公证、同一候选包的真实单 Mac iCloud 往返 |
+| `v1.0.0-beta.8` | 预发布 | 全量回归、候选提交性能及资源报告、Developer ID 签名与公证、同一候选包的真实单 Mac iCloud 往返、在线更新安装与回滚 |
 | `v1.0.0-rc.*` | 预发布 | beta 门禁 + Release 构建 + 真实环境验收记录 |
 | `v1.0.0` | 正式版 | 全部门禁 + Developer ID + 公证 + stapling + 单 Mac iCloud 验收 |
 
@@ -29,6 +29,7 @@ Beta 构建运行归档候选包。真实单 Mac 验收通过后，在 `release-
 - [ ] Release 使用 App Sandbox + Hardened Runtime。
 - [ ] `Resources/Kopia/kopia` 为固定版本、universal、已签名。
 - [ ] LaunchAgent plist 被打包到 `Contents/Library/LaunchAgents`。
+- [ ] `TemvraUpdater.app` 被打包到 `Contents/Library/LoginItems`，主程序与更新器均为 universal。
 
 ## 3. Entitlements 与签名
 
@@ -67,6 +68,7 @@ Scripts/verify_release.sh dist/Temvra-<version>.zip
 - [ ] `xcrun stapler validate` 成功。
 - [ ] 重新压缩后的 zip 生成 SHA-256 sidecar。
 - [ ] `verify_release.sh` 通过（zip 哈希、解压、entitlements、`spctl`、stapler、Kopia 可运行且为 universal）。
+- [ ] `verify_release.sh` 通过嵌入更新器存在、签名有效且为 universal。
 - [ ] 缺少公证凭据时脚本必须失败，不允许默认放行。
 
 ## 5. Kopia 二进制
@@ -115,6 +117,17 @@ Scripts/fetch_kopia.sh
 - [ ] 发布说明列出已知限制（见 `KNOWN_LIMITATIONS.md`）。
 - [ ] 保留上一版本安装包与校验值，支持回退。
 - [ ] 监控启动失败、迁移失败、iCloud 同步失败日志。
+
+## 9. 在线更新
+
+- [ ] “检查更新…”只由用户触发，不执行后台自动检查、静默下载或自动安装。
+- [ ] beta 安装可发现更新 beta/rc/stable，stable 安装只发现更新 stable。
+- [ ] GitHub Release asset 必须包含精确的名称、大小和 `sha256` digest。
+- [ ] 错误名称、错误 URL、缺失 digest、降级版本和修改后的签名均在替换前拒绝。
+- [ ] 下载后验证应用标识、`TemvraReleaseVersion`、arm64/x86_64、Developer ID、Hardened Runtime、公证票据和 Gatekeeper。
+- [ ] 安装前等待应用任务、Kopia 子进程和 LaunchAgent 安全退出，并取得生命周期独占锁。
+- [ ] 新版本启动失败时恢复旧应用；恢复失败时保留旧版本隐藏备份并显示路径。
+- [ ] 在临时安装副本验证成功更新、启动失败回滚和设置修订冲突重试。
 
 
 ## 第六轮门禁（CT-100 / CT-114）

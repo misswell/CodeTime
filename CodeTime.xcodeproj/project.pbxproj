@@ -10,46 +10,66 @@
 		08A27F1DEF730E79F4CB31C2 /* CodeTimeCore in Frameworks */ = {isa = PBXBuildFile; productRef = EEE66A8E48AB16B383AA35BA /* CodeTimeCore */; };
 		100F1BC0923D39461F267415 /* Kopia in Resources */ = {isa = PBXBuildFile; fileRef = C28631B81A40CCA3A22A3C05 /* Kopia */; };
 		12D549042680E8AE2C6FE59D /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE046E3C80125C9970016D99 /* AppModel.swift */; };
+		1C54C80C11819322E173B71E /* SoftwareUpdateView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8AFD58A86C1687F0DE31E90D /* SoftwareUpdateView.swift */; };
 		1C66512E9F4DC5B5AEF06C53 /* LaunchAgentManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = F680740EF9F5365BF14C45E8 /* LaunchAgentManager.swift */; };
 		254CA20A4A749B97C5A84EC8 /* ActivityRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0C5235DB6AE3A2CA20C30CDB /* ActivityRow.swift */; };
+		25762EE7AF8C63AED6CB13A1 /* OnlineUpdate in Frameworks */ = {isa = PBXBuildFile; productRef = 9878BF921B19E813106E1F4E /* OnlineUpdate */; };
 		2B863A0C058EF15810E12C1F /* RestoreSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5874F154F37949185331A070 /* RestoreSheet.swift */; };
 		47EBF6D42FE51C6BE50A47CB /* TimelineView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7CB37B2107E0A7F3F3619BC8 /* TimelineView.swift */; };
 		4E0CA80E86593C27E9AFAFB9 /* CodeTimeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13327DE188950797D28C8FB6 /* CodeTimeApp.swift */; };
 		523A75776D848F733774B966 /* DashboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 903B20DD0563F4788DC94BE1 /* DashboardView.swift */; };
 		5F00F68BB57398A6F43F2298 /* SharedModels in Frameworks */ = {isa = PBXBuildFile; productRef = 8CC7F80578DBCA10307E9F41 /* SharedModels */; };
 		6221E94525612F02A349C095 /* Diagnostics in Frameworks */ = {isa = PBXBuildFile; productRef = DCA52E1B24B8B3FFF3892230 /* Diagnostics */; };
+		62E54309AE3DC441A382FE4C /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4317B253B41DA1C510AE9F31 /* main.swift */; };
 		788F168CD87E8EF1EEECF58C /* ICloudSelfTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3730303C8FC66E16FCDA797C /* ICloudSelfTest.swift */; };
 		80BC7B12C1D9E6F2DB5BED93 /* ProjectsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3BFA15193D6B5284A97C7E9 /* ProjectsView.swift */; };
 		9A141E03E60A9D27E83BFA8F /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E382B9BD58BBA805236E863 /* SettingsView.swift */; };
 		9CDD9FC311A288D2B6C13AB3 /* BackupEngine in Frameworks */ = {isa = PBXBuildFile; productRef = 997EFB842A2F8727308AAECF /* BackupEngine */; };
 		C24937FE3B5E35FC7BD491D8 /* LineDiff.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE05E2FCE14E241C58C80575 /* LineDiff.swift */; };
 		C2D978CC07AA0F91D528E445 /* ProjectEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC338252E04354F9D8F7F262 /* ProjectEditorView.swift */; };
+		D22C670BEFC8C2EBFD60A0B5 /* SoftwareUpdate.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9E595B328237CCD533CF3D0 /* SoftwareUpdate.swift */; };
 		D39F141C3F9AEFFF3A226577 /* AgentRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8FCB9BCCA0B5B0D38CE735F3 /* AgentRunner.swift */; };
 		EC6471A932F3F599AE352F7F /* DiffViewerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 201D4855E5D218F44128F44D /* DiffViewerView.swift */; };
 		F0629FB119826273D14BE79F /* ActivityView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49B66F0026ECDDBF0F2216E8 /* ActivityView.swift */; };
 		F84EC725ED6E0322AD219EA2 /* OnboardingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95BFDDD7C50EC99FEC217DE3 /* OnboardingView.swift */; };
 		F99A389333D06478E78B571B /* DesignSystem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 79A0F006315E5B825ED73B4D /* DesignSystem.swift */; };
+		FF6E13772561E9304676BF91 /* OnlineUpdate in Frameworks */ = {isa = PBXBuildFile; productRef = 62A02BFD094ECA8E48C5C45A /* OnlineUpdate */; };
 /* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		112F9A80CA148E3AEFD43DC7 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 07EAFFC7902C98D8DF44CE16 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 70AC87B9ACE36264EB78AB5E;
+			remoteInfo = TemvraUpdater;
+		};
+/* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
 		0C5235DB6AE3A2CA20C30CDB /* ActivityRow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivityRow.swift; sourceTree = "<group>"; };
 		13327DE188950797D28C8FB6 /* CodeTimeApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodeTimeApp.swift; sourceTree = "<group>"; };
 		19349A156B89D836EE0612E1 /* CodeTimeKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = CodeTimeKit; path = Packages/CodeTimeKit; sourceTree = SOURCE_ROOT; };
+		1C1C7A41D40F26DDEB01C74A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		1D3A3BCA9868EDA1876AF421 /* TemvraUpdater.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = TemvraUpdater.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		201D4855E5D218F44128F44D /* DiffViewerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiffViewerView.swift; sourceTree = "<group>"; };
 		3665CE384B07E1BBBAF95847 /* CodeTime-Beta.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "CodeTime-Beta.entitlements"; sourceTree = "<group>"; };
 		3730303C8FC66E16FCDA797C /* ICloudSelfTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ICloudSelfTest.swift; sourceTree = "<group>"; };
 		3E382B9BD58BBA805236E863 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		4317B253B41DA1C510AE9F31 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
 		49B66F0026ECDDBF0F2216E8 /* ActivityView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivityView.swift; sourceTree = "<group>"; };
 		5874F154F37949185331A070 /* RestoreSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RestoreSheet.swift; sourceTree = "<group>"; };
 		6E9258DBA157776C276F84CD /* CodeTime-Debug.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "CodeTime-Debug.entitlements"; sourceTree = "<group>"; };
 		6FBD23232D0DBCFE95E7D4C3 /* CodeTime.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CodeTime.entitlements; sourceTree = "<group>"; };
 		79A0F006315E5B825ED73B4D /* DesignSystem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesignSystem.swift; sourceTree = "<group>"; };
 		7CB37B2107E0A7F3F3619BC8 /* TimelineView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimelineView.swift; sourceTree = "<group>"; };
+		8AFD58A86C1687F0DE31E90D /* SoftwareUpdateView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SoftwareUpdateView.swift; sourceTree = "<group>"; };
 		8FCB9BCCA0B5B0D38CE735F3 /* AgentRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentRunner.swift; sourceTree = "<group>"; };
 		903B20DD0563F4788DC94BE1 /* DashboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DashboardView.swift; sourceTree = "<group>"; };
 		95BFDDD7C50EC99FEC217DE3 /* OnboardingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingView.swift; sourceTree = "<group>"; };
 		AE05E2FCE14E241C58C80575 /* LineDiff.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LineDiff.swift; sourceTree = "<group>"; };
 		B3BFA15193D6B5284A97C7E9 /* ProjectsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectsView.swift; sourceTree = "<group>"; };
+		B9E595B328237CCD533CF3D0 /* SoftwareUpdate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SoftwareUpdate.swift; sourceTree = "<group>"; };
 		BC338252E04354F9D8F7F262 /* ProjectEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectEditorView.swift; sourceTree = "<group>"; };
 		C28631B81A40CCA3A22A3C05 /* Kopia */ = {isa = PBXFileReference; lastKnownFileType = folder; name = Kopia; path = Resources/Kopia; sourceTree = SOURCE_ROOT; };
 		C9B15B024617A29B7B0202E0 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
@@ -59,6 +79,14 @@
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
+		1CBAE4F2C1B7FDC25DAF2661 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				FF6E13772561E9304676BF91 /* OnlineUpdate in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		9542381CE82D5EC71ECF98D0 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
@@ -67,6 +95,7 @@
 				5F00F68BB57398A6F43F2298 /* SharedModels in Frameworks */,
 				9CDD9FC311A288D2B6C13AB3 /* BackupEngine in Frameworks */,
 				6221E94525612F02A349C095 /* Diagnostics in Frameworks */,
+				25762EE7AF8C63AED6CB13A1 /* OnlineUpdate in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -94,6 +123,7 @@
 			isa = PBXGroup;
 			children = (
 				F4B96C0E3D4D3D7E1904730B /* CodeTime */,
+				806810B61591ACD6FCE0E731 /* TemvraUpdater */,
 			);
 			path = Apps;
 			sourceTree = "<group>";
@@ -102,6 +132,7 @@
 			isa = PBXGroup;
 			children = (
 				3E382B9BD58BBA805236E863 /* SettingsView.swift */,
+				8AFD58A86C1687F0DE31E90D /* SoftwareUpdateView.swift */,
 			);
 			path = Settings;
 			sourceTree = "<group>";
@@ -139,6 +170,7 @@
 				79A0F006315E5B825ED73B4D /* DesignSystem.swift */,
 				3730303C8FC66E16FCDA797C /* ICloudSelfTest.swift */,
 				F680740EF9F5365BF14C45E8 /* LaunchAgentManager.swift */,
+				B9E595B328237CCD533CF3D0 /* SoftwareUpdate.swift */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -166,6 +198,15 @@
 				49B66F0026ECDDBF0F2216E8 /* ActivityView.swift */,
 			);
 			path = Activity;
+			sourceTree = "<group>";
+		};
+		806810B61591ACD6FCE0E731 /* TemvraUpdater */ = {
+			isa = PBXGroup;
+			children = (
+				1C1C7A41D40F26DDEB01C74A /* Info.plist */,
+				4317B253B41DA1C510AE9F31 /* main.swift */,
+			);
+			path = TemvraUpdater;
 			sourceTree = "<group>";
 		};
 		96B14F1D0950E875AC4E7E18 /* Restore */ = {
@@ -214,6 +255,7 @@
 			isa = PBXGroup;
 			children = (
 				E4B045AD0BB8A8FA25EAC59D /* Temvra.app */,
+				1D3A3BCA9868EDA1876AF421 /* TemvraUpdater.app */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -234,6 +276,25 @@
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
+		70AC87B9ACE36264EB78AB5E /* TemvraUpdater */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 6FF88E5A1896FA9973AFE843 /* Build configuration list for PBXNativeTarget "TemvraUpdater" */;
+			buildPhases = (
+				FC4A3ED1CC2E1190A803A3FD /* Sources */,
+				1CBAE4F2C1B7FDC25DAF2661 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = TemvraUpdater;
+			packageProductDependencies = (
+				62A02BFD094ECA8E48C5C45A /* OnlineUpdate */,
+			);
+			productName = TemvraUpdater;
+			productReference = 1D3A3BCA9868EDA1876AF421 /* TemvraUpdater.app */;
+			productType = "com.apple.product-type.application";
+		};
 		BB5FBC5027B7B0E2B62C8771 /* Temvra */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 6B5D902FFAF5384DA853B76D /* Build configuration list for PBXNativeTarget "Temvra" */;
@@ -241,11 +302,12 @@
 				845434787A86FD0B1D55E0A6 /* Sources */,
 				156C9A75CC16D0202D5B0ECE /* Resources */,
 				9542381CE82D5EC71ECF98D0 /* Frameworks */,
-				176683229DF7EE7A4D74FB6C /* Bundle Agent and Sign Nested Binaries */,
+				177C6909DE491465CE442E2E /* Bundle Online Updater, Agent, and Sign Nested Binaries */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				A1635291051477BA7E910C51 /* PBXTargetDependency */,
 			);
 			name = Temvra;
 			packageProductDependencies = (
@@ -253,6 +315,7 @@
 				8CC7F80578DBCA10307E9F41 /* SharedModels */,
 				997EFB842A2F8727308AAECF /* BackupEngine */,
 				DCA52E1B24B8B3FFF3892230 /* Diagnostics */,
+				9878BF921B19E813106E1F4E /* OnlineUpdate */,
 			);
 			productName = Temvra;
 			productReference = E4B045AD0BB8A8FA25EAC59D /* Temvra.app */;
@@ -267,6 +330,9 @@
 				BuildIndependentTargetsInParallel = YES;
 				LastUpgradeCheck = 1430;
 				TargetAttributes = {
+					70AC87B9ACE36264EB78AB5E = {
+						ProvisioningStyle = Manual;
+					};
 					BB5FBC5027B7B0E2B62C8771 = {
 						ProvisioningStyle = Manual;
 					};
@@ -290,6 +356,7 @@
 			projectRoot = "";
 			targets = (
 				BB5FBC5027B7B0E2B62C8771 /* Temvra */,
+				70AC87B9ACE36264EB78AB5E /* TemvraUpdater */,
 			);
 		};
 /* End PBXProject section */
@@ -306,7 +373,7 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
-		176683229DF7EE7A4D74FB6C /* Bundle Agent and Sign Nested Binaries */ = {
+		177C6909DE491465CE442E2E /* Bundle Online Updater, Agent, and Sign Nested Binaries */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
@@ -316,14 +383,14 @@
 			);
 			inputPaths = (
 			);
-			name = "Bundle Agent and Sign Nested Binaries";
+			name = "Bundle Online Updater, Agent, and Sign Nested Binaries";
 			outputFileListPaths = (
 			);
 			outputPaths = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -e\nAPP_DIR=\"$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH\"\nmkdir -p \"$APP_DIR/Library/LaunchAgents\"\ncp -f \"$SRCROOT/Resources/LaunchAgents/com.codetime.agent.plist\" \"$APP_DIR/Library/LaunchAgents/com.codetime.agent.plist\"\nchmod +x \"$APP_DIR/Resources/Kopia/kopia\" 2>/dev/null || true\n\nIDENTITY=\"${EXPANDED_CODE_SIGN_IDENTITY:-}\"\nif [ -z \"$IDENTITY\" ]; then IDENTITY=\"-\"; fi\nOPTS=\"\"\nif [ \"$IDENTITY\" != \"-\" ]; then OPTS=\"--options runtime --timestamp\"; fi\nif [ \"$CONFIGURATION\" = \"Release\" ]; then OPTS=\"$OPTS --entitlements $SRCROOT/Resources/Kopia/kopia.entitlements\"; fi\nif [ -f \"$APP_DIR/Resources/Kopia/kopia\" ]; then\n  codesign --force $OPTS --sign \"$IDENTITY\" \"$APP_DIR/Resources/Kopia/kopia\"\nfi\n";
+			shellScript = "set -e\nAPP_DIR=\"$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH\"\nmkdir -p \"$APP_DIR/Library/LaunchAgents\"\ncp -f \"$SRCROOT/Resources/LaunchAgents/com.codetime.agent.plist\" \"$APP_DIR/Library/LaunchAgents/com.codetime.agent.plist\"\nchmod +x \"$APP_DIR/Resources/Kopia/kopia\" 2>/dev/null || true\n\nIDENTITY=\"${EXPANDED_CODE_SIGN_IDENTITY:-}\"\nif [ -z \"$IDENTITY\" ]; then IDENTITY=\"-\"; fi\nOPTS=\"\"\nif [ \"$IDENTITY\" != \"-\" ]; then OPTS=\"--options runtime --timestamp\"; fi\n\nUPDATER_SOURCE=\"$BUILT_PRODUCTS_DIR/TemvraUpdater.app\"\nUPDATER_DEST=\"$APP_DIR/Library/LoginItems/TemvraUpdater.app\"\nif [ -d \"$UPDATER_SOURCE\" ]; then\n  rm -rf \"$UPDATER_DEST\"\n  mkdir -p \"$(dirname \"$UPDATER_DEST\")\"\n  /usr/bin/ditto --norsrc --noextattr \"$UPDATER_SOURCE\" \"$UPDATER_DEST\"\n  codesign --force $OPTS --sign \"$IDENTITY\" \"$UPDATER_DEST\"\nfi\n\nif [ \"$CONFIGURATION\" = \"Release\" ]; then OPTS=\"$OPTS --entitlements $SRCROOT/Resources/Kopia/kopia.entitlements\"; fi\nif [ -f \"$APP_DIR/Resources/Kopia/kopia\" ]; then\n  codesign --force $OPTS --sign \"$IDENTITY\" \"$APP_DIR/Resources/Kopia/kopia\"\nfi\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
@@ -348,11 +415,29 @@
 				80BC7B12C1D9E6F2DB5BED93 /* ProjectsView.swift in Sources */,
 				2B863A0C058EF15810E12C1F /* RestoreSheet.swift in Sources */,
 				9A141E03E60A9D27E83BFA8F /* SettingsView.swift in Sources */,
+				D22C670BEFC8C2EBFD60A0B5 /* SoftwareUpdate.swift in Sources */,
+				1C54C80C11819322E173B71E /* SoftwareUpdateView.swift in Sources */,
 				47EBF6D42FE51C6BE50A47CB /* TimelineView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		FC4A3ED1CC2E1190A803A3FD /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				62E54309AE3DC441A382FE4C /* main.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		A1635291051477BA7E910C51 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 70AC87B9ACE36264EB78AB5E /* TemvraUpdater */;
+			targetProxy = 112F9A80CA148E3AEFD43DC7 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		06886AC37E5FDD39203EA2EE /* Debug */ = {
@@ -366,6 +451,41 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.codetime.app;
 				PRODUCT_NAME = Temvra;
 				SDKROOT = macosx;
+			};
+			name = Debug;
+		};
+		0E514BFA23449C7ADF7C45EC /* BetaICloud */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = "arm64 x86_64";
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
+				COMBINE_HIDPI_IMAGES = YES;
+				CREATE_INFOPLIST_SECTION_IN_BINARY = NO;
+				DEVELOPMENT_TEAM = U8U443D7ZL;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = Apps/TemvraUpdater/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
+				ONLY_ACTIVE_ARCH = NO;
+				PRODUCT_BUNDLE_IDENTIFIER = com.codetime.app.updater;
+				PRODUCT_NAME = TemvraUpdater;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+			};
+			name = BetaICloud;
+		};
+		125DAA7E436287D1B1762389 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				COMBINE_HIDPI_IMAGES = YES;
+				CREATE_INFOPLIST_SECTION_IN_BINARY = NO;
+				INFOPLIST_FILE = Apps/TemvraUpdater/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = com.codetime.app.updater;
+				PRODUCT_NAME = TemvraUpdater;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
 			};
 			name = Debug;
 		};
@@ -452,6 +572,26 @@
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_STRICT_CONCURRENCY = minimal;
 				SWIFT_VERSION = 5.0;
+				TEMVRA_RELEASE_VERSION = "$(MARKETING_VERSION)";
+			};
+			name = Beta;
+		};
+		957ACF68C8772E6CC9898306 /* Beta */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = "arm64 x86_64";
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
+				COMBINE_HIDPI_IMAGES = YES;
+				CREATE_INFOPLIST_SECTION_IN_BINARY = NO;
+				ENABLE_HARDENED_RUNTIME = NO;
+				INFOPLIST_FILE = Apps/TemvraUpdater/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
+				ONLY_ACTIVE_ARCH = NO;
+				PRODUCT_BUNDLE_IDENTIFIER = com.codetime.app.updater;
+				PRODUCT_NAME = TemvraUpdater;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
 			};
 			name = Beta;
 		};
@@ -474,6 +614,26 @@
 				SDKROOT = macosx;
 			};
 			name = Beta;
+		};
+		B35DB93804EECEC122AD79E0 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = "arm64 x86_64";
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
+				COMBINE_HIDPI_IMAGES = YES;
+				CREATE_INFOPLIST_SECTION_IN_BINARY = NO;
+				DEVELOPMENT_TEAM = U8U443D7ZL;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = Apps/TemvraUpdater/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
+				ONLY_ACTIVE_ARCH = NO;
+				PRODUCT_BUNDLE_IDENTIFIER = com.codetime.app.updater;
+				PRODUCT_NAME = TemvraUpdater;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+			};
+			name = Release;
 		};
 		B495E9AB6EFD11F47ADC79D9 /* BetaICloud */ = {
 			isa = XCBuildConfiguration;
@@ -558,6 +718,7 @@
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_STRICT_CONCURRENCY = minimal;
 				SWIFT_VERSION = 5.0;
+				TEMVRA_RELEASE_VERSION = "$(MARKETING_VERSION)";
 			};
 			name = BetaICloud;
 		};
@@ -622,6 +783,7 @@
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_STRICT_CONCURRENCY = minimal;
 				SWIFT_VERSION = 5.0;
+				TEMVRA_RELEASE_VERSION = "$(MARKETING_VERSION)";
 			};
 			name = Release;
 		};
@@ -692,6 +854,7 @@
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_STRICT_CONCURRENCY = minimal;
 				SWIFT_VERSION = 5.0;
+				TEMVRA_RELEASE_VERSION = "$(MARKETING_VERSION)";
 			};
 			name = Debug;
 		};
@@ -705,6 +868,17 @@
 				B495E9AB6EFD11F47ADC79D9 /* BetaICloud */,
 				06886AC37E5FDD39203EA2EE /* Debug */,
 				326E459B03ED721C996F20C1 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Beta;
+		};
+		6FF88E5A1896FA9973AFE843 /* Build configuration list for PBXNativeTarget "TemvraUpdater" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				957ACF68C8772E6CC9898306 /* Beta */,
+				0E514BFA23449C7ADF7C45EC /* BetaICloud */,
+				125DAA7E436287D1B1762389 /* Debug */,
+				B35DB93804EECEC122AD79E0 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Beta;
@@ -730,9 +904,17 @@
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
+		62A02BFD094ECA8E48C5C45A /* OnlineUpdate */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = OnlineUpdate;
+		};
 		8CC7F80578DBCA10307E9F41 /* SharedModels */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = SharedModels;
+		};
+		9878BF921B19E813106E1F4E /* OnlineUpdate */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = OnlineUpdate;
 		};
 		997EFB842A2F8727308AAECF /* BackupEngine */ = {
 			isa = XCSwiftPackageProductDependency;

@@ -110,7 +110,14 @@ if [ -n "$APP" ]; then
   [ -x "$APP/Contents/Resources/Kopia/kopia" ] || fail "app bundle is missing Kopia"
   codesign --verify --strict "$APP/Contents/Resources/Kopia/kopia" \
     || fail "embedded Kopia binary is not signed"
-  note "embedded LaunchAgent and signed Kopia binary present"
+  UPDATER="$APP/Contents/Library/LoginItems/TemvraUpdater.app/Contents/MacOS/TemvraUpdater"
+  [ -x "$UPDATER" ] || fail "app bundle is missing the embedded online updater"
+  codesign --verify --strict "$UPDATER" \
+    || fail "embedded online updater is not signed"
+  UPDATER_ARCHS="$(/usr/bin/lipo -archs "$UPDATER" 2>/dev/null || true)"
+  [[ "$UPDATER_ARCHS" == *arm64* && "$UPDATER_ARCHS" == *x86_64* ]] \
+    || fail "embedded online updater is not universal: $UPDATER_ARCHS"
+  note "embedded LaunchAgent, signed Kopia binary and universal online updater present"
 fi
 
 echo "entitlements: PASS"

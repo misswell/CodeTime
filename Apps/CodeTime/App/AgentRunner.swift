@@ -107,7 +107,32 @@ enum AgentRunner {
             // agent keeps running — the migration then fails safely instead of
             // copying a repository a live writer still owns.
             while true {
-                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+
+                if FileManager.default.fileExists(atPath: paths.updateRequest.path) {
+                    FileHandle.standardError.write(
+                        Data("收到在线更新请求：停止调度并等待进行中的任务退出…\n".utf8)
+                    )
+                    await scheduler.stopAcceptingNewWork()
+                    let decision = await LifecycleCoordinator(service).prepareForExit(timeout: 30)
+                    switch decision {
+                    case .safeToExit:
+                        FileHandle.standardError.write(
+                            Data("在线更新已确认安全退出，Agent 释放生命周期锁。\n".utf8)
+                        )
+                        await scheduler.releaseLeadership()
+                        instanceLock?.release()
+                        lifecycleLock.release()
+                        exit(0)
+                    case .unsafeToExit(let remaining):
+                        FileHandle.standardError.write(
+                            Data("在线更新等待任务退出超时（仍在运行：\(remaining.joined(separator: ","))），继续运行。\n".utf8)
+                        )
+                        await scheduler.start()
+                        continue
+                    }
+                }
+
                 guard DataMigrator.hasPendingRequest(target: paths.root) else { continue }
 
                 FileHandle.standardError.write(

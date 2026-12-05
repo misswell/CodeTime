@@ -2967,18 +2967,19 @@ public actor CodeTimeService {
     /// previous cloud/mirror data is never deleted.
     @discardableResult
     public func configureStorage(_ mode: StorageMode) async throws -> CloudSetupStatus {
-        var settings = try await currentSettings()
         switch mode {
         case .iCloud:
             let status = await CloudSetupService.detect()
             guard status.isReady else {
                 throw CodeTimeError.cloudSetupUnavailable(state: status.state.rawValue, detail: status.detail)
             }
-            // Keep `localMirrorPath`/bookmark: switching back must not require
-            // re-authorization, and the old mirror is never deleted.
-            settings.iCloudEnabled = true
+            _ = try await mutateLatestSettings { settings in
+                // Keep `localMirrorPath`/bookmark: switching back must not require
+                // re-authorization, and the old mirror is never deleted.
+                settings.iCloudEnabled = true
+            }
         case .localMirror(let path):
-            settings.iCloudEnabled = false
+            var bookmark: Data?
             if let path, !path.isEmpty {
                 let url = URL(fileURLWithPath: path, isDirectory: true)
                 do {
@@ -2989,14 +2990,16 @@ public actor CodeTimeService {
                 guard FileManager.default.isWritableFile(atPath: url.path) else {
                     throw CodeTimeError.securityScopeUnavailable(path)
                 }
-                if settings.localMirrorPath != path {
+                bookmark = try? SecurityScopedBookmarks.makeBookmark(for: url)
+            }
+            _ = try await mutateLatestSettings { settings in
+                settings.iCloudEnabled = false
+                if let path, !path.isEmpty, settings.localMirrorPath != path {
                     settings.localMirrorPath = path
-                    settings.localMirrorBookmark = try? SecurityScopedBookmarks.makeBookmark(for: url)
+                    settings.localMirrorBookmark = bookmark
                 }
             }
         }
-        settings.configRevision += 1
-        try await saveSettings(settings)
         let status = await CloudSetupService.detect()
         await logger.info("存储位置已切换为 \(mode == .iCloud ? "iCloud" : "本地镜像")")
         return status
@@ -3005,10 +3008,30 @@ public actor CodeTimeService {
     /// Disables iCloud mirroring but keeps every existing object, manifest and
     /// the configured local mirror path.
     public func disableICloudBackup() async throws {
-        var settings = try await currentSettings()
-        settings.iCloudEnabled = false
-        settings.configRevision += 1
-        try await saveSettings(settings)
+        _ = try await mutateLatestSettings { settings in
+            settings.iCloudEnabled = false
+        }
+    }
+
+    /// Re-reads the latest row for each compare-and-set attempt. This preserves
+    /// background-agent fields while making a user storage choice win without
+    /// exposing an artificial revision conflict. The database still assigns the
+    /// next revision; callers must never pre-increment it.
+    private func mutateLatestSettings(
+        _ mutate: (inout AppSettings) throws -> Void
+    ) async throws -> AppSettings {
+        var lastConflict: Error?
+        for _ in 0..<5 {
+            var settings = try await currentSettings()
+            try mutate(&settings)
+            do {
+                return try await saveSettings(settings)
+            } catch let error as PersistenceError {
+                guard case .conflict = error else { throw error }
+                lastConflict = error
+            }
+        }
+        throw lastConflict ?? CodeTimeError.repositoryUnavailable("保存设置冲突重试次数已用尽")
     }
 
     // MARK: - Cloud internals

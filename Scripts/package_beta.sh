@@ -142,6 +142,7 @@ xcodebuild \
   -scheme Temvra \
   -configuration "$CONFIGURATION" \
   CODETIME_SOURCE_COMMIT="$(git rev-parse HEAD)" \
+  TEMVRA_RELEASE_VERSION="$VERSION-$PRERELEASE_ID" \
   -derivedDataPath .build/Beta \
   ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
   "${SIGN_OVERRIDE[@]:+${SIGN_OVERRIDE[@]}}" \
@@ -149,6 +150,13 @@ xcodebuild \
 
 APP=".build/Beta/Build/Products/$CONFIGURATION/Temvra.app"
 [ -d "$APP" ] || { echo "missing built app: $APP" >&2; exit 1; }
+UPDATER="$APP/Contents/Library/LoginItems/TemvraUpdater.app/Contents/MacOS/TemvraUpdater"
+[ -x "$UPDATER" ] || { echo "missing embedded online updater: $UPDATER" >&2; exit 1; }
+codesign --verify --strict "$UPDATER" \
+  || { echo "embedded online updater signature is invalid" >&2; exit 1; }
+UPDATER_ARCHS="$(/usr/bin/lipo -archs "$UPDATER" 2>/dev/null || true)"
+[[ "$UPDATER_ARCHS" == *arm64* && "$UPDATER_ARCHS" == *x86_64* ]] \
+  || { echo "embedded online updater is not universal: $UPDATER_ARCHS" >&2; exit 1; }
 PLIST_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
 [ "$PLIST_VERSION" = "$VERSION" ] || {
   echo "版本不一致：project.yml=$VERSION Info.plist=$PLIST_VERSION" >&2
@@ -266,10 +274,13 @@ if [ -n "$DEVID" ]; then
   fi
 fi
 
+(cd "$DIST" && shasum -a 256 "$NAME.dmg" > "$NAME.dmg.sha256")
+
 echo
 echo "artifact: $DIST/$NAME.zip"
 echo "artifact: $DIST/$NAME.dmg"
 echo "sha256:   $(cat "$DIST/$NAME.zip.sha256")"
+echo "sha256:   $(cat "$DIST/$NAME.dmg.sha256")"
 echo "tag:      $TAG"
 echo "verify:"
 unzip -l "$DIST/$NAME.zip" | sed -n '1,12p'

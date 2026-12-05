@@ -29,6 +29,7 @@ Temvra 默认使用**云端优先引擎（Cloud Format v3）**：
 | 有界下载缓存与 iCloud 本地副本驱逐 | 已实现并通过签名包单 Mac 往返 | CT-156、CT-321…CT-326；真实 iCloud 驱逐后由 Provider 重新下载并通过 SHA-256 校验 |
 | Kopia 仓库、定时/手动快照、排除规则、保留策略（兼容模式） | 已实现 | 原有回归测试 |
 | SwiftUI 主界面、项目设置、时间机器、恢复、设置、菜单栏 | 已实现并编译通过 | 构建验证；未逐屏人工验收 |
+| 手动在线更新 | 已实现 | GitHub Release digest、Developer ID、公证、原子替换及启动失败回滚测试 |
 | LaunchAgent 后台代理、唤醒补跑、文件锁选主 | 已实现 | `--agent --once` 冒烟通过 |
 | Beta 6 单 Mac + iCloud Drive | Developer ID 签名候选通过 | 真实 Provider 上传确认、驱逐、重下载、独立目录恢复、SHA-256 与 GC 证据 |
 | 多设备历史发现 | 单机命名空间模拟通过 | 双 Mac 实测独立记录 |
@@ -46,6 +47,7 @@ Temvra 默认使用**云端优先引擎（Cloud Format v3）**：
 - **iCloud 灾难恢复**：v3 数据块按 HMAC 内容寻址。Commit 在加密清单及其所有引用确认上传后发布。换机后使用恢复密钥校验和恢复历史项目。
 - **存储治理**：v3 提供版本保留策略、两阶段云端清理、引用检查与 30 天宽限期，至少保留两代。
 - **可诊断**：任务日志、完整性校验、恢复校验等级（本地校验 / 异机验证）。
+- **在线更新**：应用内手动检查 GitHub Release，用户确认后下载并验证签名与公证，原子替换并在新版本启动失败时恢复旧版本。
 
 ## 环境要求
 
@@ -77,7 +79,9 @@ Kopia 二进制（97 MB）不进入 Git 历史；`build.sh` / CI 会在缺失时
 ./Scripts/package_beta.sh
 ```
 
-本地脚本生成 ZIP、SHA-256 文件和 DMG，默认开发预览使用本地镜像。Beta 6 发布候选由 GitHub Actions 构建，需要带 iCloud entitlement 的 Developer ID 签名包、同一提交的性能报告及候选 ZIP 的真实单 Mac 往返证据。当 `URLResourceValues` 在协调写入后持续返回瞬态 `4355` 时，上传确认只会在同一 iCloud Documents scope、精确文件 URL、Provider 已上传且无上传错误的稳定 `NSMetadataQuery` 结果上放行；其余状态继续失败关闭。 [发布检查清单](Docs/Engineering/RELEASE_CHECKLIST.md)
+本地脚本生成 ZIP、DMG 及两份 SHA-256 文件，默认开发预览使用本地镜像。发布候选由 GitHub Actions 构建，需要带 iCloud entitlement 的 Developer ID 签名包、同一提交的性能报告及候选 ZIP 的真实单 Mac 往返证据。当 `URLResourceValues` 在协调写入后持续返回瞬态 `4355` 时，上传确认只会在同一 iCloud Documents scope、精确文件 URL、Provider 已上传且无上传错误的稳定 `NSMetadataQuery` 结果上放行；其余状态继续失败关闭。 [发布检查清单](Docs/Engineering/RELEASE_CHECKLIST.md)
+
+首个包含在线更新功能的版本仍需手动安装。后续版本可在应用菜单或“设置 → 通用 → 在线更新”手动检查；Temvra 不会后台自动检查或静默安装。实现与安全边界见 [在线更新](Docs/Engineering/ONLINE_UPDATES.md)。
 
 首次启动会生成恢复密钥并写入 macOS Keychain。**请立即离线保存恢复密钥**；它用于换机后解密 v3 历史。旧版恢复也用它解密 Kopia 仓库密码。
 
@@ -119,7 +123,8 @@ SQLite 用于本地索引与任务状态。新备份使用 [Cloud Format v3](Doc
 ```
 CodeTime/
 ├── Apps/CodeTime/                 SwiftUI 应用 + 菜单栏 + agent 模式
-├── Packages/CodeTimeKit/          Swift Package（8 个模块）
+├── Apps/TemvraUpdater/            非 Sandbox 在线更新安装器
+├── Packages/CodeTimeKit/          Swift Package（9 个模块）
 │   ├── Sources/SharedModels       模型、协议、错误、格式化
 │   ├── Sources/Persistence        SQLite WAL + 版本迁移
 │   ├── Sources/Security           Keychain、AES-256-GCM、HKDF、恢复密钥
@@ -127,6 +132,7 @@ CodeTime/
 │   ├── Sources/CloudMirrorStore   不可变对象、加密清单、恢复、清理
 │   ├── Sources/GitIntegration     只读 Git 采集
 │   ├── Sources/Diagnostics        文件日志与诊断
+│   ├── Sources/OnlineUpdate       版本、Release、包校验与原子安装
 │   └── Sources/CodeTimeCore       服务、调度、备份/恢复/云编排
 ├── Resources/Kopia/               内置 Kopia 0.23.1 universal + 许可证
 ├── Resources/LaunchAgents/        com.codetime.agent.plist

@@ -32,4 +32,5 @@ enum LaunchAgentManager {
         @unknown default: return .unknown
         }
     }
+
 }

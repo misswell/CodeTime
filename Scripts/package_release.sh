@@ -118,6 +118,7 @@ xcodebuild \
   -derivedDataPath .build/DerivedData \
   -archivePath .build/Temvra.xcarchive \
   -allowProvisioningUpdates \
+  TEMVRA_RELEASE_VERSION="$VERSION" \
   DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" \
   CODE_SIGN_STYLE=Manual \
   CODE_SIGN_IDENTITY="Developer ID Application" \
@@ -151,6 +152,7 @@ hdiutil verify -quiet "$DMG"
 submit_notarization "$DMG"
 xcrun stapler staple "$DMG"
 xcrun stapler validate "$DMG"
+(cd "$DIST" && shasum -a 256 "$NAME.dmg" > "$NAME.dmg.sha256")
 
 "$ROOT/Scripts/verify_release.sh" "$ZIP"
 
@@ -158,5 +160,6 @@ echo
 echo "artifact: $ZIP"
 echo "artifact: $DMG"
 echo "sha256:   $(cat "$ZIP.sha256")"
+echo "sha256:   $(cat "$DMG.sha256")"
 echo "tag:      $TAG"
 unzip -l "$ZIP" | head -12

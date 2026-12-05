@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 import SharedModels
 import CodeTimeCore
+import OnlineUpdate
 
 @main
 enum CodeTimeLauncher {
@@ -56,9 +57,18 @@ struct CodeTimeApp: App {
 
 struct CodeTimeCommands: Commands {
     @ObservedObject var model: AppModel
+    @ObservedObject private var updater = SoftwareUpdate.shared
     @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
+        CommandGroup(after: .appInfo) {
+            Button("检查更新…") {
+                openWindow(id: "main")
+                NSApp.activate(ignoringOtherApps: true)
+                updater.check()
+            }
+            .disabled(updater.isBusy)
+        }
         CommandGroup(after: .newItem) {
             Button("立即备份当前项目") {
                 guard let id = model.selectedProjectID else { return }
@@ -88,6 +98,7 @@ extension AppPhase {
 
 struct RootView: View {
     @EnvironmentObject var model: AppModel
+    @ObservedObject private var softwareUpdate = SoftwareUpdate.shared
 
     var body: some View {
         ZStack {
@@ -166,6 +177,13 @@ struct RootView: View {
         .sheet(isPresented: $model.showCloudRecovery) {
             CloudRecoverySheet()
                 .environmentObject(model)
+        }
+        .sheet(isPresented: $softwareUpdate.showUpdate) {
+            SoftwareUpdateView(updater: softwareUpdate)
+                .environmentObject(model)
+        }
+        .task {
+            softwareUpdate.consumePreviousFailureIfNeeded()
         }
     }
 }
@@ -324,6 +342,13 @@ struct MenuBarView: View {
                 Task { await model.backupAll() }
             }
             .disabled(model.projects.isEmpty)
+            Divider()
+            Button("检查更新…") {
+                openWindow(id: "main")
+                NSApp.activate(ignoringOtherApps: true)
+                SoftwareUpdate.shared.check()
+            }
+            .disabled(SoftwareUpdate.shared.isBusy)
             Divider()
             if model.schedulerActive {
                 Button("暂停自动备份") {
