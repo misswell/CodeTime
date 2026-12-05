@@ -30,11 +30,12 @@ final class SchemaMigrationTests: XCTestCase {
         XCTAssertEqual(settings.configRevision, 1)
         await store.close()
 
-        XCTAssertEqual(try userVersion(at: url), 5)
+        XCTAssertEqual(try userVersion(at: url), 6)
         let tables = try tableNames(at: url)
         for table in [
             "cloud_restore_jobs", "gc_journals", "maintenance_state",
             "object_hash_cache", "cloud_object_index", "migration_jobs",
+            "v3_pending_snapshot_publish",
         ] {
             XCTAssertTrue(tables.contains(table), "缺少 v2 表 \(table)")
         }
@@ -57,7 +58,7 @@ final class SchemaMigrationTests: XCTestCase {
         XCTAssertEqual(loaded?.lifecycle, .active)
         XCTAssertEqual(loaded?.configRevision, 0)
         await reopened.close()
-        XCTAssertEqual(try userVersion(at: url), 5)
+        XCTAssertEqual(try userVersion(at: url), 6)
     }
 
     // MIG-002: a crash after some ALTER TABLE statements leaves user_version at 1;
@@ -75,7 +76,7 @@ final class SchemaMigrationTests: XCTestCase {
         XCTAssertEqual(loaded?.lifecycle, .active)
         await store.close()
 
-        XCTAssertEqual(try userVersion(at: url), 5)
+        XCTAssertEqual(try userVersion(at: url), 6)
         let columns = try columnNames(at: url, table: "jobs")
         XCTAssertTrue(columns.contains("owner_pid"))
         XCTAssertTrue(columns.contains("next_retry_at"))

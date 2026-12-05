@@ -335,6 +335,44 @@ final class CloudFirstBackupEngineTests: XCTestCase {
         XCTAssertEqual(index.snapshots.first?.uploadState, .uploaded)
     }
 
+    func testCT329_BackupReportsDeterminateFileProgress() async throws {
+        final class PhaseRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var stored: [BackupPhaseSample] = []
+
+            func append(_ sample: BackupPhaseSample) {
+                lock.lock()
+                stored.append(sample)
+                lock.unlock()
+            }
+
+            var samples: [BackupPhaseSample] {
+                lock.lock()
+                defer { lock.unlock() }
+                return stored
+            }
+        }
+
+        let recorder = PhaseRecorder()
+        let options = BackupRunOptions(
+            chunker: ChunkerConfig(minSize: 1024, avgSize: 4096, maxSize: 16 * 1024),
+            uploadConcurrency: 2,
+            phaseObserver: { recorder.append($0) }
+        )
+        let engine = makeEngine(sink: FakeSink(), index: FakeIndex(), options: options)
+        let report = try await engine.run(projectID: projectID, root: root, matcher: matcher())
+        let samples = recorder.samples
+
+        XCTAssertEqual(samples.first?.phase.rawValue, BackupPhaseSample.Phase.scan.rawValue)
+        XCTAssertEqual(samples.last?.phase.rawValue, BackupPhaseSample.Phase.localIndex.rawValue)
+        let upload = samples.filter {
+            $0.phase.rawValue == BackupPhaseSample.Phase.upload.rawValue
+        }
+        XCTAssertGreaterThan(upload.count, 1)
+        XCTAssertEqual(upload.map(\.filesScanned).max(), report.filesScanned)
+        XCTAssertEqual(upload.map(\.filesCompleted).max(), report.filesScanned)
+    }
+
     func testCT154_SecondRunReusesEverythingWhenNothingChanged() async throws {
         let sink = FakeSink()
         let index = FakeIndex()

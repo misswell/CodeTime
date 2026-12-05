@@ -192,28 +192,36 @@ struct MainWindowView: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
-        NavigationSplitView {
-            SidebarView()
-                .navigationSplitViewColumnWidth(min: 220, ideal: 238, max: 280)
-        } detail: {
-            Group {
-                switch model.selectedSection {
-                case .dashboard:
-                    DashboardView()
-                case .projects:
-                    ProjectsView()
-                case .timeline:
-                    TimelineView()
-                case .restores:
-                    RestoreHistoryView()
-                case .activity:
-                    ActivityView()
-                case .settings:
-                    SettingsView()
-                }
+        VStack(spacing: 0) {
+            if model.hasBackgroundCloudPublish {
+                FirstBackupBackgroundBanner()
+                    .environmentObject(model)
+                Divider()
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(nsColor: .windowBackgroundColor).opacity(0.35))
+
+            NavigationSplitView {
+                SidebarView()
+                    .navigationSplitViewColumnWidth(min: 220, ideal: 238, max: 280)
+            } detail: {
+                Group {
+                    switch model.selectedSection {
+                    case .dashboard:
+                        DashboardView()
+                    case .projects:
+                        ProjectsView()
+                    case .timeline:
+                        TimelineView()
+                    case .restores:
+                        RestoreHistoryView()
+                    case .activity:
+                        ActivityView()
+                    case .settings:
+                        SettingsView()
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(nsColor: .windowBackgroundColor).opacity(0.35))
+            }
         }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {

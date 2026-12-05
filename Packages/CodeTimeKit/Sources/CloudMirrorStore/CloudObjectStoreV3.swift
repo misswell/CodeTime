@@ -277,6 +277,25 @@ public struct CloudObjectStoreV3: Sendable {
         try existsStrict(layout.objectURL(objectID))
     }
 
+    /// Places bytes into the Provider's upload queue without waiting for
+    /// confirmation. This is the asynchronous half of `putObject`; callers must
+    /// keep their encrypted spool copy until `objectState` says uploaded.
+    @discardableResult
+    public func submitObject(_ payload: Data, objectID: String) async throws -> Bool {
+        let destination = layout.objectURL(objectID)
+        if try existsStrict(destination) {
+            switch await cloudAccess.uploadDisposition(destination) {
+            case .uploaded, .uploading:
+                return false
+            case .missing, .failed, .localDurable, .metadataUnavailable:
+                break
+            }
+        }
+        try await cloudAccess.ensureDirectory(destination.deletingLastPathComponent())
+        try await cloudAccess.writeAtomically(payload, to: destination)
+        return true
+    }
+
     /// Uploads one object and waits for confirmation. Returns true when the object
     /// was actually written (false when it already existed).
     @discardableResult
@@ -564,9 +583,28 @@ public struct CloudObjectStoreV3: Sendable {
     public func hasPack(_ packID: String) async throws -> Bool {
         try existsStrict(layout.packURL(packID))
     }
+
+    /// Asynchronous pack equivalent of `submitObject`.
+    @discardableResult
+    public func submitPack(_ payload: Data, packID: String) async throws -> Bool {
+        let destination = layout.packURL(packID)
+        if try existsStrict(destination) {
+            switch await cloudAccess.uploadDisposition(destination) {
+            case .uploaded, .uploading:
+                return false
+            case .missing, .failed, .localDurable, .metadataUnavailable:
+                break
+            }
+        }
+        try await cloudAccess.ensureDirectory(destination.deletingLastPathComponent())
+        try await cloudAccess.writeAtomically(payload, to: destination)
+        return true
+    }
 }
 
 extension CloudObjectStoreV3: CloudObjectSink {}
+
+extension CloudObjectStoreV3: CloudObjectSubmitting {}
 
 extension CloudObjectStoreV3: CloudObjectSource {}
 

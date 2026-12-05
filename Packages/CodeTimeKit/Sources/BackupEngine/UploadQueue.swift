@@ -44,6 +44,9 @@ public struct UploadQueueConfiguration: Sendable, Equatable {
     /// cache of verified bytes, never a substitute for remote existence.
     /// Reuse additionally requires a matching provider or filesystem revision.
     public var reuseVerificationTTL: TimeInterval
+    /// Opt-in only for a real iCloud queue. Local mirrors and existing synchronous
+    /// callers keep the historical "return after confirmation" behavior.
+    public var deferCloudPublish: Bool
 
     public init(
         spoolRoot: URL,
@@ -55,7 +58,8 @@ public struct UploadQueueConfiguration: Sendable, Equatable {
         retryMaxDelay: TimeInterval = 300,
         retryJitterFraction: Double = 0.2,
         lockStripeCount: Int = 1024,
-        reuseVerificationTTL: TimeInterval = 24 * 60 * 60
+        reuseVerificationTTL: TimeInterval = 24 * 60 * 60,
+        deferCloudPublish: Bool = false
     ) {
         self.spoolRoot = spoolRoot
         self.softLimitBytes = max(0, softLimitBytes)
@@ -67,6 +71,7 @@ public struct UploadQueueConfiguration: Sendable, Equatable {
         self.retryJitterFraction = min(1, max(0, retryJitterFraction))
         self.lockStripeCount = min(65_536, max(1, lockStripeCount))
         self.reuseVerificationTTL = max(0, reuseVerificationTTL)
+        self.deferCloudPublish = deferCloudPublish
     }
 }
 
@@ -104,6 +109,7 @@ public struct SpoolStatus: Sendable, Equatable {
 
 public struct UploadDrainReport: Sendable, Equatable {
     public var attempted: Int
+    public var submitted: Int
     public var uploaded: Int
     public var alreadyPresent: Int
     public var failed: Int
@@ -117,6 +123,7 @@ public struct UploadDrainReport: Sendable, Equatable {
 
     public init(
         attempted: Int = 0,
+        submitted: Int = 0,
         uploaded: Int = 0,
         alreadyPresent: Int = 0,
         failed: Int = 0,
@@ -128,6 +135,7 @@ public struct UploadDrainReport: Sendable, Equatable {
         stoppedReason: String? = nil
     ) {
         self.attempted = attempted
+        self.submitted = submitted
         self.uploaded = uploaded
         self.alreadyPresent = alreadyPresent
         self.failed = failed
@@ -155,7 +163,7 @@ public struct UploadDrainReport: Sendable, Equatable {
 ///
 /// It is also a `CloudObjectSink`: wrapping the real store means the backup engine
 /// gets all of this without knowing about the queue.
-public actor UploadQueue: CloudObjectSink {
+public actor UploadQueue: CloudObjectSink, DeferredCloudPublishSink {
     public static let objectKind = "object"
     public static let packKind = "pack"
 
@@ -233,6 +241,84 @@ public actor UploadQueue: CloudObjectSink {
 
     public var spoolRoot: URL { configuration.spoolRoot }
     public var softLimitBytes: Int64 { configuration.softLimitBytes }
+
+    // MARK: - Deferred publication
+
+    public func cloudPublishStagingDirectory(snapshotID: String) async throws -> URL {
+        let root = configuration.spoolRoot.deletingLastPathComponent()
+            .appendingPathComponent("publish-staging", isDirectory: true)
+        try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+        return root.appendingPathComponent(snapshotID, isDirectory: true)
+    }
+
+    public func isDeferredCloudPublishEnabled() async -> Bool {
+        configuration.deferCloudPublish
+    }
+
+    /// Captures the exact encrypted bytes in the durable upload journal without
+    /// waiting for the iCloud Provider. The local build can finish while an
+    /// independent publisher drains this queue and publishes a Commit later.
+    public func stageObjectForPublish(
+        _ objectID: String,
+        payload: Data,
+        storedSize: Int
+    ) async throws -> StoredObjectLocation {
+        let taskID = Self.taskID(kind: Self.objectKind, id: objectID)
+        if let task = try await index.uploadTask(taskID) {
+            return StoredObjectLocation(
+                storedSize: task.fileSize > 0 ? Int(task.fileSize) : storedSize
+            )
+        }
+
+        let lease = try await acquireUploadLease(
+            kind: Self.objectKind, id: objectID, timeout: configuration.leaseTimeout
+        )
+        defer { lease.release() }
+        if let task = try await index.uploadTask(taskID) {
+            return StoredObjectLocation(
+                storedSize: task.fileSize > 0 ? Int(task.fileSize) : storedSize
+            )
+        }
+        try await stage(
+            taskID: taskID,
+            kind: Self.objectKind,
+            id: objectID,
+            payload: payload
+        )
+        return StoredObjectLocation(storedSize: payload.count)
+    }
+
+    @discardableResult
+    public func stagePackForPublish(_ payload: Data, packID: String) async throws -> Bool {
+        let taskID = Self.taskID(kind: Self.packKind, id: packID)
+        if try await index.uploadTask(taskID) != nil {
+            return false
+        }
+
+        do {
+            _ = try ObjectPackValidator.validate(payload: payload, packID: packID)
+        } catch {
+            throw UploadQueueError.spoolReadFailed("Pack 结构校验失败：\(packID) \(error)")
+        }
+        if let validate, !validate(payload, packID, true) {
+            throw UploadQueueError.spoolReadFailed("Pack 内容校验失败：\(packID)")
+        }
+
+        let lease = try await acquireUploadLease(
+            kind: Self.packKind, id: packID, timeout: configuration.leaseTimeout
+        )
+        defer { lease.release() }
+        if try await index.uploadTask(taskID) != nil {
+            return false
+        }
+        try await stage(
+            taskID: taskID,
+            kind: Self.packKind,
+            id: packID,
+            payload: payload
+        )
+        return true
+    }
 
     // MARK: - CloudObjectSink
 
@@ -632,6 +718,13 @@ public actor UploadQueue: CloudObjectSink {
     public func resumePending(
         isCancelled: @escaping @Sendable () -> Bool = { false }
     ) async -> UploadDrainReport {
+        if configuration.deferCloudPublish,
+           let submitting = base as? any CloudObjectSubmitting {
+            return await resumePendingWithoutWaitingForProvider(
+                submitting,
+                isCancelled: isCancelled
+            )
+        }
         var report = UploadDrainReport()
         let pageSize = 10_000
         do {
@@ -704,6 +797,7 @@ public actor UploadQueue: CloudObjectSink {
 
                     let batch = await drainBatch(queue, isCancelled: isCancelled)
                     report.attempted += batch.report.attempted
+                    report.submitted += batch.report.submitted
                     report.uploaded += batch.report.uploaded
                     report.bytesUploaded += batch.report.bytesUploaded
                     report.alreadyPresent += batch.report.alreadyPresent
@@ -718,6 +812,191 @@ public actor UploadQueue: CloudObjectSink {
             report.errors.append("\(error)")
         }
         return report
+    }
+
+    /// Provider-backed queues submit every staged item first and inspect upload
+    /// status independently. A slow or ambiguous first file therefore cannot
+    /// prevent the remaining encrypted queue from reaching iCloud.
+    private func resumePendingWithoutWaitingForProvider(
+        _ submitting: any CloudObjectSubmitting,
+        isCancelled: @escaping @Sendable () -> Bool
+    ) async -> UploadDrainReport {
+        var report = UploadDrainReport()
+        do {
+            for state in [UploadTaskState.uploadedPendingCleanup, .uploaded, .completed] {
+                var cursor: UploadTaskCursor?
+                while true {
+                    let page = try await index.pendingUploads(
+                        after: cursor,
+                        state: state,
+                        limit: 10_000
+                    )
+                    guard !page.isEmpty else { break }
+                    for task in page {
+                        let url = URL(fileURLWithPath: task.localPath)
+                        if fileManager.fileExists(atPath: url.path) {
+                            do { try fileManager.removeItem(at: url) }
+                            catch { continue }
+                        }
+                        try? await index.removeUpload(task.taskID)
+                    }
+                    cursor = UploadTaskCursor(page[page.count - 1])
+                }
+            }
+
+            for state in [UploadTaskState.pending, .failed, .uploading] {
+                var cursor: UploadTaskCursor?
+                while !isCancelled() {
+                    let page = try await index.pendingUploads(
+                        after: cursor,
+                        state: state,
+                        limit: 10_000
+                    )
+                    guard !page.isEmpty else { break }
+                    cursor = UploadTaskCursor(page[page.count - 1])
+
+                    for task in page {
+                        if isCancelled() { break }
+                        if let next = task.nextAttemptAt, next > Date() {
+                            report.deferred += 1
+                            continue
+                        }
+                        do {
+                            let outcome = try await submitOrObserve(
+                                task,
+                                submitting: submitting
+                            )
+                            report.attempted += 1
+                            switch outcome {
+                            case .alreadyPresent:
+                                report.alreadyPresent += 1
+                            case .submitted:
+                                report.submitted += 1
+                            case .waiting:
+                                report.deferred += 1
+                                report.skippedBusy += 1
+                            }
+                        } catch UploadQueueError.leaseUnavailable {
+                            report.skippedBusy += 1
+                        } catch UploadQueueError.spoolReadFailed {
+                            await markFailure(
+                                taskID: task.taskID,
+                                retryCount: task.retryCount,
+                                error: UploadQueueError.spoolReadFailed("待上传数据不可用")
+                            )
+                            report.failed += 1
+                            report.errors.append("待上传数据不可用：\(task.taskID)")
+                        } catch {
+                            await markFailure(
+                                taskID: task.taskID,
+                                retryCount: task.retryCount,
+                                error: error
+                            )
+                            report.failed += 1
+                            report.errors.append("\(error)")
+                        }
+                    }
+                }
+            }
+        } catch {
+            report.failed += 1
+            report.errors.append("\(error)")
+        }
+        if report.failed > 0 {
+            report.stoppedReason = "部分加密对象未能进入 Provider 队列，原始 spool 已保留"
+        } else if report.deferred > 0 {
+            report.stoppedReason = "Provider 仍在后台处理，本地 spool 会在后续检查中继续确认"
+        }
+        return report
+    }
+
+    private enum NonBlockingSubmitOutcome {
+        case alreadyPresent
+        case submitted
+        case waiting
+    }
+
+    private func submitOrObserve(
+        _ task: PendingUploadV3,
+        submitting: any CloudObjectSubmitting
+    ) async throws -> NonBlockingSubmitOutcome {
+        let kind = task.remotePath
+        let lease = try await acquireUploadLease(
+            kind: kind,
+            id: task.objectID,
+            timeout: 0.5
+        )
+        defer { lease.release() }
+
+        let localSize = Int(clamping: task.fileSize)
+        let state = try await remoteState(
+            kind: kind,
+            id: task.objectID,
+            localSize: localSize
+        )
+        switch state {
+        case .uploaded, .verified, .packed:
+            try await finish(
+                taskID: task.taskID,
+                kind: kind,
+                id: task.objectID
+            )
+            return .alreadyPresent
+        case .uploading:
+            try await deferTask(task, delay: configuration.retryBaseDelay)
+            return .waiting
+        case .absent, .staged, .localDurable, .failed, .inaccessible:
+            break
+        }
+
+        let url = URL(fileURLWithPath: task.localPath)
+        guard let payload = try? Data(contentsOf: url) else {
+            throw UploadQueueError.spoolReadFailed("待上传文件缺失：\(task.localPath)")
+        }
+        if let validate,
+           !validate(payload, task.objectID, kind == Self.packKind) {
+            throw UploadQueueError.spoolReadFailed("待上传数据校验失败：\(task.objectID)")
+        }
+
+        try await index.updateUploadState(
+            task.taskID,
+            state: .uploading,
+            bumpRetry: false
+        )
+        switch kind {
+        case Self.objectKind:
+            _ = try await submitting.submitObject(
+                payload,
+                objectID: task.objectID
+            )
+        case Self.packKind:
+            _ = try await submitting.submitPack(
+                payload,
+                packID: task.objectID
+            )
+        default:
+            throw UploadQueueError.invalidTask(task.taskID)
+        }
+        try await deferTask(task, delay: configuration.retryBaseDelay)
+        return .submitted
+    }
+
+    private func deferTask(_ task: PendingUploadV3, delay: TimeInterval) async throws {
+        let next = Date().addingTimeInterval(max(0, delay))
+        if let backoff = index as? UploadBackoffIndexing {
+            try await backoff.updateUploadBackoff(
+                task.taskID,
+                state: .uploading,
+                bumpRetry: false,
+                nextAttemptAt: next
+            )
+        } else {
+            try await index.updateUploadState(
+                task.taskID,
+                state: .uploading,
+                bumpRetry: false
+            )
+        }
     }
 
     private func drainBatch(

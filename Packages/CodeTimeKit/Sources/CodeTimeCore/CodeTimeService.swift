@@ -36,12 +36,17 @@ public struct BootstrapReport: Sendable {
     }
 }
 
-public struct BackupOutcome: Sendable {    public var snapshot: Snapshot
+public struct BackupOutcome: Sendable {
+    public var snapshot: Snapshot
     public var cloudError: String?
 
     public init(snapshot: Snapshot, cloudError: String? = nil) {
         self.snapshot = snapshot
         self.cloudError = cloudError
+    }
+
+    public var cloudPublishPending: Bool {
+        cloudError == nil && snapshot.cloudState == .pending
     }
 }
 
@@ -75,6 +80,7 @@ public struct MigrationCapacityEstimate: Sendable, Equatable {
 public struct V3StorageStatus: Sendable, Equatable {
     public var pendingTasks: Int
     public var pendingBytes: Int64
+    public var pendingSnapshotPublishes: Int
     public var spoolFileBytes: Int64
     public var spoolSoftLimitBytes: Int64
     public var oldestPendingAt: Date?
@@ -87,6 +93,7 @@ public struct V3StorageStatus: Sendable, Equatable {
     public init(
         pendingTasks: Int = 0,
         pendingBytes: Int64 = 0,
+        pendingSnapshotPublishes: Int = 0,
         spoolFileBytes: Int64 = 0,
         spoolSoftLimitBytes: Int64 = 0,
         oldestPendingAt: Date? = nil,
@@ -98,6 +105,7 @@ public struct V3StorageStatus: Sendable, Equatable {
     ) {
         self.pendingTasks = pendingTasks
         self.pendingBytes = pendingBytes
+        self.pendingSnapshotPublishes = pendingSnapshotPublishes
         self.spoolFileBytes = spoolFileBytes
         self.spoolSoftLimitBytes = spoolSoftLimitBytes
         self.oldestPendingAt = oldestPendingAt
@@ -214,6 +222,9 @@ public actor CodeTimeService {
     private var v3RuntimeFingerprint: RuntimeConfigurationFingerprint?
     private var v3IndexRecovery: Task<Bool, Never>?
     private var v3IndexRetryTimer: Task<Void, Never>?
+    private var v3PublishTask: Task<CloudSnapshotPublishReport?, Never>?
+    private var v3PublishTaskID: UUID?
+    private var v3PublishRescheduleRequested = false
     /// One lease table for every store that reads/writes the same iCloud
     /// namespace. Separate instances cannot see each other's readers/writers.
     private let v3LeaseManager = LocalCopyLeaseManager()
@@ -304,9 +315,10 @@ public actor CodeTimeService {
                 await logger.error("v3 云端结构不可用：\(error.localizedDescription)")
             }
             _ = await reconcileV3Uploads()
-            if let resumed = await resumeV3Uploads(), resumed.failed > 0 {
-                await logger.warning("启动时仍有 \(resumed.failed) 个待上传任务失败，数据保留在 spool")
-            }
+            // Cloud publication can wait on the provider for a long time. Startup
+            // starts it independently so the app remains usable while iCloud
+            // confirms or retries the encrypted queue.
+            await scheduleV3CloudPublish()
             await reconcileV3CommittedIndexes()
             _ = await processV3GCEpochs()
         } else {
@@ -581,6 +593,10 @@ public actor CodeTimeService {
     }
 
     private func rebuildEngine() {
+        v3PublishTask?.cancel()
+        v3PublishTask = nil
+        v3PublishTaskID = nil
+        v3PublishRescheduleRequested = false
         engineCache = nil
         v3StoreCache = nil
         v3SourceCache = nil
@@ -601,6 +617,10 @@ public actor CodeTimeService {
             deviceID: try currentDevice().id.uuidString
         )
         if let previous = v3RuntimeFingerprint, previous != fingerprint {
+            v3PublishTask?.cancel()
+            v3PublishTask = nil
+            v3PublishTaskID = nil
+            v3PublishRescheduleRequested = false
             await logger.info(
                 "运行配置已变化（\(previous.storageMode)/\(previous.engineMode) → "
                 + "\(fingerprint.storageMode)/\(fingerprint.engineMode)），重建 v3 运行实例"
@@ -716,7 +736,8 @@ public actor CodeTimeService {
                 spoolRoot: paths.spoolPending,
                 softLimitBytes: settings.spoolSoftLimitBytes,
                 uploadConcurrency: max(1, settings.performance.backupParallelism),
-                maxRetries: 5
+                maxRetries: 5,
+                deferCloudPublish: settings.iCloudEnabled
             ),
             masterKey: try keychain.masterKey()
         )
@@ -1126,12 +1147,127 @@ public actor CodeTimeService {
                     "待上传队列未清空：上传 \(report.uploaded)，已存在 \(report.alreadyPresent)，"
                     + "失败 \(report.failed)，重试耗尽 \(report.skippedRetryExhausted)；数据仍在待上传目录"
                 )
+            } else if report.deferred > 0 {
+                await logger.info(
+                    "iCloud 后台队列等待 Provider：\(report.submitted) 个已提交，"
+                    + "\(report.deferred) 个待确认；加密副本仍保留在 spool"
+                )
             }
             return report
         } catch {
             await logger.warning("无法恢复待上传队列：\(error.localizedDescription)")
             return nil
         }
+    }
+
+    /// Starts the independent local→cloud publisher once. The returned Boolean
+    /// says whether a new task was scheduled; callers never need to wait for the
+    /// Provider to answer before the UI becomes usable.
+    @discardableResult
+    public func scheduleV3CloudPublish() async -> Bool {
+        if v3PublishTask != nil {
+            // A backup may finish in the small window where the current pass has
+            // observed no work but has not cleared its task handle yet.
+            v3PublishRescheduleRequested = true
+            return false
+        }
+        let settings: AppSettings
+        do {
+            settings = try await currentSettings()
+        } catch {
+            await logger.warning("无法启动 iCloud 后台发布：\(error.localizedDescription)")
+            return false
+        }
+        guard settings.engineMode == .cloudFirst, !shuttingDown else { return false }
+        let taskID = UUID()
+        v3PublishTaskID = taskID
+        v3PublishTask = Task { [weak self] in
+            guard let self else { return nil }
+            let result = await self.runV3CloudPublisherLoop()
+            await self.finishV3CloudPublishTask(id: taskID)
+            return result
+        }
+        return true
+    }
+
+    /// Restarts the background loop without waiting for Provider confirmation.
+    /// Cancellation is cooperative; the durable spool and publish intent make a
+    /// restarted pass resume at the same snapshot.
+    private func restartV3CloudPublish() async {
+        v3PublishTask?.cancel()
+        v3PublishTask = nil
+        v3PublishTaskID = nil
+        v3PublishRescheduleRequested = false
+        _ = await scheduleV3CloudPublish()
+    }
+
+    private func finishV3CloudPublishTask(id: UUID) async {
+        guard v3PublishTaskID == id else { return }
+        v3PublishTask = nil
+        v3PublishTaskID = nil
+        guard v3PublishRescheduleRequested, !shuttingDown else { return }
+        v3PublishRescheduleRequested = false
+        _ = await scheduleV3CloudPublish()
+    }
+
+    private func runV3CloudPublisherLoop() async -> CloudSnapshotPublishReport? {
+        var lastReport: CloudSnapshotPublishReport?
+        while !shuttingDown && !Task.isCancelled {
+            do {
+                let store = try await currentV3Store()
+                let queue = try await currentUploadQueue()
+                let publisher = CloudSnapshotPublisher(
+                    queue: queue,
+                    sink: store,
+                    source: store,
+                    index: database,
+                    onPublished: { [weak self] intent in
+                        await self?.markV3CloudPublished(intent)
+                    }
+                )
+                let report = await publisher.publishPending(
+                    isCancelled: { Task.isCancelled }
+                )
+                lastReport = report
+                notifyChange()
+                for snapshotID in report.publishedSnapshots {
+                    await logger.info("iCloud 已发布快照 \(snapshotID)")
+                }
+                if let reason = report.deferredReason {
+                    await logger.info("iCloud 后台发布等待中：\(reason)")
+                }
+                for error in report.errors {
+                    await logger.warning("iCloud 后台发布：\(error)")
+                }
+                guard report.hasPendingWork else { return report }
+            } catch {
+                await logger.warning("iCloud 后台发布暂不可用：\(error.localizedDescription)")
+            }
+
+            do {
+                try await Task.sleep(nanoseconds: 15_000_000_000)
+            } catch {
+                return lastReport
+            }
+        }
+        return lastReport
+    }
+
+    private func markV3CloudPublished(_ intent: CloudPublishIntentV3) async {
+        if var snapshot = try? await database.snapshot(id: intent.snapshotID) {
+            snapshot.cloudState = .synced
+            snapshot.finishedAt = intent.commit.committedAt
+            try? await database.upsertSnapshot(snapshot)
+        }
+        try? await database.updateProjectRuntime(
+            id: intent.projectID,
+            status: .idle,
+            lastBackupAt: intent.createdAt,
+            lastSnapshotID: intent.snapshotID,
+            clearLastError: true
+        )
+        await recomputeProjectStatus(projectID: intent.projectID)
+        notifyChange()
     }
 
     /// Clears only the rebuildable download cache. The spool (un-uploaded data)
@@ -1221,6 +1357,7 @@ public actor CodeTimeService {
             return V3StorageStatus(
                 pendingTasks: spool.pendingTasks,
                 pendingBytes: spool.pendingBytes,
+                pendingSnapshotPublishes: (try? await database.pendingCloudPublishCount()) ?? 0,
                 spoolFileBytes: spool.spoolFileBytes,
                 spoolSoftLimitBytes: spool.softLimitBytes,
                 oldestPendingAt: spool.oldestPendingAt,
@@ -1895,7 +2032,8 @@ public actor CodeTimeService {
         projectID: UUID,
         trigger: BackupTrigger,
         retryJobID: UUID? = nil,
-        allowsRetry: Bool = true
+        allowsRetry: Bool = true,
+        progress: (@Sendable (BackupPhaseSample) -> Void)? = nil
     ) async throws -> BackupOutcome {
         try beginWorkClaim()
         defer { endWorkClaim() }
@@ -1957,7 +2095,12 @@ public actor CodeTimeService {
             if usesCloudFirst {
                 let engine = try await currentV3Engine()
                 return try await withProject(project) { resolved in
-                    try await engine.createSnapshot(project: resolved, policy: policy, trigger: trigger)
+                    try await engine.createSnapshot(
+                        project: resolved,
+                        policy: policy,
+                        trigger: trigger,
+                        phaseObserver: progress
+                    )
                 }
             }
             let engine = try await currentEngine()
@@ -2039,9 +2182,13 @@ public actor CodeTimeService {
 
             try await recordActivity(ActivityEvent(
                 kind: .backup,
-                level: snapshot.status == .complete ? .success : .warning,
+                level: snapshot.status != .complete
+                    ? .warning
+                    : (snapshot.cloudState == .pending ? .info : .success),
                 projectID: projectID,
-                message: snapshot.status == .complete
+                message: snapshot.cloudState == .pending
+                    ? "\(project.name) 本地快照完成，iCloud 后台发布中"
+                    : snapshot.status == .complete
                     ? "\(project.name) 备份完成"
                     : "\(project.name) 备份完成但存在读取失败",
                 details: "\(snapshot.fileCount) 个文件 · \(CodeTimeFormat.bytes(snapshot.totalSize))"
@@ -2050,6 +2197,9 @@ public actor CodeTimeService {
             let cloudError = usesCloudFirst
                 ? nil // the v3 commit is the publish; there is no second phase
                 : await publishIfConfigured(snapshot: snapshot)
+            if usesCloudFirst {
+                await scheduleV3CloudPublish()
+            }
             // CT-091: the post-publish status comes from the unified recompute —
             // which reads the NEWEST snapshot, so a concurrent newer snapshot's
             // failure cannot be masked by this (older) upload finishing.
@@ -2928,6 +3078,10 @@ public actor CodeTimeService {
     public func retryPendingCloudPublishes() async throws -> Int {
         let settings = try await currentSettings()
         guard settings.iCloudEnabled || !(settings.localMirrorPath ?? "").isEmpty else { return 0 }
+        if settings.engineMode == .cloudFirst {
+            await restartV3CloudPublish()
+            return try await database.pendingCloudPublishCount()
+        }
         var attempted = 0
         for project in try await database.projects() where project.lifecycle == .active {
             guard let latest = try await database.snapshots(projectID: project.id, limit: 1).first,
@@ -4813,6 +4967,10 @@ public actor CodeTimeService {
 
     public func beginShutdown() {
         shuttingDown = true
+        v3PublishTask?.cancel()
+        v3PublishTask = nil
+        v3PublishTaskID = nil
+        v3PublishRescheduleRequested = false
         v3IndexRetryTimer?.cancel()
         v3IndexRetryTimer = nil
         v3IndexRecovery?.cancel()

@@ -102,18 +102,34 @@ public struct CloudFirstEngineAdapter: BackupEngine {
         policy: BackupPolicy,
         trigger: BackupTrigger
     ) async throws -> Snapshot {
+        try await createSnapshot(
+            project: project,
+            policy: policy,
+            trigger: trigger,
+            phaseObserver: nil
+        )
+    }
+
+    public func createSnapshot(
+        project: Project,
+        policy: BackupPolicy,
+        trigger: BackupTrigger,
+        phaseObserver: (@Sendable (BackupPhaseSample) -> Void)?
+    ) async throws -> Snapshot {
         let root = URL(fileURLWithPath: project.rootPath, isDirectory: true)
         let matcher = ExclusionMatcher(
             rules: policy.excludeRules + KopiaIgnore.rules(at: root),
             includeEnvFiles: policy.includeEnvFiles,
             includeGitDirectory: policy.includeGitDirectory
         )
+        var runOptions = options
+        runOptions.phaseObserver = phaseObserver
         let engine = CloudFirstBackupEngine(
             masterKey: masterKey,
             deviceID: deviceID,
             index: index,
             sink: sink,
-            options: options,
+            options: runOptions,
             clock: clock
         )
         let coordinator = SnapshotCoordinator(engine: engine, index: index)
@@ -126,7 +142,7 @@ public struct CloudFirstEngineAdapter: BackupEngine {
             // is observed by the engine's cooperative checks.
             isCancelled: { Task.isCancelled }
         )
-        guard report.committed else {
+        guard report.committed || report.pendingCloudPublish else {
             throw CodeTimeError.cloudPublishIncomplete("快照未提交（缺少 Commit Marker）")
         }
         let now = clock()
@@ -145,7 +161,7 @@ public struct CloudFirstEngineAdapter: BackupEngine {
             excludedFileCount: report.excludedFileCount,
             excludedSize: report.excludedSize,
             git: git?.capture(repositoryPath: root.path),
-            cloudState: .synced
+            cloudState: report.committed ? .synced : .pending
         )
     }
 

@@ -559,6 +559,63 @@ public struct PendingUploadV3: Codable, Hashable, Sendable {
     }
 }
 
+/// A locally complete snapshot whose cloud publication has not reached a
+/// Provider-confirmed commit yet. The staging database is retained until the
+/// publisher has uploaded every directory node and the final Commit marker.
+public struct CloudPublishIntentV3: Codable, Hashable, Sendable {
+    public var snapshotID: String
+    public var projectID: UUID
+    public var parentSnapshotID: String?
+    public var deviceID: String
+    public var createdAt: Date
+    public var stagingDirectoryPath: String
+    public var sealedManifest: Data
+    public var manifestPayloadHash: String
+    public var commit: SnapshotCommit
+    public var rootNodeID: String
+    public var nodeCount: Int
+    public var fileCount: Int
+    public var totalBytes: Int64
+    public var keyVersion: UInt16
+    /// Whether the local file/chunk index was imported before this pass. Older
+    /// intents may omit the field, so decoding treats nil as "not yet imported".
+    public var localIndexImported: Bool?
+
+    public init(
+        snapshotID: String,
+        projectID: UUID,
+        parentSnapshotID: String? = nil,
+        deviceID: String,
+        createdAt: Date,
+        stagingDirectoryPath: String,
+        sealedManifest: Data,
+        manifestPayloadHash: String,
+        commit: SnapshotCommit,
+        rootNodeID: String,
+        nodeCount: Int,
+        fileCount: Int,
+        totalBytes: Int64,
+        keyVersion: UInt16,
+        localIndexImported: Bool = false
+    ) {
+        self.snapshotID = snapshotID
+        self.projectID = projectID
+        self.parentSnapshotID = parentSnapshotID
+        self.deviceID = deviceID
+        self.createdAt = createdAt
+        self.stagingDirectoryPath = stagingDirectoryPath
+        self.sealedManifest = sealedManifest
+        self.manifestPayloadHash = manifestPayloadHash
+        self.commit = commit
+        self.rootNodeID = rootNodeID
+        self.nodeCount = nodeCount
+        self.fileCount = fileCount
+        self.totalBytes = totalBytes
+        self.keyVersion = keyVersion
+        self.localIndexImported = localIndexImported
+    }
+}
+
 public struct CacheEntryV3: Codable, Hashable, Sendable {
     public var key: String
     public var localPath: String

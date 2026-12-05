@@ -191,6 +191,7 @@ actor PackBuffer {
 
     private let threshold: Int
     private let sink: CloudObjectSink
+    private let deferredSink: DeferredCloudPublishSink?
     private let builder: ObjectPackBuilder
     private let registry: ObjectRegistry
     private let keepUploadedLocations: Bool
@@ -209,6 +210,7 @@ actor PackBuffer {
     init(
         threshold: Int,
         sink: CloudObjectSink,
+        deferredSink: DeferredCloudPublishSink? = nil,
         builder: ObjectPackBuilder,
         registry: ObjectRegistry,
         keepUploadedLocations: Bool = true,
@@ -216,6 +218,7 @@ actor PackBuffer {
     ) {
         self.threshold = threshold
         self.sink = sink
+        self.deferredSink = deferredSink
         self.builder = builder
         self.registry = registry
         self.keepUploadedLocations = keepUploadedLocations
@@ -314,7 +317,14 @@ actor PackBuffer {
         let packs = try builder.build(batch.entries)
         var result: [String: PackLocation] = [:]
         for pack in packs {
-            _ = try await sink.putPack(pack.payload, packID: pack.packID)
+            if let deferredSink {
+                _ = try await deferredSink.stagePackForPublish(
+                    pack.payload,
+                    packID: pack.packID
+                )
+            } else {
+                _ = try await sink.putPack(pack.payload, packID: pack.packID)
+            }
             uploadedPacks += 1
             var confirmed: [String: StoredObjectLocation] = [:]
             for entry in pack.entries {
@@ -325,7 +335,9 @@ actor PackBuffer {
                     storedSize: entry.length, packID: pack.packID, packOffset: Int64(entry.offset)
                 )
             }
-            // Pack members become referenceable together after Provider confirmation.
+            // Deferred publication makes the immutable pack referenceable as soon
+            // as the complete encrypted pack is durable in the local journal.
+            // Provider confirmation before Commit is enforced by the publisher.
             try await registry.rememberPacked(confirmed)
         }
         return result

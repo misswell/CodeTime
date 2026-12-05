@@ -391,6 +391,25 @@ public actor SQLiteStore {
             """) > 0 {
             try exec(db, "DROP INDEX IF EXISTS idx_v3_file_snapshot;")
         }
+        if version < 6 {
+            try transaction(db) {
+                // A locally complete snapshot waits here until every object and
+                // directory node is Provider-confirmed. The row is intentionally
+                // separate from committed snapshots so readers never see it early.
+                try exec(db, """
+                CREATE TABLE IF NOT EXISTS v3_pending_snapshot_publish (
+                    snapshot_id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    payload BLOB NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_v3_pending_publish_project
+                    ON v3_pending_snapshot_publish(project_id, created_at ASC);
+                PRAGMA user_version=6;
+                """)
+            }
+        }
     }
 
     private static func columnExists(_ db: OpaquePointer, table: String, column: String) throws -> Bool {

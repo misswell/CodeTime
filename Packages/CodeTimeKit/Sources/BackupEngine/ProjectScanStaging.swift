@@ -17,8 +17,10 @@ final class ProjectScanStaging {
     private let decoder = JSONDecoder()
     private var indexEncoder = LocalIndexPayload.Encoder()
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+    private var removesDirectoryOnDeinit = true
     private(set) var fileCount = 0
     var databaseURL: URL { directory.appendingPathComponent("scan.sqlite") }
+    var workingDirectoryURL: URL { directory }
     var diskBytes: Int64 {
         [databaseURL.path, databaseURL.path + "-journal", databaseURL.path + "-wal"].reduce(0) { sum, path in
             var info = stat()
@@ -26,20 +28,23 @@ final class ProjectScanStaging {
         }
     }
 
-    init(excluding sourceRoot: URL) throws {
-        let temporaryRoot = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().standardizedFileURL
-        let directory = temporaryRoot
-            .appendingPathComponent("codetime-scan-\(UUID().uuidString)", isDirectory: true)
+    init(excluding sourceRoot: URL, persistentDirectory: URL? = nil) throws {
+        let temporaryRoot = persistentDirectory?.deletingLastPathComponent()
+            ?? FileManager.default.temporaryDirectory.resolvingSymlinksInPath().standardizedFileURL
+        let directory = persistentDirectory
+            ?? temporaryRoot.appendingPathComponent("codetime-scan-\(UUID().uuidString)", isDirectory: true)
         let sourcePath = sourceRoot.resolvingSymlinksInPath().standardizedFileURL.path
         let sourcePrefix = sourcePath.hasSuffix("/") ? sourcePath : sourcePath + "/"
         var relationship: FileManager.URLRelationship = .other
-        try? FileManager.default.getRelationship(&relationship, ofDirectoryAt: sourceRoot, toItemAt: temporaryRoot)
+        try? FileManager.default.getRelationship(&relationship, ofDirectoryAt: sourceRoot, toItemAt: directory)
         guard relationship == .other, !directory.path.hasPrefix(sourcePrefix) else {
             throw CloudFirstEngineError.scanIncomplete(reason: "扫描临时目录位于源项目内", paths: [])
         }
-        Self.removeAbandonedRuns(in: temporaryRoot)
+        if persistentDirectory == nil {
+            Self.removeAbandonedRuns(in: temporaryRoot)
+        }
         try FileManager.default.createDirectory(
-            at: directory, withIntermediateDirectories: false,
+            at: directory, withIntermediateDirectories: persistentDirectory != nil,
             attributes: [.posixPermissions: 0o700]
         )
         let lock = directory.appendingPathComponent("lease").path
@@ -106,10 +111,53 @@ final class ProjectScanStaging {
         encoder.outputFormatting = [.sortedKeys]
     }
 
+    /// Reopens a retained scan database for the independent cloud publisher.
+    /// The provider-facing process never writes the source project.
+    init(existingPersistentDirectory directory: URL) throws {
+        let standardized = directory.standardizedFileURL
+        let databasePath = standardized.appendingPathComponent("scan.sqlite").path
+        guard FileManager.default.fileExists(atPath: databasePath) else {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        let lock = standardized.appendingPathComponent("lease").path
+        let lease = open(lock, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+        guard lease >= 0, flock(lease, LOCK_EX | LOCK_NB) == 0 else {
+            let reason = POSIXErrorCode(rawValue: errno) ?? .EIO
+            if lease >= 0 { close(lease) }
+            throw POSIXError(reason)
+        }
+        var handle: OpaquePointer?
+        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
+        guard sqlite3_open_v2(databasePath, &handle, flags, nil) == SQLITE_OK, let handle else {
+            if let handle { sqlite3_close(handle) }
+            close(lease)
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        self.directory = standardized
+        self.database = handle
+        self.lease = lease
+        self.removesDirectoryOnDeinit = false
+        encoder.outputFormatting = [.sortedKeys]
+    }
+
     deinit {
         sqlite3_close(database)
-        try? FileManager.default.removeItem(at: directory)
+        if removesDirectoryOnDeinit {
+            try? FileManager.default.removeItem(at: directory)
+        }
         close(lease)
+    }
+
+    /// Called only after the publish intent is durable in SQLite. Until then an
+    /// interrupted local build is disposable and cleaned with its temporary DB.
+    func retainForCloudPublish() {
+        removesDirectoryOnDeinit = false
+    }
+
+    /// The Commit and local index are durable. The staging tree is now
+    /// disposable and is removed when the publisher closes its connection.
+    func discardWhenClosed() {
+        removesDirectoryOnDeinit = true
     }
 
     private static func removeAbandonedRuns(in temporaryRoot: URL) {
@@ -437,7 +485,7 @@ extension ProjectScanStaging {
     func files(in directory: Directory) throws -> [FileNode] {
         var result: [FileNode] = []
         try query("SELECT payload FROM files WHERE parent = ?", [.text(directory.key)]) {
-            result.append(try decode(FileNode.self, $0, column: 0))
+            result.append(try decodeIndexPayload(FileNode.self, $0))
         }
         result.sort { $0.path < $1.path }
         return result

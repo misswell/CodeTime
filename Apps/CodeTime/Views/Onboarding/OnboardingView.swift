@@ -93,7 +93,12 @@ struct OnboardingView: View {
 
     private var footer: some View {
         HStack {
-            if step.rawValue > 0, !isWorking {
+            if step == .firstBackup, model.firstBackup.isRunning {
+                Button("取消备份") {
+                    model.cancelFirstBackup()
+                }
+                .disabled(model.firstBackup.phase == .cancelling)
+            } else if step.rawValue > 0, !isWorking {
                 Button("上一步") { step = Step(rawValue: step.rawValue - 1) ?? .storage }
             }
             Spacer()
@@ -116,7 +121,8 @@ struct OnboardingView: View {
         case .storage: return "继续"
         case .projects: return "继续"
         case .recoveryKey: return "继续"
-        case .firstBackup: return model.firstBackup.isFinished ? "进入 Temvra" : "首次备份进行中…"
+        case .firstBackup:
+            return model.firstBackup.isRunning ? "在后台继续" : "进入 Temvra"
         }
     }
 
@@ -130,7 +136,7 @@ struct OnboardingView: View {
         case .recoveryKey:
             return !key.isEmpty && !acknowledged
         case .firstBackup:
-            return !model.firstBackup.isFinished
+            return false
         }
     }
 
@@ -500,46 +506,79 @@ struct OnboardingView: View {
 
                 CTCard(padding: 16) {
                     VStack(alignment: .leading, spacing: 12) {
+                        if model.firstBackup.phase != .idle {
+                            VStack(alignment: .leading, spacing: 7) {
+                                HStack {
+                                    Text(model.firstBackup.stageTitle)
+                                        .font(.callout.weight(.semibold))
+                                    Spacer()
+                                    Text("\(model.firstBackup.progressPercent)%")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                ProgressView(value: model.firstBackup.fractionCompleted)
+                                    .progressViewStyle(.linear)
+                                    .tint(CT.accent)
+                                    .accessibilityLabel("首次备份进度")
+                                    .accessibilityValue("\(model.firstBackup.progressPercent)%")
+                            }
+                        }
                         progressRow(
                             "本地加密备份",
-                            done: model.firstBackup.phase == .done || model.firstBackup.phase == .localDoneCloudFailed,
-                            active: model.firstBackup.phase == .initializing || model.firstBackup.phase == .snapshot
+                            done: [.done, .localDoneCloudPending, .localDoneCloudFailed]
+                                .contains(model.firstBackup.phase),
+                            active: [.initializing, .snapshot, .uploading, .verifying, .cancelling]
+                                .contains(model.firstBackup.phase)
                         )
                         if model.settings.iCloudEnabled {
                             progressRow(
                                 "上传到 iCloud 并发布版本",
                                 done: model.firstBackup.phase == .done,
-                                active: model.firstBackup.phase == .uploading || model.firstBackup.phase == .verifying
+                                active: [
+                                    .uploading, .verifying, .cancelling,
+                                    .localDoneCloudPending,
+                                ]
+                                    .contains(model.firstBackup.phase)
                             )
                         }
                         if !model.firstBackup.detail.isEmpty {
                             Text(model.firstBackup.detail)
                                 .font(.caption)
-                                .foregroundStyle(model.firstBackup.phase == .localDoneCloudFailed ? CT.warning : .secondary)
+                                .foregroundStyle(
+                                    model.firstBackup.phase == .localDoneCloudFailed
+                                        ? CT.warning
+                                        : .secondary
+                                )
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
 
-                if model.firstBackup.phase == .localDoneCloudFailed {
+                if [.localDoneCloudPending, .localDoneCloudFailed]
+                    .contains(model.firstBackup.phase) {
                     Button("重新同步 iCloud") {
                         Task { await model.retryCloudSyncNow() }
                     }
                     .buttonStyle(.bordered)
                 }
 
-                if !model.firstBackup.isRunning && model.firstBackup.phase == .idle {
+                if !model.firstBackup.isRunning,
+                   [.idle, .cancelled, .failed].contains(model.firstBackup.phase) {
                     Button("开始首次备份") {
-                        Task { await model.runFirstBackup() }
+                        model.startFirstBackup()
                     }
                     .buttonStyle(.borderedProminent)
                 }
+
+                Text("首次备份会在后台继续。你可以随时进入 Temvra 使用其他功能，也可以安全退出；中断的任务会保留恢复记录。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             .padding(28)
         }
         .onAppear {
             if model.firstBackup.phase == .idle {
-                Task { await model.runFirstBackup() }
+                model.startFirstBackup()
             }
         }
     }
@@ -603,13 +642,100 @@ struct OnboardingView: View {
             guard acknowledged || key.isEmpty else { return }
             step = .firstBackup
         case .firstBackup:
-            guard model.firstBackup.isFinished else { return }
+            if model.firstBackup.phase == .idle {
+                model.startFirstBackup()
+            }
             await model.completeOnboarding()
         }
     }
 
     private func ensureKey() async {
         await model.refreshRecoveryKeyText()
+    }
+}
+
+struct FirstBackupBackgroundBanner: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        let progress = model.firstBackup
+        let waitingForCloud = progress.phase == .localDoneCloudPending
+            || (model.v3Storage?.pendingTasks ?? 0) > 0
+            || (model.v3Storage?.pendingSnapshotPublishes ?? 0) > 0
+        let pendingTasks = model.v3Storage?.pendingTasks ?? 0
+        let pendingBytes = model.v3Storage?.pendingBytes ?? 0
+        let queuedTasks = progress.cloudQueuedTasks
+        let cloudFraction = queuedTasks > 0
+            ? max(0, min(1, 1 - Double(pendingTasks) / Double(queuedTasks)))
+            : 0
+        HStack(spacing: 12) {
+            Image(systemName: waitingForCloud
+                  ? "icloud.and.arrow.up.fill"
+                  : progress.phase == .cancelling
+                  ? "stop.circle.fill"
+                  : "arrow.triangle.2.circlepath.circle.fill")
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(progress.phase == .cancelling ? CT.warning : CT.accent)
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text(waitingForCloud
+                         ? "本地备份已完成，iCloud 正在后台发布"
+                         : progress.phase == .cancelling
+                         ? "正在安全停止首次备份"
+                         : "首次备份正在后台运行")
+                        .font(.callout.weight(.semibold))
+                    Spacer()
+                    Text(waitingForCloud
+                         ? (queuedTasks > 0
+                            ? "\(Int((cloudFraction * 100).rounded()))% · \(pendingTasks) 个待确认"
+                            : (pendingTasks > 0 ? "\(pendingTasks) 个对象待确认" : "等待发布"))
+                         : "\(progress.progressPercent)%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                if waitingForCloud {
+                    ProgressView(value: cloudFraction)
+                        .progressViewStyle(.linear)
+                        .tint(CT.accent)
+                        .accessibilityLabel("iCloud 后台发布进度")
+                        .accessibilityValue(
+                            queuedTasks > 0
+                                ? "\(Int((cloudFraction * 100).rounded()))%，"
+                                    + "\(pendingTasks) 个加密对象待确认"
+                                : "\(pendingTasks) 个加密对象待确认"
+                        )
+                } else {
+                    ProgressView(value: progress.fractionCompleted)
+                        .progressViewStyle(.linear)
+                        .tint(progress.phase == .cancelling ? CT.warning : CT.accent)
+                        .accessibilityLabel("首次备份进度")
+                        .accessibilityValue("\(progress.progressPercent)%")
+                }
+                Text(waitingForCloud
+                     ? "已安全暂存 \(CodeTimeFormat.bytes(pendingBytes))；"
+                        + "确认完成后自动发布云端版本，你可以继续使用 Temvra。"
+                     : "\(progress.stageTitle)。\(progress.detail)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            Button(waitingForCloud ? "立即重试" : "停止") {
+                if waitingForCloud {
+                    Task { await model.retryCloudSyncNow() }
+                } else {
+                    model.cancelFirstBackup()
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(!waitingForCloud && progress.phase == .cancelling)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.thinMaterial)
     }
 }
 

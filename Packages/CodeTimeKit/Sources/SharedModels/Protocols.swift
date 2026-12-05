@@ -147,6 +147,37 @@ public protocol CloudObjectSink: Sendable {
     func putCommit(_ commit: SnapshotCommit) async throws
 }
 
+/// Production write seam used by the first phase of a backup. The encrypted
+/// object is staged in a durable local queue and may be captured by the engine's
+/// tree without waiting for the iCloud Provider to confirm it. Publication of a
+/// Commit still requires the independent background publisher to confirm every
+/// referenced object and node.
+public protocol DeferredCloudPublishSink: Sendable {
+    /// Local-mirror and test queues can keep the synchronous compatibility path.
+    /// Only a real iCloud-backed production queue opts into background publication.
+    func isDeferredCloudPublishEnabled() async -> Bool
+    /// A snapshot-specific directory whose scan database survives the local build
+    /// and is consumed when the cloud publisher runs.
+    func cloudPublishStagingDirectory(snapshotID: String) async throws -> URL
+    func stageObjectForPublish(
+        _ objectID: String,
+        payload: Data,
+        storedSize: Int
+    ) async throws -> StoredObjectLocation
+    @discardableResult
+    func stagePackForPublish(_ payload: Data, packID: String) async throws -> Bool
+}
+
+/// A provider-backed store can place bytes into the iCloud upload queue without
+/// waiting for confirmation. The upload journal retains the exact encrypted
+/// copy until a later status sweep confirms that iCloud accepted it.
+public protocol CloudObjectSubmitting: Sendable {
+    @discardableResult
+    func submitObject(_ payload: Data, objectID: String) async throws -> Bool
+    @discardableResult
+    func submitPack(_ payload: Data, packID: String) async throws -> Bool
+}
+
 /// Optional strict content validation for objects/packs being reused by a new
 /// snapshot. State probes alone prove existence, not that the bytes are intact.
 public protocol RemoteReuseValidating: Sendable {
@@ -209,6 +240,17 @@ public protocol CloudSnapshotIndex: Sendable {
 /// the backup run and remains available until this call returns.
 public protocol StagedSnapshotIndex: CloudSnapshotIndex {
     func importCommittedIndex(_ record: SnapshotRecordV3, from stagingDatabase: URL) async throws
+}
+
+/// Persists the local-to-cloud publication handoff. This is deliberately
+/// separate from the committed snapshot index so an unconfirmed local build is
+/// never mistaken for a recoverable cloud version.
+public protocol CloudPublishIntentIndex: Sendable {
+    func enqueueCloudPublish(_ intent: CloudPublishIntentV3) async throws
+    func pendingCloudPublishes(limit: Int) async throws -> [CloudPublishIntentV3]
+    func removeCloudPublish(_ snapshotID: String) async throws
+    /// Imports the staged file/chunk index without requiring a Commit marker.
+    func importPreparedIndex(_ record: SnapshotRecordV3, from stagingDatabase: URL) async throws
 }
 
 public struct UploadTaskCursor: Sendable, Equatable {

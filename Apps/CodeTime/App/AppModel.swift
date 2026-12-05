@@ -185,7 +185,11 @@ final class AppModel: ObservableObject {
             case snapshot
             case uploading
             case verifying
+            case cancelling
+            case cancelled
+            case failed
             case done
+            case localDoneCloudPending
             case localDoneCloudFailed
         }
         var phase: Phase = .idle
@@ -193,13 +197,24 @@ final class AppModel: ObservableObject {
         var projectCount: Int = 0
         var completedProjects: Int = 0
         var fileCount: Int = 0
+        var stageTitle: String = "准备中"
+        var currentProjectName: String = ""
+        var filesScanned: Int = 0
+        var filesCompleted: Int = 0
+        var fractionCompleted: Double = 0
+        var cloudQueuedTasks: Int = 0
+        var cloudQueuedBytes: Int64 = 0
 
         static let idle = FirstBackupProgress()
         var isRunning: Bool {
-            [.initializing, .snapshot, .uploading, .verifying].contains(phase)
+            [.initializing, .snapshot, .uploading, .verifying, .cancelling].contains(phase)
         }
         var isFinished: Bool {
-            phase == .done || phase == .localDoneCloudFailed
+            [.cancelled, .failed, .done, .localDoneCloudPending, .localDoneCloudFailed]
+                .contains(phase)
+        }
+        var progressPercent: Int {
+            min(100, max(0, Int((fractionCompleted * 100).rounded())))
         }
     }
     private var lifecycleLock: LifecycleLock?
@@ -209,12 +224,14 @@ final class AppModel: ObservableObject {
     private var refreshTask: Task<Void, Never>?
     private var saveSettingsTask: Task<Void, Never>?
     private var refreshDebounceTask: Task<Void, Never>?
+    private var firstBackupTask: Task<Void, Never>?
     private var notifications: [NSObjectProtocol] = []
 
     deinit {
         refreshTask?.cancel()
         saveSettingsTask?.cancel()
         refreshDebounceTask?.cancel()
+        firstBackupTask?.cancel()
         for token in notifications {
             DistributedNotificationCenter.default().removeObserver(token)
         }
@@ -222,6 +239,12 @@ final class AppModel: ObservableObject {
 
     var currentProject: Project? {
         projects.first { $0.id == selectedProjectID }
+    }
+
+    var hasBackgroundCloudPublish: Bool {
+        firstBackup.phase == .localDoneCloudPending
+            || (v3Storage?.pendingTasks ?? 0) > 0
+            || (v3Storage?.pendingSnapshotPublishes ?? 0) > 0
     }
 
     var selectedSnapshot: Snapshot? {
@@ -677,6 +700,15 @@ final class AppModel: ObservableObject {
             }
             repositoryBytes = await service.repositoryUsage()
             v3Storage = await service.v3StorageStatus()
+            if firstBackup.phase == .localDoneCloudPending,
+               v3Storage?.pendingTasks == 0,
+               v3Storage?.pendingSnapshotPublishes == 0,
+               projects.contains(where: { $0.lastCloudState == .synced }) {
+                firstBackup.phase = .done
+                firstBackup.stageTitle = "已发布"
+                firstBackup.detail = "iCloud 已完成确认，云端版本已发布。"
+                showToast("云端备份已发布", style: .success)
+            }
             if settings.engineMode == .cloudFirst {
                 migrationStatus = await service.backupMigrationStatus()
             }
@@ -910,6 +942,11 @@ final class AppModel: ObservableObject {
                 "上传仍未完成：\(report.failed) 个失败、\(report.skippedRetryExhausted) 个重试耗尽；数据仍在待上传目录",
                 style: .warning
             )
+        } else if report.deferred > 0 {
+            showToast(
+                "iCloud 已接收后台队列，\(report.deferred) 个对象等待 Provider 确认",
+                style: .info
+            )
         } else {
             showToast("待上传数据已全部确认上传", style: .success)
         }
@@ -986,54 +1023,218 @@ final class AppModel: ObservableObject {
         showToast("请打开 系统设置 → Apple 账户 → iCloud", style: .info)
     }
 
-    /// CT-131: the first REAL backup. Each phase reflects actual service state;
-    /// "已上传到 iCloud" is only reached when the manifest is published and
-    /// confirmed (outcome.snapshot.cloudState == .synced).
+    /// Starts the first backup from the app model so closing or navigating away
+    /// from the onboarding card does not implicitly own or cancel the work.
+    func startFirstBackup() {
+        guard firstBackupTask == nil else { return }
+        firstBackupTask = Task { [weak self] in
+            guard let self else { return }
+            await self.runFirstBackup()
+            self.firstBackupTask = nil
+        }
+    }
+
+    func cancelFirstBackup() {
+        guard firstBackup.isRunning, let firstBackupTask else { return }
+        firstBackup.phase = .cancelling
+        firstBackup.stageTitle = "正在安全停止"
+        firstBackup.detail = "正在等待当前文件和上传任务安全结束，已确认的数据会保留。"
+        firstBackupTask.cancel()
+    }
+
+    /// CT-131: the first REAL backup. Each phase reflects actual service state.
+    /// Upload progress comes from the v3 engine, including scanned/completed file
+    /// counts, so the UI never has to infer a fake percentage from a spinner.
     func runFirstBackup() async {
         guard let service else { return }
         let targets = projects.filter(\.enabled)
+        guard !Task.isCancelled else {
+            firstBackup.phase = .cancelled
+            firstBackup.stageTitle = "已取消"
+            firstBackup.detail = "首次备份已取消。"
+            return
+        }
         firstBackup = FirstBackupProgress(
             phase: .initializing,
             detail: "正在初始化本地备份仓库…",
             projectCount: targets.count,
             completedProjects: 0,
-            fileCount: 0
+            fileCount: 0,
+            stageTitle: "准备备份环境",
+            fractionCompleted: targets.isEmpty ? 1 : 0.01
         )
+        guard !targets.isEmpty else {
+            firstBackup.phase = .done
+            firstBackup.stageTitle = "无需备份"
+            firstBackup.detail = "没有启用的项目。"
+            return
+        }
+
         var files = 0
         var cloudFailure: String?
+        var cloudPending = false
+        var firstFailure: String?
+        var successfulProjects = 0
+        var wasCancelled = false
         for (index, project) in targets.enumerated() {
             firstBackup.phase = .snapshot
-            firstBackup.detail = "正在备份 \(project.name)…"
+            firstBackup.stageTitle = "扫描项目"
+            firstBackup.currentProjectName = project.name
+            firstBackup.detail = "正在扫描 \(project.name) 的文件…"
             do {
-                let outcome = try await service.createSnapshot(projectID: project.id, trigger: .manual)
+                let outcome = try await service.createSnapshot(
+                    projectID: project.id,
+                    trigger: .manual,
+                    progress: { [weak self] sample in
+                        Task { @MainActor [weak self] in
+                            self?.applyBackupProgress(
+                                sample,
+                                projectIndex: index,
+                                projectCount: targets.count,
+                                projectName: project.name
+                            )
+                        }
+                    }
+                )
                 files += outcome.snapshot.fileCount
                 firstBackup.fileCount = files
                 firstBackup.completedProjects = index + 1
+                firstBackup.filesCompleted = files
+                firstBackup.fractionCompleted =
+                    Double(index + 1) / Double(targets.count)
+                successfulProjects += 1
                 if let cloudError = outcome.cloudError {
                     cloudFailure = cloudError
                 }
+                cloudPending = cloudPending || outcome.cloudPublishPending
             } catch {
+                if Task.isCancelled || Self.isBackupCancellation(error) {
+                    wasCancelled = true
+                    break
+                }
                 // A failed project must not lose the ones that succeeded.
-                cloudFailure = cloudFailure ?? error.localizedDescription
+                firstFailure = firstFailure ?? error.localizedDescription
             }
         }
         await refreshAll(silent: true)
 
-        let anySynced = projects.contains { $0.lastCloudState == .synced }
+        if wasCancelled || (Task.isCancelled && successfulProjects < targets.count) {
+            firstBackup.phase = .cancelled
+            firstBackup.stageTitle = "已取消"
+            firstBackup.detail = "首次备份已取消，已完成的数据会保留。"
+            showToast("首次备份已取消，已在后台保留可用数据", style: .info)
+            return
+        }
+
+        if successfulProjects == 0 {
+            firstBackup.phase = .failed
+            firstBackup.stageTitle = "备份未完成"
+            firstBackup.detail = "首次备份失败：\(firstFailure ?? "请稍后重试")"
+            showToast("首次备份失败，可以从活动记录查看原因", style: .warning)
+            return
+        }
+
+        firstBackup.fractionCompleted = 1
+        firstBackup.stageTitle = "完成"
         if settings.iCloudEnabled {
-            if anySynced && cloudFailure == nil {
-                firstBackup.phase = .verifying
-                firstBackup.detail = "正在确认云端版本…"
+            if cloudPending && cloudFailure == nil && firstFailure == nil {
+                firstBackup.phase = .localDoneCloudPending
+                firstBackup.cloudQueuedTasks = v3Storage?.pendingTasks ?? 0
+                firstBackup.cloudQueuedBytes = v3Storage?.pendingBytes ?? 0
+                firstBackup.detail =
+                    "本地加密快照已完成。加密对象已加入 iCloud 后台发布队列，"
+                    + "Temvra 会在后台持续确认并发布云端版本，不需要停留在此页面。"
+                showToast("本地备份完成，iCloud 正在后台发布", style: .success)
+            } else if cloudFailure == nil && firstFailure == nil {
                 firstBackup.phase = .done
                 firstBackup.detail = "首次备份已完成，并已上传到 iCloud。"
+                showToast("首次备份完成", style: .success)
             } else {
                 firstBackup.phase = .localDoneCloudFailed
-                firstBackup.detail = "本地备份已完成；iCloud 同步失败：\(cloudFailure ?? "请稍后重试")"
+                firstBackup.detail =
+                    "本地备份已完成；iCloud 同步未全部完成：\(cloudFailure ?? firstFailure ?? "请稍后重试")"
             }
         } else {
             firstBackup.phase = .done
-            firstBackup.detail = "首次本地备份已完成。可在设置中随时启用 iCloud。"
+            if let firstFailure {
+                firstBackup.detail = "部分项目已备份；未完成项目：\(firstFailure)"
+            } else {
+                firstBackup.detail = "首次本地备份已完成。可在设置中随时启用 iCloud。"
+            }
+            showToast("首次备份完成", style: .success)
         }
+    }
+
+    private func applyBackupProgress(
+        _ sample: BackupPhaseSample,
+        projectIndex: Int,
+        projectCount: Int,
+        projectName: String
+    ) {
+        guard firstBackup.isRunning else { return }
+
+        let stageFraction: Double
+        switch sample.phase {
+        case .scan:
+            firstBackup.phase = .snapshot
+            firstBackup.stageTitle = sample.filesScanned > 0
+                ? "已发现 \(sample.filesScanned) 个文件"
+                : "扫描项目文件"
+            firstBackup.detail = "正在检查 \(projectName) 的目录和文件…"
+            stageFraction = sample.filesScanned > 0 ? 0.10 : 0.03
+        case .reusePreflight:
+            firstBackup.phase = .snapshot
+            firstBackup.stageTitle = "检查可复用内容"
+            firstBackup.detail = "正在确认 \(projectName) 上次备份中的内容仍可安全复用…"
+            stageFraction = 0.14
+        case .upload:
+            firstBackup.phase = .uploading
+            firstBackup.stageTitle = "读取、加密并暂存文件"
+            if sample.filesScanned > 0 {
+                firstBackup.detail =
+                    "\(projectName)：\(sample.filesCompleted)/\(sample.filesScanned) 个文件"
+                stageFraction = 0.18
+                    + 0.45 * min(1, Double(sample.filesCompleted) / Double(sample.filesScanned))
+            } else {
+                firstBackup.detail = "正在读取并加密 \(projectName) 的文件，iCloud 发布会在后台继续…"
+                stageFraction = 0.18
+            }
+        case .merkle:
+            firstBackup.phase = .verifying
+            firstBackup.stageTitle = "生成目录索引"
+            firstBackup.detail = "正在生成 \(projectName) 的加密目录索引…"
+            stageFraction = 0.70
+        case .verifyReferences:
+            firstBackup.phase = .verifying
+            firstBackup.stageTitle = "校验云端对象"
+            firstBackup.detail = "正在确认 \(projectName) 引用的对象都已持久保存…"
+            stageFraction = 0.82
+        case .commitMarker:
+            firstBackup.phase = .verifying
+            firstBackup.stageTitle = "保存后台发布任务"
+            firstBackup.detail = "正在保存 \(projectName) 的云端发布交接信息…"
+            stageFraction = 0.92
+        case .localIndex:
+            firstBackup.phase = .verifying
+            firstBackup.stageTitle = "更新本地索引"
+            firstBackup.detail = "正在保存 \(projectName) 的本地恢复索引…"
+            stageFraction = 0.97
+        }
+        firstBackup.currentProjectName = projectName
+        firstBackup.filesScanned = sample.filesScanned
+        firstBackup.filesCompleted = sample.filesCompleted
+        let nextFraction = min(
+            0.995,
+            (Double(projectIndex) + stageFraction) / Double(max(1, projectCount))
+        )
+        firstBackup.fractionCompleted = max(firstBackup.fractionCompleted, nextFraction)
+    }
+
+    private static func isBackupCancellation(_ error: Error?) -> Bool {
+        guard let error else { return false }
+        if error is CancellationError { return true }
+        let text = error.localizedDescription.lowercased()
+        return text.contains("cancel") || text.contains("取消")
     }
 
     /// Retries the cloud publish for every project that has an unsynced snapshot.
@@ -1062,6 +1263,11 @@ final class AppModel: ObservableObject {
             }
             if let cloudError = outcome.cloudError {
                 showToast("本地备份完成，但云端同步失败：\(cloudError)", style: .warning)
+            } else if outcome.cloudPublishPending {
+                showToast(
+                    "本地备份完成，iCloud 正在后台发布 · \(outcome.snapshot.fileCount) 个文件",
+                    style: .success
+                )
             } else {
                 showToast("备份完成 · \(outcome.snapshot.fileCount) 个文件", style: .success)
             }

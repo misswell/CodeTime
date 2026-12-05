@@ -79,6 +79,22 @@ public struct BackupPhaseSample: Sendable {
     public let phase: Phase
     public let temporaryIndexBytes: Int64
     public let peakPackPayloadBytes: Int
+    public let filesScanned: Int
+    public let filesCompleted: Int
+
+    init(
+        phase: Phase,
+        temporaryIndexBytes: Int64,
+        peakPackPayloadBytes: Int,
+        filesScanned: Int = 0,
+        filesCompleted: Int = 0
+    ) {
+        self.phase = phase
+        self.temporaryIndexBytes = temporaryIndexBytes
+        self.peakPackPayloadBytes = peakPackPayloadBytes
+        self.filesScanned = filesScanned
+        self.filesCompleted = filesCompleted
+    }
 }
 
 public struct BackupRunReport: Sendable, Equatable {
@@ -100,6 +116,10 @@ public struct BackupRunReport: Sendable, Equatable {
     public var excludedFileCount: Int
     public var excludedSize: Int64
     public var committed: Bool
+    /// The local encrypted snapshot and its resumable publish intent are durable,
+    /// while an independent publisher still has to confirm every cloud object and
+    /// directory node before it may write the Commit marker.
+    public var pendingCloudPublish: Bool
     public var manifestPayloadHash: String?
     /// Non-fatal notes (excluded content, allowed partial scans).
     public var notes: [String]
@@ -123,6 +143,7 @@ public struct BackupRunReport: Sendable, Equatable {
         excludedFileCount: Int = 0,
         excludedSize: Int64 = 0,
         committed: Bool = false,
+        pendingCloudPublish: Bool = false,
         manifestPayloadHash: String? = nil,
         notes: [String] = []
     ) {
@@ -144,6 +165,7 @@ public struct BackupRunReport: Sendable, Equatable {
         self.excludedFileCount = excludedFileCount
         self.excludedSize = excludedSize
         self.committed = committed
+        self.pendingCloudPublish = pendingCloudPublish
         self.manifestPayloadHash = manifestPayloadHash
         self.notes = notes
     }
@@ -200,7 +222,30 @@ public struct CloudFirstBackupEngine: Sendable {
     ) async throws -> BackupRunReport {
         if isCancelled() { throw CloudFirstEngineError.cancelled }
 
-        let staging = try ProjectScanStaging(excluding: root)
+        options.phaseObserver?(BackupPhaseSample(
+            phase: .scan,
+            temporaryIndexBytes: 0,
+            peakPackPayloadBytes: 0
+        ))
+        let deferredCandidate = sink as? any DeferredCloudPublishSink
+        let deferredSink: (any DeferredCloudPublishSink)?
+        if let deferredCandidate,
+           await deferredCandidate.isDeferredCloudPublishEnabled() {
+            deferredSink = deferredCandidate
+        } else {
+            deferredSink = nil
+        }
+        let persistentStagingDirectory: URL?
+        if let deferredSink {
+            persistentStagingDirectory = try await deferredSink
+                .cloudPublishStagingDirectory(snapshotID: snapshotID)
+        } else {
+            persistentStagingDirectory = nil
+        }
+        let staging = try ProjectScanStaging(
+            excluding: root,
+            persistentDirectory: persistentStagingDirectory
+        )
         options.scratchDatabaseObserver?(staging.databaseURL)
         let scanner = ProjectScanner(matcher: matcher, options: scanOptions)
         let scan = try staging.scan(
@@ -214,7 +259,12 @@ public struct CloudFirstBackupEngine: Sendable {
             )
         }
         try staging.checkScannedDirectoryBudgets()
-        options.phaseObserver?(BackupPhaseSample(phase: .scan, temporaryIndexBytes: staging.diskBytes, peakPackPayloadBytes: 0))
+        options.phaseObserver?(BackupPhaseSample(
+            phase: .scan,
+            temporaryIndexBytes: staging.diskBytes,
+            peakPackPayloadBytes: 0,
+            filesScanned: staging.fileCount
+        ))
 
         let parent = try await index
             .snapshotRecords(projectID: projectID, limit: 20)
@@ -259,12 +309,18 @@ public struct CloudFirstBackupEngine: Sendable {
         }
         let observer = options.phaseObserver
         if let observer {
-            observer(BackupPhaseSample(phase: .reusePreflight, temporaryIndexBytes: staging.diskBytes + (await registry.diskBytes), peakPackPayloadBytes: 0))
+            observer(BackupPhaseSample(
+                phase: .reusePreflight,
+                temporaryIndexBytes: staging.diskBytes + (await registry.diskBytes),
+                peakPackPayloadBytes: 0,
+                filesScanned: staging.fileCount
+            ))
         }
         var packBuffer = options.packObjectsUpTo.map {
             PackBuffer(
                 threshold: $0,
                 sink: sink,
+                deferredSink: deferredSink,
                 builder: ObjectPackBuilder(),
                 registry: registry,
                 keepUploadedLocations: false,
@@ -280,6 +336,13 @@ public struct CloudFirstBackupEngine: Sendable {
         var history = FileIndexCursor(index: index, projectID: projectID, pageSize: batchSize)
         var previous = try await history.next()
         var lastScanPath: String?
+        var filesCompleted = 0
+        options.phaseObserver?(BackupPhaseSample(
+            phase: .upload,
+            temporaryIndexBytes: staging.diskBytes + (await registry.diskBytes),
+            peakPackPayloadBytes: 0,
+            filesScanned: staging.fileCount
+        ))
         while true {
             if isCancelled() { throw CloudFirstEngineError.cancelled }
             let entries = try staging.entries(after: lastScanPath, limit: batchSize)
@@ -333,6 +396,7 @@ public struct CloudFirstBackupEngine: Sendable {
                             encoder: encoder,
                             registry: registry,
                             packBuffer: packBuffer,
+                            deferredSink: deferredSink,
                             isCancelled: isCancelled
                         )
                     }
@@ -349,6 +413,14 @@ public struct CloudFirstBackupEngine: Sendable {
                     enqueue()
                 }
             }
+            filesCompleted += completed.count
+            options.phaseObserver?(BackupPhaseSample(
+                phase: .upload,
+                temporaryIndexBytes: staging.diskBytes + (await registry.diskBytes),
+                peakPackPayloadBytes: 0,
+                filesScanned: staging.fileCount,
+                filesCompleted: filesCompleted
+            ))
             try staging.transaction {
                 try staging.discardProcessedEntries(through: last.path)
                 for file in completed { try staging.stageFile(file) }
@@ -377,7 +449,11 @@ public struct CloudFirstBackupEngine: Sendable {
         let registryBytes = observer == nil ? 0 : (await registry.diskBytes)
         func observe(_ phase: BackupPhaseSample.Phase) {
             observer?(BackupPhaseSample(
-                phase: phase, temporaryIndexBytes: staging.diskBytes + registryBytes, peakPackPayloadBytes: packPeak
+                phase: phase,
+                temporaryIndexBytes: staging.diskBytes + registryBytes,
+                peakPackPayloadBytes: packPeak,
+                filesScanned: staging.fileCount,
+                filesCompleted: staging.fileCount
             ))
         }
         observe(.upload)
@@ -407,7 +483,9 @@ public struct CloudFirstBackupEngine: Sendable {
                 mode: directory.metadata?.mode, modifiedAt: directory.metadata?.modifiedAt
             ).withComputedID()
             try ProjectScanStaging.checkFinalDirectoryBudget(node)
-            if try await sink.putNode(node) { report.nodesUploaded += 1 }
+            if deferredSink == nil, try await sink.putNode(node) {
+                report.nodesUploaded += 1
+            }
             try staging.finishDirectory(directory, node: node, keyVersion: encoder.keyVersion)
             report.nodeCount += 1
             if directory.path.isEmpty {
@@ -418,12 +496,14 @@ public struct CloudFirstBackupEngine: Sendable {
         }
         observe(.merkle)
 
-        // Final barrier before publishing metadata: every chunk the tree will
-        // reference must be durably present and, where the production sink
-        // supports it, content-validated. A deletion/corruption between upload
-        // and commit must not produce an unrecoverable snapshot.
-        try await assertAllReferencesDurable(staging, isCancelled: isCancelled)
-        observe(.verifyReferences)
+        if deferredSink == nil {
+            // Final barrier before publishing metadata: every chunk the tree will
+            // reference must be durably present and, where the production sink
+            // supports it, content-validated. A deletion/corruption between upload
+            // and commit must not produce an unrecoverable snapshot.
+            try await assertAllReferencesDurable(staging, isCancelled: isCancelled)
+            observe(.verifyReferences)
+        }
 
         if isCancelled() { throw CloudFirstEngineError.cancelled }
         let manifest = SnapshotManifest(
@@ -457,6 +537,71 @@ public struct CloudFirstBackupEngine: Sendable {
             commitState: .pending
         )
         try await index.upsertSnapshot(record)
+
+        if deferredSink != nil {
+            guard let publishIndex = index as? any CloudPublishIntentIndex else {
+                throw CodeTimeError.cloudPublishIncomplete(
+                    "本地索引无法持久化后台发布任务"
+                )
+            }
+            let manifestHash = CanonicalHashing.sha256Hex(sealedManifest)
+            let commit = SnapshotCommit(
+                snapshotID: snapshotID,
+                projectID: projectID,
+                deviceID: deviceID,
+                parentSnapshotID: parent?.snapshotID,
+                committedAt: clock(),
+                manifestPayloadHash: manifestHash,
+                nodeCount: report.nodeCount,
+                fileCount: manifest.fileCount,
+                totalBytes: manifest.totalBytes,
+                formatVersion: CloudFormatV3.version
+            )
+            var intent = CloudPublishIntentV3(
+                snapshotID: snapshotID,
+                projectID: projectID,
+                parentSnapshotID: parent?.snapshotID,
+                deviceID: deviceID,
+                createdAt: manifest.createdAt,
+                stagingDirectoryPath: staging.workingDirectoryURL.path,
+                sealedManifest: sealedManifest,
+                manifestPayloadHash: manifestHash,
+                commit: commit,
+                rootNodeID: rootNodeID,
+                nodeCount: report.nodeCount,
+                fileCount: manifest.fileCount,
+                totalBytes: manifest.totalBytes,
+                keyVersion: encoder.keyVersion
+            )
+            // The publish intent is the durable handoff. Only after it exists may
+            // the scan database be retained beyond the local backup process.
+            try await publishIndex.enqueueCloudPublish(intent)
+            do {
+                try await publishIndex.importPreparedIndex(
+                    record,
+                    from: staging.databaseURL
+                )
+                intent.localIndexImported = true
+                try await publishIndex.enqueueCloudPublish(intent)
+            } catch {
+                report.notes.append(
+                    "本地快照已暂存，恢复索引将在后台发布时重试：\(error.localizedDescription)"
+                )
+            }
+            staging.retainForCloudPublish()
+            report.pendingCloudPublish = true
+            report.manifestPayloadHash = manifestHash
+            observe(.localIndex)
+            if !scan.isComplete {
+                report.notes.append("扫描不完整（allowIncompleteScan）：部分文件未纳入本快照")
+            }
+            if scan.excludedCount > 0 {
+                report.notes.append(
+                    "已按排除规则跳过 \(scan.excludedCount) 项（\(scan.excludedBytes) 字节）"
+                )
+            }
+            return report
+        }
 
         if isCancelled() { throw CloudFirstEngineError.cancelled }
         let manifestHash = try await sink.putManifest(
@@ -573,6 +718,7 @@ public struct CloudFirstBackupEngine: Sendable {
         encoder: ObjectEncoder,
         registry: ObjectRegistry,
         packBuffer: PackBuffer?,
+        deferredSink: (any DeferredCloudPublishSink)?,
         isCancelled: @Sendable () -> Bool
     ) async throws -> (FileNode, FileOutcome) {
         switch entry.kind {
@@ -719,11 +865,20 @@ public struct CloudFirstBackupEngine: Sendable {
                         )
                     case .upload:
                         do {
-                            let location = try await sink.ensureObjectReady(
-                                objectID,
-                                payload: encoded.payload,
-                                storedSize: encoded.storedSize
-                            )
+                            let location: StoredObjectLocation
+                            if let deferredSink {
+                                location = try await deferredSink.stageObjectForPublish(
+                                    objectID,
+                                    payload: encoded.payload,
+                                    storedSize: encoded.storedSize
+                                )
+                            } else {
+                                location = try await sink.ensureObjectReady(
+                                    objectID,
+                                    payload: encoded.payload,
+                                    storedSize: encoded.storedSize
+                                )
+                            }
                             try await registry.complete(objectID, location: location)
                             outcome.bytesUploaded += Int64(encoded.storedSize)
                             outcome.objectsUploaded += 1

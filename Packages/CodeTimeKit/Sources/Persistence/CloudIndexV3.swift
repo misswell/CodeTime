@@ -651,7 +651,7 @@ extension SQLiteStore {
 
 // MARK: - Engine seam
 
-extension SQLiteStore: StagedSnapshotIndex {
+extension SQLiteStore: StagedSnapshotIndex, CloudPublishIntentIndex {
     /// A first bulk import mostly appends pages. A rollback journal stores the
     /// original pages only, avoiding a second copy of all new pages during WAL
     /// checkpoint. If another connection holds the database in WAL mode, keep
@@ -689,6 +689,20 @@ extension SQLiteStore: StagedSnapshotIndex {
         guard record.isCommitted, record.uploadState == .uploaded, record.manifestPayloadHash != nil else {
             throw CocoaError(.fileReadCorruptFile)
         }
+        try importSnapshotIndex(record, from: stagingDatabase)
+    }
+
+    public func importPreparedIndex(_ record: SnapshotRecordV3, from stagingDatabase: URL) async throws {
+        guard record.commitState == .pending else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        try importSnapshotIndex(record, from: stagingDatabase)
+    }
+
+    private func importSnapshotIndex(
+        _ record: SnapshotRecordV3,
+        from stagingDatabase: URL
+    ) throws {
         try upsert("ATTACH DATABASE ? AS backup_staging", [.text(stagingDatabase.path)])
         defer { try? exec("DETACH DATABASE backup_staging;") }
         let usingInitialBulkJournal = try beginInitialBulkJournal()
@@ -740,6 +754,55 @@ extension SQLiteStore: StagedSnapshotIndex {
                     OR v3_chunk_index.pack_id IS NOT excluded.pack_id OR v3_chunk_index.pack_offset IS NOT excluded.pack_offset;
                 """, [.blob(LocalIndexPayload.columnBackedChunk)])
         }
+    }
+
+    // MARK: - Deferred cloud publication
+
+    public func enqueueCloudPublish(_ intent: CloudPublishIntentV3) async throws {
+        let payload = try encode(intent)
+        let now = Date().timeIntervalSince1970
+        try upsert(
+            """
+            INSERT INTO v3_pending_snapshot_publish
+                (snapshot_id, project_id, created_at, updated_at, payload)
+            VALUES (?,?,?,?,?)
+            ON CONFLICT(snapshot_id) DO UPDATE SET
+                updated_at=excluded.updated_at,
+                payload=excluded.payload
+            """,
+            [
+                .text(intent.snapshotID),
+                .text(intent.projectID.uuidString),
+                .double(intent.createdAt.timeIntervalSince1970),
+                .double(now),
+                .blob(payload),
+            ]
+        )
+    }
+
+    public func pendingCloudPublishes(limit: Int = 32) async throws -> [CloudPublishIntentV3] {
+        let rows = try query(
+            """
+            SELECT payload FROM v3_pending_snapshot_publish
+            ORDER BY created_at ASC, snapshot_id ASC LIMIT ?
+            """,
+            [.int(Int64(max(1, limit)))]
+        )
+        return try rows.compactMap { row in
+            guard case .blob(let payload) = row[0] else { return nil }
+            return try decode(CloudPublishIntentV3.self, from: payload)
+        }
+    }
+
+    public func pendingCloudPublishCount() throws -> Int {
+        try scalarInt("SELECT COUNT(*) FROM v3_pending_snapshot_publish;")
+    }
+
+    public func removeCloudPublish(_ snapshotID: String) async throws {
+        try upsert(
+            "DELETE FROM v3_pending_snapshot_publish WHERE snapshot_id = ?",
+            [.text(snapshotID)]
+        )
     }
 
     public func fileNodes(projectID: UUID) async throws -> [FileNode] {
