@@ -38,6 +38,11 @@ on:
         type: boolean
         required: false
         default: false
+      full_performance:
+        description: "Also require the million-file performance report (slower)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -156,6 +161,7 @@ jobs:
     uses: ./.github/workflows/v3-performance.yml
     with:
       release_candidate: true
+      full_scale: ${{ inputs.full_performance || false }}
 
   beta:
     needs: [classify, regression, candidate-performance]

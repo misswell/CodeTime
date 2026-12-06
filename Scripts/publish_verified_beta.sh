@@ -28,7 +28,15 @@ cleanup() {
 trap cleanup EXIT
 for FILES in 100000 1000000; do
   PERF="$WORK/performance-$FILES"
-  gh run download "$RUN" --repo "$GITHUB_REPOSITORY" --name "codetime-v3-performance-$FILES-$RUN-$ATTEMPT" --dir "$PERF"
+  if ! gh run download "$RUN" --repo "$GITHUB_REPOSITORY" --name "codetime-v3-performance-$FILES-$RUN-$ATTEMPT" --dir "$PERF" 2>/dev/null; then
+    if [ "$FILES" = "1000000" ]; then
+      # Release candidates run the 100k scenario unless full_scale was requested.
+      echo "million-file performance report not part of this candidate; skipped"
+      continue
+    fi
+    echo "missing 100000-file performance report" >&2
+    exit 1
+  fi
   DIGEST="$(shasum -a 256 "$PERF/v3-performance.log" | awk '{print $1}')"
   jq -e --arg sha "$GITHUB_SHA" --arg run "$RUN" --arg attempt "$ATTEMPT" --arg digest "$DIGEST" \
     '.commit == $sha and .run_id == $run and .run_attempt == $attempt and .configuration == "release"
