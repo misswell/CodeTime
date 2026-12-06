@@ -214,6 +214,14 @@ public struct ObjectEncoder: Sendable {
         if formatVersion == ObjectEnvelope.plaintextFormatVersion {
             return try decodePlaintext(payload, objectID: objectID, expectingSize: expectingSize)
         }
+        // A truncated or hostile header must fail as an error, never trap while
+        // reading it. The version decides which minimum applies.
+        let minimumHeader = formatVersion == ObjectEnvelope.legacyFormatVersion
+            ? ObjectEnvelope.legacyHeaderSize
+            : ObjectEnvelope.headerSize
+        guard payload.count >= minimumHeader + 16 else {
+            throw ObjectCodecError.tooShort(payload.count)
+        }
         guard mode.isEncrypted else {
             throw ObjectCodecError.encryptionMismatch
         }
@@ -346,6 +354,7 @@ public struct ObjectEncoder: Sendable {
         guard !mode.isEncrypted else {
             throw ObjectCodecError.encryptionMismatch
         }
+        // The full header must be present before any offset is read from it.
         guard payload.count >= ObjectEnvelope.plaintextHeaderSize else {
             throw ObjectCodecError.tooShort(payload.count)
         }
