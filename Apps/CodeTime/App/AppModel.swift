@@ -127,6 +127,8 @@ final class AppModel: ObservableObject {
     @Published var diagnostics = DiagnosticsReport()
     @Published var repositoryBytes: Int64?
     @Published var v3Storage: V3StorageStatus?
+    @Published var isReleasingLocalCloudCopies = false
+    @Published var lastLocalCopyRelease: LocalCopyReleaseReport?
     @Published var migrationStatus: MigrationStatus?
     @Published var migrationEstimate: MigrationCapacityEstimate?
 
@@ -926,6 +928,35 @@ final class AppModel: ObservableObject {
             persistedSettings = settings
             await refreshStorageStatus()
             showToast("缓存策略已更新为 \(preset.displayName)", style: .success)
+        } catch {
+            showToast(error.localizedDescription, style: .error)
+        }
+    }
+
+    /// Releases local copies of iCloud backup packs the provider already
+    /// confirmed. Un-uploaded data is never touched.
+    func releaseLocalCloudCopies() async {
+        guard let service, !isReleasingLocalCloudCopies else { return }
+        isReleasingLocalCloudCopies = true
+        defer { isReleasingLocalCloudCopies = false }
+        do {
+            let report = try await service.releaseLocalCloudCopies()
+            lastLocalCopyRelease = report
+            if report.released == 0 && report.awaitingRelease == 0 && report.failed == 0 {
+                showToast("没有可释放的本地备份副本", style: .info)
+            } else if !report.isComplete {
+                showToast(
+                    "已释放 \(CodeTimeFormat.bytes(report.releasedBytes))；"
+                    + "\(report.awaitingRelease) 个等待系统释放，\(report.failed) 个失败，云端副本均保留",
+                    style: .warning
+                )
+            } else {
+                showToast(
+                    "已释放 \(CodeTimeFormat.bytes(report.releasedBytes)) 本地备份副本，云端保留",
+                    style: .success
+                )
+            }
+            await refreshStorageStatus()
         } catch {
             showToast(error.localizedDescription, style: .error)
         }

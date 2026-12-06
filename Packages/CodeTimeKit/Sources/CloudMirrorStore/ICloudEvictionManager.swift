@@ -97,4 +97,60 @@ public struct ICloudEvictionManager: Sendable {
         }
         return outcome
     }
+
+    /// Releases the local copies of everything under `root` that the provider
+    /// already accepted. This is the bulk form of `evictLocalCopies`, used when
+    /// the system kept data the backup no longer needs locally.
+    public func releaseUploadedCopies(
+        in root: URL,
+        minimumBytes: Int = 1_048_576
+    ) async -> LocalCopyReleaseReport {
+        var report = LocalCopyReleaseReport()
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey]
+        guard let enumerator = FileManager.default.enumerator(
+            at: root,
+            includingPropertiesForKeys: Array(keys),
+            options: [.skipsHiddenFiles]
+        ) else {
+            return report
+        }
+        var candidates: [(URL, Int)] = []
+        for case let url as URL in enumerator {
+            guard let values = try? url.resourceValues(forKeys: keys),
+                  values.isRegularFile == true,
+                  let size = values.fileSize,
+                  size >= minimumBytes else { continue }
+            // The enumerator can yield /private/var/... while the callers and the
+            // provider report /var/...; both sides use the standardized form.
+            candidates.append((URL(fileURLWithPath: url.path).standardizedFileURL, size))
+        }
+        report.scanned = candidates.count
+        for (url, size) in candidates {
+            guard await probe.isUbiquitous(url) else {
+                report.skippedNotUploaded += 1
+                continue
+            }
+            guard await probe.isUploaded(url) else {
+                report.skippedNotUploaded += 1
+                continue
+            }
+            if await probe.downloadState(url) == .notDownloaded {
+                report.alreadyReleased += 1
+                continue
+            }
+            do {
+                try await probe.evict(url)
+                if await probe.downloadState(URL(fileURLWithPath: url.path)) == .notDownloaded {
+                    report.released += 1
+                    report.releasedBytes += Int64(size)
+                } else {
+                    // macOS accepted the request but has not dropped the data yet.
+                    report.awaitingRelease += 1
+                }
+            } catch {
+                report.failed += 1
+            }
+        }
+        return report
+    }
 }

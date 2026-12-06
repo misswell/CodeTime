@@ -404,7 +404,23 @@ private struct CloudSettingsView: View {
                                     Task { await model.resumePendingUploads() }
                                 }
                                 .disabled(storage.pendingTasks == 0)
+                                Button("释放本地备份副本…") {
+                                    Task { await model.releaseLocalCloudCopies() }
+                                }
+                                .disabled(model.isReleasingLocalCloudCopies)
                                 Spacer()
+                            }
+                            Text("释放只作用于 iCloud 已确认上传的备份包，云端副本保留；未上传的数据不会被删除。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            if let release = model.lastLocalCopyRelease {
+                                Text(
+                                    "上次释放：释放 \(CodeTimeFormat.bytes(release.releasedBytes))，"
+                                    + "\(release.released) 个文件；等待系统释放 \(release.awaitingRelease) 个。"
+                                )
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
                             }
                             if storage.isSpoolOversized {
                                 Text("待上传数据已达到软上限，新备份会暂停。请等待 iCloud 恢复；Temvra 不会删除这些数据。")

@@ -172,4 +172,48 @@ final class SpaceManagementTests: XCTestCase {
         XCTAssertEqual(probe.evicted, [url.path], "Already dataless data needs no second request")
         XCTAssertTrue(verified.isComplete)
     }
+
+    func testReleaseUploadedCopiesReleasesOnlyConfirmedUploads() async throws {
+        let probe = FakeProbe()
+        let uploadedA = cacheRoot.appendingPathComponent("a.pack")
+        let uploadedB = cacheRoot.appendingPathComponent("b.pack")
+        let pending = cacheRoot.appendingPathComponent("pending.pack")
+        let localOnly = cacheRoot.appendingPathComponent("local.pack")
+        for url in [uploadedA, uploadedB, pending, localOnly] {
+            try Data(repeating: 7, count: 64).write(to: url)
+        }
+        // The enumerator yields resolved paths (/private/var/...), so the fake
+        // provider must be keyed by the same form.
+        func key(_ url: URL) -> String { URL(fileURLWithPath: url.path).standardizedFileURL.path }
+        probe.ubiquitous = [key(uploadedA), key(uploadedB), key(pending)]
+        probe.uploaded = [key(uploadedA), key(uploadedB)]
+        probe.asynchronous = [key(uploadedB)]
+
+        let manager = ICloudEvictionManager(probe: probe)
+        let report = await manager.releaseUploadedCopies(in: cacheRoot, minimumBytes: 1)
+
+        XCTAssertEqual(report.scanned, 4)
+        XCTAssertEqual(report.released, 1)
+        XCTAssertEqual(report.releasedBytes, 64)
+        XCTAssertEqual(report.awaitingRelease, 1, "系统接受请求但尚未落盘的必须如实统计")
+        XCTAssertEqual(report.skippedNotUploaded, 2, "未确认上传与纯本地文件都不能释放")
+        XCTAssertEqual(report.failed, 0)
+        XCTAssertEqual(Set(probe.evicted), Set([key(uploadedA), key(uploadedB)]))
+        XCTAssertFalse(report.isComplete)
+    }
+
+    func testReleaseUploadedCopiesSkipsSmallMetadata() async throws {
+        let probe = FakeProbe()
+        let small = cacheRoot.appendingPathComponent("small.json")
+        try Data("{}".utf8).write(to: small)
+        probe.ubiquitous = [small.path]
+        probe.uploaded = [small.path]
+
+        let report = await ICloudEvictionManager(probe: probe)
+            .releaseUploadedCopies(in: cacheRoot, minimumBytes: 1024)
+
+        XCTAssertEqual(report.scanned, 0)
+        XCTAssertTrue(probe.evicted.isEmpty)
+        XCTAssertTrue(report.isComplete)
+    }
 }

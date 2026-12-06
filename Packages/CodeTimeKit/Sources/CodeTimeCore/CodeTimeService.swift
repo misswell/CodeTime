@@ -698,6 +698,24 @@ public actor CodeTimeService {
         return store
     }
 
+    /// Releases local copies of cloud backup packs whose upload the provider
+    /// already confirmed. Nothing that is not confirmed uploaded is touched, so
+    /// the cloud copy always remains.
+    public func releaseLocalCloudCopies() async throws -> LocalCopyReleaseReport {
+        let settings = try await currentSettings()
+        guard settings.engineMode == .cloudFirst else {
+            return LocalCopyReleaseReport()
+        }
+        let root = try await v3StorageRoot(settings: settings)
+        let report = await ICloudEvictionManager().releaseUploadedCopies(in: root)
+        await logger.info(
+            "本地云端副本释放：释放 \(report.released) 个文件（\(report.releasedBytes) 字节），"
+            + "已释放 \(report.alreadyReleased) 个，待系统释放 \(report.awaitingRelease) 个，"
+            + "未确认上传 \(report.skippedNotUploaded) 个，失败 \(report.failed) 个"
+        )
+        return report
+    }
+
     /// Cross-device read side. History written by another Mac is still addressable
     /// after recovery; writes always go to this Mac's namespace.
     func currentV3Source() async throws -> CloudMultiDeviceStoreV3 {
