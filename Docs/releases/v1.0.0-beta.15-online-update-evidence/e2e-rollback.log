@@ -1,0 +1,17 @@
+00:16:33 === launch-failure rollback: previous=1.0.0-beta.13 (f9ddcb7c6e4215d3dd95b3bf14a97cc39c4fbb63) incoming=1.0.0-beta.14 (published) ===
+00:16:33 quit installed: quit event accepted
+00:16:33 installed Temvra quit
+00:16:39 updater_exit=0 watcher_exit=0 elapsed=5s
+00:16:39 failure_injection=removed_execute_bit_after_swap
+00:16:39 final_version=1.0.0-beta.13 final_commit=f9ddcb7c6e4215d3dd95b3bf14a97cc39c4fbb63
+00:16:39 final_signature=PASS previous_app_alive=1
+00:16:39 failure_marker=failed
+00:16:39 hidden_backup_count=0
+00:16:39 main_binary_mode=-rwxr-xr-x (previous app restored must be executable)
+00:16:39 watcher: launch_failure_injected_after_swap 
+00:16:39 updater stdout/stderr: 
+00:16:39 updater log:
+    [2026-12-06T16:16:34Z] updater launched for version 1.0.0-beta.14
+    [2026-12-06T16:16:36Z] online update failed: The application “Temvra.app” could not be launched because a miscellaneous error occurred.
+00:16:39 RESULT=PASS
+00:16:42 restore: relaunched /Applications/Temvra.app

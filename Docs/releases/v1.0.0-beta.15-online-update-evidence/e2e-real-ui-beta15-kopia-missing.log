@@ -1,0 +1,11 @@
+07:47:21 === real UI online update: patched local build -> published Beta 14 ===
+07:47:21 precondition: installed pid=13556 agent=not-loaded temp_version_before=1.0.0-beta.13
+07:47:23 temp install copy: /private/tmp/temvra-beta11-uat.t7QJLW/e2e/install/Temvra.app version=1.0.0-beta.13
+07:47:23 close installed update sheet: no-sheet
+07:47:24 quit installed (event): quit event accepted
+07:47:25 installed Temvra not running
+07:47:26 temp app launched pid=14503
+07:47:31 windows=windows=1
+07:47:31 sheet at launch: no-sheet
+07:47:31 menu: pressed
+07:49:30 restore: relaunched /Applications/Temvra.app

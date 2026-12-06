@@ -1,0 +1,26 @@
+=== candidate verification: v1.0.0-beta.14 ===
+artifact: /private/tmp/temvra-beta14-candidate/Temvra-1.0.0-beta.14-macos-universal.zip
+sha256: 94092a79f953bcaa10760f67dc84cc6bc7ba75ba35f9a1ab97f2f6a289294540
+expected: 94092a79f953bcaa10760f67dc84cc6bc7ba75ba35f9a1ab97f2f6a289294540
+PASS  artifact sha256
+PASS  bundle present
+version: 1.0.0-beta.14  commit: 1207784c5c33d08ea0aad299eab13fc09f65f5cf
+PASS  release version matches tag
+PASS  source commit matches
+PASS  signature (deep, strict)
+PASS  notarization ticket
+PASS  Gatekeeper
+architectures Contents/MacOS/Temvra: x86_64 arm64
+PASS  universal Contents/MacOS/Temvra
+architectures Contents/Resources/Kopia/kopia: x86_64 arm64
+PASS  universal Contents/Resources/Kopia/kopia
+architectures Contents/Library/LoginItems/TemvraUpdater.app/Contents/MacOS/TemvraUpdater: x86_64 arm64
+PASS  universal Contents/Library/LoginItems/TemvraUpdater.app/Contents/MacOS/TemvraUpdater
+PASS  app sandbox entitlement
+PASS  iCloud container entitlement
+PASS  updater embedded
+PASS  client carries the job-file hand-off
+PASS  updater carries the job-file hand-off
+PASS  updater clears quarantine
+=== RESULT: PASS ===
+extracted at /private/tmp/temvra-candidate-verify.dnjCqS (kept for the acceptance run)

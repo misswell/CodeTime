@@ -1,0 +1,15 @@
+00:17:08 === headless success path: previous=1.0.0-beta.13 (f9ddcb7c6e4215d3dd95b3bf14a97cc39c4fbb63) incoming=1.0.0-beta.14 (published) ===
+00:17:09 quit installed: quit event accepted
+00:17:09 installed Temvra quit
+00:17:15 updater_exit=0 elapsed=5s
+00:17:15 final_version=1.0.0-beta.14 final_commit=1207784c5c33d08ea0aad299eab13fc09f65f5cf
+00:17:15 final_signature=PASS gatekeeper=/private/tmp/temvra-beta11-uat.t7QJLW/e2e/headless/install/Temvra.app: accepted source=Notarized Developer ID 
+00:17:15 new_version_alive=1
+00:17:15 failure_marker=absent
+00:17:15 hidden_backup_count=0
+00:17:15 quarantined_entries=0
+00:17:15 updater log:
+    [2026-12-06T16:17:09Z] updater launched for version 1.0.0-beta.14
+    [2026-12-06T16:17:14Z] online update installed and launched: /tmp/temvra-beta11-uat.t7QJLW/e2e/headless/install/Temvra.app
+00:17:15 RESULT=PASS
+00:17:17 restore: relaunched /Applications/Temvra.app

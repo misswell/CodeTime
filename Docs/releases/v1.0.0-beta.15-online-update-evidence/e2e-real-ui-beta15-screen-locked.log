@@ -1,0 +1,20 @@
+00:13:49 === real UI online update: patched local build -> published Beta 14 ===
+00:13:49 precondition: installed pid=53139 agent=not-loaded temp_version_before=1.0.0-beta.13
+00:13:52 temp install copy: /private/tmp/temvra-beta11-uat.t7QJLW/e2e/install/Temvra.app version=1.0.0-beta.13
+00:13:52 close installed update sheet: no-window
+00:13:54 quit installed (event): quit event accepted
+00:13:55 installed Temvra not running
+00:13:56 temp app launched pid=57211
+00:14:01 windows=windows=1
+00:14:01 sheet at launch: no-sheet
+00:14:02 menu: pressed
+00:16:10 button lookup seen: no-sheet
+00:16:10 install button: no-sheet
+00:16:10 sheet after check: no-sheet
+00:16:10 RESULT=FAIL (no installable update offered)
+00:16:13 restore: relaunched /Applications/Temvra.app
+== 环境阻塞记录 ==
+时间: 2026-12-07 00:16:20 CST
+原因: 会话屏幕已锁定 (CGSSessionScreenIsLocked=true)，AX 菜单点击不产生更新面板，无法执行真实 UI 在线更新。
+证据: 启动后 windows=1 但 sheet 始终 no-sheet；screencapture 显示登录窗口。
+非产品缺陷；需解锁后重跑。
