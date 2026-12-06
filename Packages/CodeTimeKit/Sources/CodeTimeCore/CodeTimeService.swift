@@ -94,6 +94,9 @@ public struct V3StorageStatus: Sendable, Equatable {
     public var localCloudBytes: Int64
     /// Files whose local copies are still materialized.
     public var localCloudFiles: Int
+    /// Bytes of the newest committed snapshot per project, before deduplication.
+    public var backupContentBytes: Int64
+    public var backupContentFiles: Int
 
     /// Everything this app occupies on the local disk.
     public var localTotalBytes: Int64 {
@@ -113,7 +116,9 @@ public struct V3StorageStatus: Sendable, Equatable {
         cacheBudgetBytes: Int64 = 0,
         isSpoolOversized: Bool = false,
         localCloudBytes: Int64 = 0,
-        localCloudFiles: Int = 0
+        localCloudFiles: Int = 0,
+        backupContentBytes: Int64 = 0,
+        backupContentFiles: Int = 0
     ) {
         self.pendingTasks = pendingTasks
         self.pendingBytes = pendingBytes
@@ -128,6 +133,8 @@ public struct V3StorageStatus: Sendable, Equatable {
         self.isSpoolOversized = isSpoolOversized
         self.localCloudBytes = localCloudBytes
         self.localCloudFiles = localCloudFiles
+        self.backupContentBytes = backupContentBytes
+        self.backupContentFiles = backupContentFiles
     }
 }
 
@@ -1388,6 +1395,7 @@ public actor CodeTimeService {
             let spool = await queue.status()
             let cacheBytes = (try? await database.cacheBytes()) ?? 0
             let chunkBytes = (try? await database.chunkBytes()) ?? 0
+            let content = (try? await database.latestCommittedSnapshotTotals()) ?? (files: 0, bytes: 0)
             var localCloud = LocalCopyUsage.Snapshot()
             if let root = try? await v3StorageRoot(settings: settings) {
                 if let cached = localCopyUsageCache,
@@ -1417,7 +1425,9 @@ public actor CodeTimeService {
                 cacheBudgetBytes: settings.effectiveCacheBytes,
                 isSpoolOversized: spool.oversized,
                 localCloudBytes: localCloud.materializedBytes,
-                localCloudFiles: localCloud.materializedFiles
+                localCloudFiles: localCloud.materializedFiles,
+                backupContentBytes: content.bytes,
+                backupContentFiles: content.files
             )
         } catch {
             await logger.warning("读取本地空间统计失败：\(error.localizedDescription)")

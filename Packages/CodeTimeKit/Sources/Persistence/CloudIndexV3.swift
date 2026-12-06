@@ -245,6 +245,33 @@ extension SQLiteStore {
         }
     }
 
+    /// Sum of the newest committed snapshot per project: the data the backup
+    /// currently protects, before deduplication and compression.
+    public func latestCommittedSnapshotTotals() throws -> (files: Int, bytes: Int64) {
+        let rows = try query("""
+            SELECT COALESCE(SUM(total_files), 0), COALESCE(SUM(total_bytes), 0)
+            FROM v3_snapshot_index s
+            WHERE s.commit_state = 'committed'
+              AND s.created_at = (
+                SELECT MAX(x.created_at) FROM v3_snapshot_index x
+                WHERE x.project_id = s.project_id AND x.commit_state = 'committed'
+              );
+            """, [])
+        var files = 0
+        var bytes: Int64 = 0
+        if let row = rows.first {
+            if let first = row.first, case .int(let value) = first { files = Int(value) }
+            if row.count > 1 {
+                switch row[1] {
+                case .int(let value): bytes = value
+                case .double(let value): bytes = Int64(value)
+                default: break
+                }
+            }
+        }
+        return (files, bytes)
+    }
+
     public func latestSnapshotRecord(projectID: UUID) throws -> SnapshotRecordV3? {
         try snapshotRecords(projectID: projectID, limit: 1).first
     }

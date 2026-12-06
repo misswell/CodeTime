@@ -38,6 +38,39 @@ final class CloudIndexV3Tests: XCTestCase {
         ).withComputedID()
     }
 
+    func testLatestCommittedSnapshotTotalsCountsNewestPerProject() async throws {
+        let otherProject = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
+        let base = Date(timeIntervalSince1970: 1_800_000_000)
+        func record(
+            _ id: String,
+            project: UUID,
+            offset: TimeInterval,
+            files: Int,
+            bytes: Int64,
+            state: SnapshotCommitState
+        ) -> SnapshotRecordV3 {
+            SnapshotRecordV3(
+                snapshotID: id,
+                projectID: project,
+                createdAt: base.addingTimeInterval(offset),
+                rootNodeID: "root-\(id)",
+                fileCount: files,
+                totalBytes: bytes,
+                uploadState: .uploaded,
+                commitState: state
+            )
+        }
+        try await store.upsertSnapshotRecord(record("a-old", project: projectID, offset: 0, files: 2, bytes: 200, state: .committed))
+        try await store.upsertSnapshotRecord(record("a-new", project: projectID, offset: 60, files: 3, bytes: 300, state: .committed))
+        try await store.upsertSnapshotRecord(record("a-pending", project: projectID, offset: 120, files: 9, bytes: 900, state: .pending))
+        try await store.upsertSnapshotRecord(record("b-only", project: otherProject, offset: 30, files: 1, bytes: 50, state: .committed))
+
+        let totals = try await store.latestCommittedSnapshotTotals()
+
+        XCTAssertEqual(totals.files, 4, "未提交的快照和旧快照都不计入")
+        XCTAssertEqual(totals.bytes, 350)
+    }
+
     func testCT152_FileIndexReplacementLeavesNoGhosts() async throws {
         try await store.replaceFileIndex(
             projectID: projectID,

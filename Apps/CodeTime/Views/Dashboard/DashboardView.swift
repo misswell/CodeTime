@@ -51,35 +51,31 @@ struct DashboardView: View {
 
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 4), spacing: 14) {
                     MetricCard(
-                        title: "保护中的项目",
-                        value: "\(protectedCount)",
-                        caption: model.projects.isEmpty ? "尚未添加项目" : "全部正常",
-                        symbol: "folder.badge.gearshape",
+                        title: "本地占用",
+                        value: model.v3Storage.map { CodeTimeFormat.bytes($0.localTotalBytes) } ?? "—",
+                        caption: "含 iCloud 本地副本",
+                        symbol: "internaldrive",
                         tint: CT.accent
                     )
                     MetricCard(
-                        title: "云端备份容量",
-                        value: model.settings.engineMode == .cloudFirst
-                            ? "已同步"
-                            : (model.cloudSummary.map { CodeTimeFormat.bytes($0.byteSize) } ?? "纯本地"),
-                        caption: model.settings.engineMode == .cloudFirst
-                            ? "按内容块去重 · 按需恢复"
-                            : (model.cloudSummary == nil ? "未启用 iCloud 镜像" : "增量去重后"),
+                        title: "iCloud 占用",
+                        value: model.v3Storage.map { CodeTimeFormat.bytes($0.indexedChunkBytes) } ?? "—",
+                        caption: "增量去重后",
                         symbol: "icloud.and.arrow.up",
                         tint: CT.mint
                     )
                     MetricCard(
-                        title: "历史快照",
+                        title: "备份版本",
                         value: CodeTimeFormat.count(model.totalSnapshotCount),
                         caption: "跨全部项目",
                         symbol: "clock.arrow.circlepath",
                         tint: CT.violet
                     )
                     MetricCard(
-                        title: "最近备份",
-                        value: lastBackup.map { CodeTimeFormat.time($0) } ?? "—",
-                        caption: lastBackup.map { CodeTimeFormat.relative($0) } ?? "等待首次备份",
-                        symbol: "checkmark.seal",
+                        title: "备份内容",
+                        value: model.v3Storage.map { CodeTimeFormat.bytes($0.backupContentBytes) } ?? "—",
+                        caption: model.v3Storage.map { "去重前 · \($0.backupContentFiles) 个文件" } ?? "等待首次备份",
+                        symbol: "doc.on.doc",
                         tint: CT.success
                     )
                 }
