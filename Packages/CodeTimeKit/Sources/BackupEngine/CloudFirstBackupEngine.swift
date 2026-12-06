@@ -184,6 +184,7 @@ public struct BackupRunReport: Sendable, Equatable {
 /// A version that did not reach its commit marker is invisible to readers.
 public struct CloudFirstBackupEngine: Sendable {
     private let masterKey: Data
+    private let keyMode: RepositoryKeyMode
     private let deviceID: String
     private let index: CloudSnapshotIndex
     private let sink: CloudObjectSink
@@ -192,6 +193,7 @@ public struct CloudFirstBackupEngine: Sendable {
 
     public init(
         masterKey: Data,
+        keyMode: RepositoryKeyMode = .generated,
         deviceID: String,
         index: CloudSnapshotIndex,
         sink: CloudObjectSink,
@@ -199,6 +201,7 @@ public struct CloudFirstBackupEngine: Sendable {
         clock: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.masterKey = masterKey
+        self.keyMode = keyMode
         self.deviceID = deviceID
         self.index = index
         self.sink = sink
@@ -278,7 +281,7 @@ public struct CloudFirstBackupEngine: Sendable {
             excludedSize: scan.excludedBytes
         )
 
-        let encoder = ObjectEncoder(masterKey: masterKey)
+        let encoder = ObjectEncoder(masterKey: masterKey, mode: keyMode)
         let batchSize = 512
         var previousPath: String?
         while true {
@@ -519,11 +522,14 @@ public struct CloudFirstBackupEngine: Sendable {
             formatVersion: CloudFormatV3.version,
             keyVersion: encoder.keyVersion
         )
-        let sealedManifest = try CryptoBox.seal(
-            JSONEncoder().encode(manifest),
-            masterKey: masterKey,
-            context: manifestContext(projectID: projectID, snapshotID: snapshotID)
-        )
+        let manifestPayload = try JSONEncoder().encode(manifest)
+        let sealedManifest = keyMode.isEncrypted
+            ? try CryptoBox.seal(
+                manifestPayload,
+                masterKey: masterKey,
+                context: manifestContext(projectID: projectID, snapshotID: snapshotID)
+            )
+            : manifestPayload
 
         var record = SnapshotRecordV3(
             snapshotID: snapshotID,

@@ -175,17 +175,20 @@ public struct CloudRestoreReport: Sendable, Equatable {
 /// interrupted restore leaves the user's existing tree exactly as it was.
 public struct CloudRestoreEngine: Sendable {
     private let masterKey: Data
+    private let keyMode: RepositoryKeyMode
     let source: CloudObjectSource
     private let options: RestoreOptions
     private let chunker: ChunkerConfig
 
     public init(
         masterKey: Data,
+        keyMode: RepositoryKeyMode = .generated,
         source: CloudObjectSource,
         options: RestoreOptions = .default,
         chunker: ChunkerConfig = .default
     ) {
         self.masterKey = masterKey
+        self.keyMode = keyMode
         self.source = source
         self.options = options
         self.chunker = chunker
@@ -213,14 +216,18 @@ public struct CloudRestoreEngine: Sendable {
             throw CloudRestoreError.manifestHashMismatch
         }
         let plaintext: Data
-        do {
-            plaintext = try CryptoBox.open(
-                payload,
-                masterKey: masterKey,
-                context: Self.manifestContext(projectID: commit.projectID, snapshotID: commit.snapshotID)
-            )
-        } catch {
-            throw CloudRestoreError.manifestCorrupt
+        if keyMode.isEncrypted {
+            do {
+                plaintext = try CryptoBox.open(
+                    payload,
+                    masterKey: masterKey,
+                    context: Self.manifestContext(projectID: commit.projectID, snapshotID: commit.snapshotID)
+                )
+            } catch {
+                throw CloudRestoreError.manifestCorrupt
+            }
+        } else {
+            plaintext = payload
         }
         let manifest = try JSONDecoder().decode(SnapshotManifest.self, from: plaintext)
         guard manifest.digestMatches else {

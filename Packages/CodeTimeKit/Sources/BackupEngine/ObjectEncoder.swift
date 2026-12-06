@@ -2,6 +2,7 @@ import Foundation
 import Compression
 import CryptoKit
 import CodeTimeSecurity
+import SharedModels
 
 /// Cloud Format v3 object envelope.
 ///

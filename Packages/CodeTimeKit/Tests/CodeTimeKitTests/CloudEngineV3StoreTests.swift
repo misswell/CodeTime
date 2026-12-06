@@ -170,6 +170,59 @@ final class CloudEngineV3StoreTests: XCTestCase {
         XCTAssertTrue(exists)
     }
 
+    func testUnencryptedRepositoryStoresNodesAsPlainJSON() async throws {
+        let plain = CloudObjectStoreV3(
+            root: root,
+            deviceID: deviceID,
+            masterKey: Data("unencrypted-test-key".utf8),
+            keyMode: .none
+        )
+        _ = try await plain.prepare(deviceName: deviceID)
+        let node = DirectoryNode(
+            path: "",
+            files: [
+                FileNode(path: "a.txt", kind: .file, size: 3, contentHash: "h", chunks: [])
+                    .withComputedID()
+            ],
+            directories: []
+        ).withComputedID()
+
+        let inserted = try await plain.putNode(node)
+        XCTAssertTrue(inserted)
+        let raw = try Data(contentsOf: plain.layout.nodeURL(node.nodeID))
+        XCTAssertEqual(
+            try JSONDecoder().decode(DirectoryNode.self, from: raw).nodeID,
+            node.nodeID,
+            "不加密仓库的节点必须是可直接读取的 JSON"
+        )
+        let readBack = try await plain.readNode(node.nodeID)
+        XCTAssertEqual(readBack.nodeID, node.nodeID)
+    }
+
+    func testRepositoryModeMismatchIsRefused() async throws {
+        let plain = CloudObjectStoreV3(
+            root: root,
+            deviceID: deviceID,
+            masterKey: Data("unencrypted-test-key".utf8),
+            keyMode: .none
+        )
+        _ = try await plain.prepare(deviceName: deviceID)
+        let encrypted = CloudObjectStoreV3(
+            root: root,
+            deviceID: deviceID,
+            masterKey: Data("store-test-key".utf8),
+            keyMode: .generated
+        )
+        do {
+            _ = try await encrypted.prepare(deviceName: deviceID)
+            XCTFail("加密方式不符必须拒绝打开")
+        } catch {
+            guard case CloudObjectStoreV3Error.repositoryModeMismatch = error else {
+                return XCTFail("unexpected error \(error)")
+            }
+        }
+    }
+
     func testCT151_CommitRequiresManifestAndMatchingHash() async throws {
         let snapshotID = "snap-1"
 

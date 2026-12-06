@@ -14,6 +14,8 @@ public enum CloudObjectStoreV3Error: LocalizedError, Sendable, Equatable {
     /// Existing bytes are not the object they claim to be. Never overwrite
     /// silently; the caller must report corruption or run an explicit repair.
     case objectCorrupted(String)
+    /// The repository was created with a different encryption mode.
+    case repositoryModeMismatch(expected: String, found: String)
 
     public var errorDescription: String? {
         switch self {
@@ -25,6 +27,8 @@ public enum CloudObjectStoreV3Error: LocalizedError, Sendable, Equatable {
         case .deviceMismatch(let expected, let found): return "设备命名空间不符：\(found)，应为 \(expected)"
         case .notConfirmed(let detail): return detail
         case .objectCorrupted(let id): return "云端数据对象校验失败：\(id)"
+        case .repositoryModeMismatch(let expected, let found):
+            return "备份仓库的加密方式不符：\(found)，应为 \(expected)"
         }
     }
 
@@ -36,7 +40,7 @@ public enum CloudObjectStoreV3Error: LocalizedError, Sendable, Equatable {
             return "ICLOUD_MANIFEST_UNREADABLE"
         case .deviceMismatch, .notConfirmed:
             return "ICLOUD_UPLOAD_FAILED"
-        case .objectCorrupted:
+        case .objectCorrupted, .repositoryModeMismatch:
             return "ICLOUD_OBJECT_CORRUPTED"
         }
     }
@@ -165,9 +169,20 @@ public struct CloudObjectStoreV3: Sendable {
         public var createdAt: Date
         public var createdBy: String
         public var deviceName: String
+        /// `generated` (or absent, for repositories created before the field),
+        /// `passphrase` or `none`.
+        public var encryption: RepositoryKeyMode?
+        /// Present for `passphrase`: parameters needed to derive the same key on
+        /// another Mac.
+        public var keyDerivation: PassphraseDerivation?
+        /// Present for `passphrase`: proves a passphrase without storing it.
+        public var passphraseVerifier: PassphraseVerifier?
     }
 
     public let layout: Layout
+    /// Encryption mode of this repository. Nodes and manifests follow it as
+    /// well, so an unencrypted repository is readable end to end.
+    public let keyMode: RepositoryKeyMode
     private let cloudAccess: CloudAccessCoordinator
     /// Optional plaintext validation for existing objects. Production passes
     /// `ObjectEncoder.decode`; without it, an existing upload-confirmed object is
@@ -184,6 +199,7 @@ public struct CloudObjectStoreV3: Sendable {
         root: URL,
         deviceID: String,
         masterKey: Data,
+        keyMode: RepositoryKeyMode = .generated,
         access: CloudFileAccess = LocalFileAccess(),
         tracker: CloudUploadTracking = NoopUploadTracker(),
         uploadTimeout: TimeInterval = Self.defaultUploadTimeout,
@@ -196,6 +212,7 @@ public struct CloudObjectStoreV3: Sendable {
     ) {
         self.layout = Layout(root: root, deviceID: deviceID)
         self.masterKey = masterKey
+        self.keyMode = keyMode
         self.objectValidator = objectValidator
         self.localDurableIsUploaded = localDurableIsUploaded
         self.cloudAccess = CloudAccessCoordinator(
@@ -226,7 +243,13 @@ public struct CloudObjectStoreV3: Sendable {
     /// Creates the format file only when absent. An existing format.json is never
     /// rewritten: a transiently empty container must not re-initialise the store.
     @discardableResult
-    public func prepare(deviceName: String, createdAt: Date = Date()) async throws -> FormatFile {
+    public func prepare(
+        deviceName: String,
+        createdAt: Date = Date(),
+        keyMode: RepositoryKeyMode? = nil,
+        keyDerivation: PassphraseDerivation? = nil,
+        passphraseVerifier: PassphraseVerifier? = nil
+    ) async throws -> FormatFile {
         try await cloudAccess.ensureDirectory(layout.deviceRoot)
         try await cloudAccess.ensureDirectory(
             layout.deviceRoot.appendingPathComponent("objects", isDirectory: true)
@@ -251,14 +274,25 @@ public struct CloudObjectStoreV3: Sendable {
                 // invitation to re-initialise the store over it.
                 throw CloudObjectStoreV3Error.notConfirmed("format.json 不可解析")
             }
+            let storedMode = decoded.encryption ?? .generated
+            guard storedMode == self.keyMode else {
+                throw CloudObjectStoreV3Error.repositoryModeMismatch(
+                    expected: self.keyMode.description,
+                    found: storedMode.description
+                )
+            }
             try await registerDeviceIfNeeded(name: deviceName, at: createdAt)
             return decoded
         }
+        let mode = keyMode ?? self.keyMode
         let created = FormatFile(
             format: CloudFormatV3.version,
             createdAt: createdAt,
             createdBy: deviceName,
-            deviceName: deviceName
+            deviceName: deviceName,
+            encryption: mode,
+            keyDerivation: keyDerivation,
+            passphraseVerifier: passphraseVerifier
         )
         let data = try JSONEncoder().encode(created)
         try await cloudAccess.writeAtomically(data, to: layout.formatFile)
@@ -341,11 +375,13 @@ public struct CloudObjectStoreV3: Sendable {
             // Same identity must mean same bytes; otherwise the tree is not
             // content addressed and we refuse to continue silently. Sealed bytes
             // are randomized per nonce, so compare the decrypted node.
-            let plaintext = try? CryptoBox.open(
-                data,
-                masterKey: masterKey,
-                context: Self.nodeContext(node.nodeID)
-            )
+            let plaintext = keyMode.isEncrypted
+                ? (try? CryptoBox.open(
+                    data,
+                    masterKey: masterKey,
+                    context: Self.nodeContext(node.nodeID)
+                ))
+                : data
             let existing = plaintext.flatMap { try? JSONDecoder().decode(DirectoryNode.self, from: $0) }
             if existing == node {
                 // An existing node may still be in the provider's upload queue.
@@ -355,16 +391,21 @@ public struct CloudObjectStoreV3: Sendable {
             throw CloudObjectStoreV3Error.nodeMissing(node.nodeID)
         }
         let plaintext = try node.v3Payload()
-        let sealed = try CryptoBox.seal(
-            plaintext,
-            masterKey: masterKey,
-            context: Self.nodeContext(node.nodeID)
-        )
+        let stored: Data
+        if keyMode.isEncrypted {
+            stored = try CryptoBox.seal(
+                plaintext,
+                masterKey: masterKey,
+                context: Self.nodeContext(node.nodeID)
+            )
+        } else {
+            stored = plaintext
+        }
         try await cloudAccess.ensureDirectory(destination.deletingLastPathComponent())
-        try await cloudAccess.writeAtomically(sealed, to: destination)
+        try await cloudAccess.writeAtomically(stored, to: destination)
         try await confirmAndRelease(
             destination,
-            expectedHash: CanonicalHashing.sha256Hex(sealed)
+            expectedHash: CanonicalHashing.sha256Hex(stored)
         )
         return true
     }
@@ -375,6 +416,9 @@ public struct CloudObjectStoreV3: Sendable {
             throw CloudObjectStoreV3Error.nodeMissing(nodeID)
         }
         let data = try await readStrict(url)
+        guard keyMode.isEncrypted else {
+            return try JSONDecoder().decode(DirectoryNode.self, from: data)
+        }
         let plaintext: Data
         do {
             plaintext = try CryptoBox.open(

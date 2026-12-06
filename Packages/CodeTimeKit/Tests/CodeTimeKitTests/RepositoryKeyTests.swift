@@ -1,5 +1,6 @@
 import XCTest
 @testable import BackupEngine
+@testable import SharedModels
 
 final class RepositoryKeyTests: XCTestCase {
     private func fastDerivation() -> PassphraseDerivation {
