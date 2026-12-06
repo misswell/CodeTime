@@ -37,6 +37,12 @@ iCloud Drive/CodeTime/v3/
 - 每台 Mac 写入自己的 `devices/<device-id>/` 命名空间，不覆盖其他设备。
 - 项目目录、对象文件名均为稳定 ID；不包含项目路径、用户名或明文哈希。
 - `nodes`、`manifests` 使用 AEAD 加密；`objects` 是已加密的数据块；`format.json` 与 commit marker 只含不敏感元数据。
+- 仓库的加密方式由 `format.json` 的 `encryption` 决定，有三种：
+  - `generated`（默认）：程序生成 256 位密钥，用户保存恢复密钥；
+  - `passphrase`：由用户口令经 PBKDF2-HMAC-SHA256（600,000 轮，16 字节盐）派生，`format.json` 只存盐、轮数与一个 HMAC 校验值；
+  - `none`：不加密。对象使用明文封装（format 3），ObjectID 为内容 SHA-256；仍做压缩与完整性校验。
+- 加密方式可以随时切换。切换不重写、不重传任何已发布数据：旧密钥用新密钥封装后写入 `format.json` 的 `previousKeys`，读取时按对象自身的封装格式选择对应密钥。因此切换前的版本保持原有保护，只有切换后创建的版本使用新方式。
+- 切换到 `none` 时没有新密钥可用于封装旧密钥：本机从 Keychain 保留的密钥历史继续读取旧版本，其他 Mac 需要旧恢复密钥才能读取这些版本；恢复流程会明确报告这一限制，而不是静默失败。
 
 ## 2. 数据块
 
@@ -62,6 +68,7 @@ magic "CTO3" | format u8 | keyVersion u16 | compression u8
 - LZFSE 仅在确实变小时保留，压缩算法与原始大小写入头部。
 - AEAD 的 AAD 包含头部与 ObjectID，防止对象被替换/错位。
 - 解密后校验明文长度与 SHA-256；失败即对象损坏。
+- 不加密仓库使用 format 3：`magic | 3 | compression | reserved | originalSize | plaintextSHA256 | body`，无 nonce 与 tag。读取时按对象自身的 format 选择密钥：加密对象只接受加密密钥，明文对象只接受 `none` 密钥，因此无法通过替换字节把加密仓库降级为明文。
 
 ## 4. 对象包（CTP3）
 

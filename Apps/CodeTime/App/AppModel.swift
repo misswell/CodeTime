@@ -1656,28 +1656,34 @@ final class AppModel: ObservableObject {
     }
 
     func loadRecoveryCandidates(
-        storageRoot: URL, recoveryKey: String, knownICloudRoot: Bool
+        storageRoot: URL, credential: RepositoryRecoveryCredential, knownICloudRoot: Bool
     ) async throws -> [RecoveryCandidate] {
         guard let service else { throw CodeTimeError.repositoryUnavailable("服务尚未就绪") }
-        let key = recoveryKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { throw CodeTimeError.unsupported("请先输入恢复密钥") }
+        guard !credential.isBlank else { throw CodeTimeError.unsupported("请先输入\(credential.displayName)") }
         recoveryImportNotice = nil
         recoveryCandidates = []
         v3RecoveryCandidates = []
         var failures: [String] = []
         do {
             v3RecoveryCandidates = try await service.v3RecoveryCandidates(
-                storageRoot: storageRoot, recoveryKeyText: key, knownICloudRoot: knownICloudRoot
+                storageRoot: storageRoot, credential: credential, knownICloudRoot: knownICloudRoot
             )
         } catch {
             try Task.checkCancellation()
             failures.append("v3 备份：\(error.localizedDescription)")
         }
-        do {
-            recoveryCandidates = try await service.cloudRecoveryCandidates(storageRoot: storageRoot, recoveryKeyText: key)
-        } catch {
-            try Task.checkCancellation()
-            failures.append("旧版备份：\(error.localizedDescription)")
+        // The legacy (Kopia) format only ever used an app-generated key, so a
+        // passphrase or unencrypted credential cannot open it. Skipping the probe
+        // is honest: the UI says so instead of reporting a decryption failure.
+        if case .recoveryKey(let text) = credential {
+            do {
+                recoveryCandidates = try await service.cloudRecoveryCandidates(
+                    storageRoot: storageRoot, recoveryKeyText: text
+                )
+            } catch {
+                try Task.checkCancellation()
+                failures.append("旧版备份：\(error.localizedDescription)")
+            }
         }
         if !failures.isEmpty {
             let detail = failures.joined(separator: "\n")
@@ -1691,12 +1697,12 @@ final class AppModel: ObservableObject {
 
     func verifyV3RecoveryCandidate(
         _ candidate: V3RecoveryProject, storageRoot: URL,
-        recoveryKey: String, knownICloudRoot: Bool
+        credential: RepositoryRecoveryCredential, knownICloudRoot: Bool
     ) async throws {
         guard let service else { throw CodeTimeError.repositoryUnavailable("服务尚未就绪") }
         let candidates = try await service.v3RecoveryCandidates(
             storageRoot: storageRoot,
-            recoveryKeyText: recoveryKey.trimmingCharacters(in: .whitespacesAndNewlines),
+            credential: credential,
             knownICloudRoot: knownICloudRoot,
             verifyCandidateID: candidate.id
         )
@@ -1715,16 +1721,15 @@ final class AppModel: ObservableObject {
     func recoverV3Project(
         candidate: V3RecoveryProject,
         storageRoot: URL,
-        recoveryKey: String,
+        credential: RepositoryRecoveryCredential,
         destination: URL,
         knownICloudRoot: Bool
     ) async throws -> UUID {
         guard let service else { throw CodeTimeError.repositoryUnavailable("服务尚未就绪") }
-        let key = recoveryKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { throw CodeTimeError.unsupported("请先输入恢复密钥") }
+        guard !credential.isBlank else { throw CodeTimeError.unsupported("请先输入\(credential.displayName)") }
         let projectID = try await service.recoverV3Project(
             storageRoot: storageRoot,
-            recoveryKeyText: key,
+            credential: credential,
             candidate: candidate,
             destination: destination,
             knownICloudRoot: knownICloudRoot
@@ -1772,6 +1777,24 @@ final class AppModel: ObservableObject {
             style: failures.isEmpty ? .success : .warning
         )
         return imported
+    }
+
+    /// Changes the encryption mode for new versions. Existing versions keep the
+    /// protection they were published with.
+    func setEncryptionMode(_ mode: RepositoryKeyMode, passphrase: String?) async throws {
+        guard let service else { throw CodeTimeError.repositoryUnavailable("服务尚未就绪") }
+        let settings = try await service.setEncryptionMode(mode, passphrase: passphrase)
+        self.settings = settings
+        await refreshRecoveryKeyText()
+        await refreshAll(silent: true)
+    }
+
+    /// What this repository actually uses, read from `format.json`.
+    func refreshEncryptionMode() async {
+        guard let service else { return }
+        if let mode = await service.repositoryEncryptionMode(), mode != settings.keyMode {
+            settings.keyMode = mode
+        }
     }
 
     func installSecretsFromCloud(storageRoot: URL, recoveryKey: String) async throws {

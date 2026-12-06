@@ -196,7 +196,7 @@ public enum SnapshotRetentionPlanner {
 /// never changes its candidates or digests.
 public struct CloudGarbageCollector: Sendable {
     private let store: CloudGarbageCollectible
-    private let masterKey: Data
+    private let keyRing: RepositoryKeyRing
     private let deviceID: String
     private let index: CloudSnapshotIndex
     private let gracePeriod: TimeInterval
@@ -206,6 +206,26 @@ public struct CloudGarbageCollector: Sendable {
     public init(
         store: CloudGarbageCollectible,
         masterKey: Data,
+        keyMode: RepositoryKeyMode = .generated,
+        deviceID: String,
+        index: CloudSnapshotIndex,
+        gracePeriod: TimeInterval = 30 * 24 * 3600,
+        isSafeToCollect: @escaping @Sendable () async -> Bool = { true },
+        clock: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.init(
+            store: store,
+            keyRing: RepositoryKeyRing(
+                current: RepositoryKeyMaterial(mode: keyMode, masterKey: masterKey)
+            ),
+            deviceID: deviceID, index: index, gracePeriod: gracePeriod,
+            isSafeToCollect: isSafeToCollect, clock: clock
+        )
+    }
+
+    public init(
+        store: CloudGarbageCollectible,
+        keyRing: RepositoryKeyRing,
         deviceID: String,
         index: CloudSnapshotIndex,
         gracePeriod: TimeInterval = 30 * 24 * 3600,
@@ -213,7 +233,7 @@ public struct CloudGarbageCollector: Sendable {
         clock: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.store = store
-        self.masterKey = masterKey
+        self.keyRing = keyRing
         self.deviceID = deviceID
         self.index = index
         self.gracePeriod = max(0, gracePeriod)
@@ -783,7 +803,7 @@ public struct CloudGarbageCollector: Sendable {
         var referencedObjects = Set<String>()
         var referencedPacks = Set<String>()
         var referencedNodes = Set<String>()
-        let reader = CloudRestoreEngine(masterKey: masterKey, source: store)
+        let reader = CloudRestoreEngine(keyRing: keyRing, source: store)
 
         for candidate in candidates {
             let manifest: SnapshotManifest

@@ -12,7 +12,8 @@ public struct SnapshotFormatResolver: Sendable {
     public typealias LocalSnapshotProbe = @Sendable (String) async -> SnapshotRecordV3?
     public typealias LegacyProbe = @Sendable (String, UUID) async throws -> ResolvedSnapshot?
 
-    private let masterKey: Data
+    private let keyRing: RepositoryKeyRing
+    private var masterKey: Data { keyRing.current.masterKey }
     private let source: CloudObjectSource
     private let localSnapshotProbe: LocalSnapshotProbe
     private let legacyProbe: LegacyProbe
@@ -21,11 +22,28 @@ public struct SnapshotFormatResolver: Sendable {
     public init(
         masterKey: Data,
         source: CloudObjectSource,
+        keyMode: RepositoryKeyMode = .generated,
         localSnapshotProbe: @escaping LocalSnapshotProbe = { _ in nil },
         legacyProbe: @escaping LegacyProbe = { _, _ in nil },
         clock: @escaping @Sendable () -> Date = { Date() }
     ) {
-        self.masterKey = masterKey
+        self.init(
+            keyRing: RepositoryKeyRing(
+                current: RepositoryKeyMaterial(mode: keyMode, masterKey: masterKey)
+            ),
+            source: source, localSnapshotProbe: localSnapshotProbe,
+            legacyProbe: legacyProbe, clock: clock
+        )
+    }
+
+    public init(
+        keyRing: RepositoryKeyRing,
+        source: CloudObjectSource,
+        localSnapshotProbe: @escaping LocalSnapshotProbe = { _ in nil },
+        legacyProbe: @escaping LegacyProbe = { _, _ in nil },
+        clock: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.keyRing = keyRing
         self.source = source
         self.localSnapshotProbe = localSnapshotProbe
         self.legacyProbe = legacyProbe
@@ -71,7 +89,7 @@ public struct SnapshotFormatResolver: Sendable {
             let now = clock()
             let manifest: SnapshotManifest
             do {
-                manifest = try await CloudRestoreEngine(masterKey: masterKey, source: source)
+                manifest = try await CloudRestoreEngine(keyRing: keyRing, source: source)
                     .loadManifest(projectID: projectID, snapshotID: snapshotID)
             } catch {
                 // The commit is authoritative for existence; a bad manifest is
@@ -148,7 +166,7 @@ public struct SnapshotFormatResolver: Sendable {
             var status: RemoteSnapshotDiscoveryStatus = .discovered
             var rootNodeID = existing?.rootNodeID ?? ""
             do {
-                let manifest = try await CloudRestoreEngine(masterKey: masterKey, source: source)
+                let manifest = try await CloudRestoreEngine(keyRing: keyRing, source: source)
                     .loadManifest(projectID: projectID, snapshotID: commit.snapshotID)
                 rootNodeID = manifest.rootNodeID
                 status = .verified

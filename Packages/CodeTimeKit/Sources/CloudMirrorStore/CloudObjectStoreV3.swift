@@ -177,12 +177,62 @@ public struct CloudObjectStoreV3: Sendable {
         public var keyDerivation: PassphraseDerivation?
         /// Present for `passphrase`: proves a passphrase without storing it.
         public var passphraseVerifier: PassphraseVerifier?
+        /// Keys retired by an encryption-mode switch, newest first. A version
+        /// written before the switch is still sealed with its old key, so the
+        /// retired key travels here, sealed under the current key. Sealing the
+        /// key — not re-uploading every object — is what makes a switch cheap
+        /// and lossless.
+        public var previousKeys: [PreviousKeyRecord]?
+
+        public init(
+            format: Int,
+            createdAt: Date,
+            createdBy: String,
+            deviceName: String,
+            encryption: RepositoryKeyMode?,
+            keyDerivation: PassphraseDerivation? = nil,
+            passphraseVerifier: PassphraseVerifier? = nil,
+            previousKeys: [PreviousKeyRecord]? = nil
+        ) {
+            self.format = format
+            self.createdAt = createdAt
+            self.createdBy = createdBy
+            self.deviceName = deviceName
+            self.encryption = encryption
+            self.keyDerivation = keyDerivation
+            self.passphraseVerifier = passphraseVerifier
+            self.previousKeys = previousKeys
+        }
     }
 
+    /// One retired key. `sealedKey` is the retired master key sealed with the
+    /// key that replaced it; for a retired `none` mode there is no secret and
+    /// the field is nil.
+    public struct PreviousKeyRecord: Codable, Sendable, Equatable {
+        public var mode: RepositoryKeyMode
+        /// Sealed with the *current* key at the time of the switch.
+        public var sealedKey: Data?
+        public var retiredAt: Date
+
+        public init(mode: RepositoryKeyMode, sealedKey: Data?, retiredAt: Date = Date()) {
+            self.mode = mode
+            self.sealedKey = sealedKey
+            self.retiredAt = retiredAt
+        }
+    }
+
+    /// Context used when a retired key is sealed under the current one. Distinct
+    /// from node/manifest contexts so a sealed key can never be replayed as one.
+    public static let previousKeyContext = "v3:previous-key:v1"
+
     public let layout: Layout
+    /// Every key this repository can be read with. The first entry is the
+    /// current one and is the only key used for new writes; the rest keep
+    /// versions written before a mode switch readable.
+    public let keyRing: RepositoryKeyRing
     /// Encryption mode of this repository. Nodes and manifests follow it as
     /// well, so an unencrypted repository is readable end to end.
-    public let keyMode: RepositoryKeyMode
+    public var keyMode: RepositoryKeyMode { keyRing.mode }
     private let cloudAccess: CloudAccessCoordinator
     /// Optional plaintext validation for existing objects. Production passes
     /// `ObjectEncoder.decode`; without it, an existing upload-confirmed object is
@@ -190,7 +240,7 @@ public struct CloudObjectStoreV3: Sendable {
     private let objectValidator: (@Sendable (Data, String) -> Bool)?
     /// Nodes are plaintext file trees, so they are sealed like manifests: an
     /// iCloud file name alone must never reveal project structure.
-    private let masterKey: Data
+    private var masterKey: Data { keyRing.current.masterKey }
     /// Local mirrors have no iCloud confirmation step; their localDurable state is
     /// the durable state. iCloud-backed stores leave this false.
     private let localDurableIsUploaded: Bool
@@ -210,9 +260,33 @@ public struct CloudObjectStoreV3: Sendable {
         uploadDispositionOverride: (@Sendable (URL) async -> CloudAccessCoordinator.UploadDisposition)? = nil,
         localDurableIsUploaded: Bool = true
     ) {
+        self.init(
+            root: root, deviceID: deviceID,
+            keyRing: RepositoryKeyRing(current: RepositoryKeyMaterial(mode: keyMode, masterKey: masterKey)),
+            access: access, tracker: tracker, uploadTimeout: uploadTimeout,
+            eviction: eviction, evictionObserver: evictionObserver,
+            objectValidator: objectValidator, leaseManager: leaseManager,
+            uploadDispositionOverride: uploadDispositionOverride,
+            localDurableIsUploaded: localDurableIsUploaded
+        )
+    }
+
+    public init(
+        root: URL,
+        deviceID: String,
+        keyRing: RepositoryKeyRing,
+        access: CloudFileAccess = LocalFileAccess(),
+        tracker: CloudUploadTracking = NoopUploadTracker(),
+        uploadTimeout: TimeInterval = Self.defaultUploadTimeout,
+        eviction: ICloudEvictionManager? = nil,
+        evictionObserver: (@Sendable (EvictionOutcome) -> Void)? = nil,
+        objectValidator: (@Sendable (Data, String) -> Bool)? = nil,
+        leaseManager: LocalCopyLeaseManager = LocalCopyLeaseManager(),
+        uploadDispositionOverride: (@Sendable (URL) async -> CloudAccessCoordinator.UploadDisposition)? = nil,
+        localDurableIsUploaded: Bool = true
+    ) {
         self.layout = Layout(root: root, deviceID: deviceID)
-        self.masterKey = masterKey
-        self.keyMode = keyMode
+        self.keyRing = keyRing
         self.objectValidator = objectValidator
         self.localDurableIsUploaded = localDurableIsUploaded
         self.cloudAccess = CloudAccessCoordinator(
@@ -229,6 +303,27 @@ public struct CloudObjectStoreV3: Sendable {
 
     static func nodeContext(_ nodeID: String) -> String {
         "v3:node:\(nodeID)"
+    }
+
+    /// A node is sealed only while its key is an encrypted one; a node written
+    /// before a mode switch is opened with the key it was written with.
+    static func openNode(_ data: Data, nodeID: String, ring: RepositoryKeyRing) throws -> Data {
+        var lastError: Error?
+        for material in ring.materials where material.mode.isEncrypted {
+            do {
+                return try CryptoBox.open(
+                    data, masterKey: material.masterKey, context: nodeContext(nodeID)
+                )
+            } catch {
+                lastError = error
+            }
+        }
+        // An unencrypted repository writes nodes as plaintext JSON.
+        if ring.materials.contains(where: { !$0.mode.isEncrypted }),
+           (try? JSONDecoder().decode(DirectoryNode.self, from: data)) != nil {
+            return data
+        }
+        throw lastError ?? CloudObjectStoreV3Error.notConfirmed("节点解密失败：\(nodeID)")
     }
 
     /// Confirms the upload and, when configured, releases the local iCloud copy.
@@ -305,6 +400,49 @@ public struct CloudObjectStoreV3: Sendable {
         return try JSONDecoder().decode(FormatFile.self, from: data)
     }
 
+    /// Rewrites `format.json` for an encryption-mode switch. This is the only
+    /// writer of an existing format file: the mode and the sealed history of
+    /// retired keys must change together, and a reader must never see a format
+    /// that claims a mode whose key is not yet published.
+    ///
+    /// Ordering is deliberate: the new key is installed in the Keychain first,
+    /// then this file is replaced atomically. A crash before the write leaves the
+    /// old format and the old key authoritative; a crash after it leaves a
+    /// format whose current key is already local.
+    public func rewriteFormatForModeSwitch(
+        previousKeys: [PreviousKeyRecord],
+        keyDerivation: PassphraseDerivation?,
+        passphraseVerifier: PassphraseVerifier?
+    ) async throws {
+        guard let existing = try await readFormat() else {
+            throw CloudObjectStoreV3Error.notConfirmed("format.json 缺失，无法切换加密方式")
+        }
+        var updated = existing
+        updated.encryption = keyMode
+        updated.keyDerivation = keyDerivation
+        updated.passphraseVerifier = passphraseVerifier
+        updated.previousKeys = previousKeys.isEmpty ? nil : previousKeys
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try await cloudAccess.writeAtomically(try encoder.encode(updated), to: layout.formatFile)
+        try await cloudAccess.waitForUpload(layout.formatFile)
+    }
+
+    /// Reads `format.json` without opening a store. Recovery must learn the
+    /// repository's encryption mode *before* it can build a key, and a wrong
+    /// mode would otherwise be refused by `prepare` before anything is read.
+    public static func readFormatFile(
+        root: URL,
+        access: any CloudFileAccess = LocalFileAccess()
+    ) async throws -> FormatFile? {
+        let url = root.appendingPathComponent(CloudFormatV3.formatFile)
+        guard let data = try? await access.read(url) else { return nil }
+        guard let decoded = try? JSONDecoder().decode(FormatFile.self, from: data) else {
+            throw CloudObjectStoreV3Error.notConfirmed("format.json 不可解析")
+        }
+        return decoded
+    }
+
     // MARK: - Objects
 
     public func hasObject(_ objectID: String) async throws -> Bool {
@@ -375,14 +513,8 @@ public struct CloudObjectStoreV3: Sendable {
             // Same identity must mean same bytes; otherwise the tree is not
             // content addressed and we refuse to continue silently. Sealed bytes
             // are randomized per nonce, so compare the decrypted node.
-            let plaintext = keyMode.isEncrypted
-                ? (try? CryptoBox.open(
-                    data,
-                    masterKey: masterKey,
-                    context: Self.nodeContext(node.nodeID)
-                ))
-                : data
-            let existing = plaintext.flatMap { try? JSONDecoder().decode(DirectoryNode.self, from: $0) }
+            let existing = (try? Self.openNode(data, nodeID: node.nodeID, ring: keyRing))
+                .flatMap { try? JSONDecoder().decode(DirectoryNode.self, from: $0) }
             if existing == node {
                 // An existing node may still be in the provider's upload queue.
                 try await cloudAccess.waitForUpload(destination)
@@ -416,16 +548,9 @@ public struct CloudObjectStoreV3: Sendable {
             throw CloudObjectStoreV3Error.nodeMissing(nodeID)
         }
         let data = try await readStrict(url)
-        guard keyMode.isEncrypted else {
-            return try JSONDecoder().decode(DirectoryNode.self, from: data)
-        }
         let plaintext: Data
         do {
-            plaintext = try CryptoBox.open(
-                data,
-                masterKey: masterKey,
-                context: Self.nodeContext(nodeID)
-            )
+            plaintext = try Self.openNode(data, nodeID: nodeID, ring: keyRing)
         } catch {
             throw CloudObjectStoreV3Error.notConfirmed("节点解密失败：\(nodeID)")
         }

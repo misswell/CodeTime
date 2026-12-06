@@ -78,10 +78,24 @@ public struct RemoteIntegrityVerifier: Sendable {
     private let encoder: ObjectEncoder
     private let packCache: ValidatedPackCache
 
-    public init(masterKey: Data, source: CloudObjectSource, keyVersion: UInt16 = 1) {
-        self.masterKey = masterKey
+    public init(
+        masterKey: Data,
+        source: CloudObjectSource,
+        keyVersion: UInt16 = 1,
+        keyMode: RepositoryKeyMode = .generated
+    ) {
+        self.init(
+            keyRing: RepositoryKeyRing(
+                current: RepositoryKeyMaterial(mode: keyMode, masterKey: masterKey)
+            ),
+            source: source, keyVersion: keyVersion
+        )
+    }
+
+    public init(keyRing: RepositoryKeyRing, source: CloudObjectSource, keyVersion: UInt16 = 1) {
+        self.masterKey = keyRing.current.masterKey
         self.source = source
-        self.encoder = ObjectEncoder(masterKey: masterKey, keyVersion: keyVersion)
+        self.encoder = ObjectEncoder(keyRing: keyRing, keyVersion: keyVersion)
         self.packCache = ValidatedPackCache(limit: 3)
     }
 

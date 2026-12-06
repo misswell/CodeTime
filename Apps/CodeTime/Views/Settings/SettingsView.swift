@@ -678,6 +678,7 @@ private struct SecuritySettingsView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 14) {
+                EncryptionModeCard()
                 SettingsCard(title: "恢复密钥", subtitle: "恢复密钥等同于云端备份的最高访问凭据，请离线保存。") {
                     HStack {
                         Image(systemName: "key.horizontal.fill")
@@ -718,6 +719,169 @@ private struct SecuritySettingsView: View {
             .padding(.bottom, 10)
             .frame(maxWidth: 820)
             .frame(maxWidth: .infinity)
+        }
+    }
+}
+
+/// Encryption mode for the cloud repository. Three sources are supported:
+/// an app-generated key (default), a passphrase the user remembers, and no
+/// encryption at all. Switching is lossless: published versions keep the
+/// protection they were written with, and only new versions use the new mode.
+private struct EncryptionModeCard: View {
+    @EnvironmentObject var model: AppModel
+
+    @State private var selection: RepositoryKeyMode = .generated
+    @State private var passphrase = ""
+    @State private var confirmation = ""
+    @State private var isApplying = false
+    @State private var errorMessage: String?
+    @State private var showUnencryptedWarning = false
+
+    private var currentMode: RepositoryKeyMode { model.settings.keyMode }
+    private var needsConfirmation: Bool { selection != currentMode }
+
+    private var canApply: Bool {
+        guard needsConfirmation, !isApplying else { return false }
+        if selection == .passphrase {
+            let text = passphrase.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !text.isEmpty && text == confirmation.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return true
+    }
+
+    var body: some View {
+        SettingsCard(
+            title: "加密方式",
+            subtitle: "决定之后新版本如何加密。已发布的版本保持原有保护，不会被重写。"
+        ) {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(RepositoryKeyMode.allCases, id: \.self) { mode in
+                    Button {
+                        selection = mode
+                        errorMessage = nil
+                    } label: {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: selection == mode ? "largecircle.fill.circle" : "circle")
+                                .foregroundStyle(selection == mode ? CT.accent : Color.secondary)
+                                .padding(.top, 1)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(mode.displayName)
+                                        .font(.callout.weight(.medium))
+                                    if mode == currentMode {
+                                        Text("当前")
+                                            .font(.caption2.weight(.semibold))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1)
+                                            .background(Capsule().fill(CT.accent.opacity(0.15)))
+                                            .foregroundStyle(CT.accent)
+                                    }
+                                }
+                                Text(explanation(for: mode))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isApplying)
+                }
+
+                if selection == .passphrase && selection != currentMode {
+                    VStack(alignment: .leading, spacing: 6) {
+                        SecureField("备份口令", text: $passphrase)
+                            .textFieldStyle(.roundedBorder)
+                        SecureField("再次输入口令", text: $confirmation)
+                            .textFieldStyle(.roundedBorder)
+                        Text("口令只保存在本机 Keychain，用于自动备份时派生密钥。忘记口令且本机 Keychain 不可用时，备份无法解密。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                if selection == .none && selection != currentMode {
+                    Text("不加密后，任何能访问 iCloud Drive 中 Temvra 目录的人都能直接读取备份内容。已有的加密版本仍受原密钥保护。")
+                        .font(.caption)
+                        .foregroundStyle(CT.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if needsConfirmation {
+                    Text("切换只影响之后创建的版本；旧版本仍用当时的密钥加密，读取时会自动使用对应密钥。")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(CT.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                HStack {
+                    Spacer()
+                    if isApplying {
+                        ProgressView().controlSize(.small)
+                    }
+                    Button("应用加密方式") {
+                        if selection == .none {
+                            showUnencryptedWarning = true
+                        } else {
+                            Task { await apply() }
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canApply)
+                }
+            }
+            .alert("确认切换为不加密？", isPresented: $showUnencryptedWarning) {
+                Button("取消", role: .cancel) {}
+                Button("切换为不加密", role: .destructive) {
+                    Task { await apply() }
+                }
+            } message: {
+                Text("之后的新版本会以明文存放，任何能访问 iCloud Drive 中 Temvra 目录的人都能读取。已发布的加密版本不受影响。")
+            }
+            .onAppear {
+                selection = currentMode
+            }
+            .onChange(of: model.settings.keyMode) { _, newValue in
+                if !isApplying { selection = newValue }
+            }
+        }
+    }
+
+    private func explanation(for mode: RepositoryKeyMode) -> String {
+        switch mode {
+        case .generated:
+            return "程序生成 256 位密钥并给出恢复密钥。安全性最高，需要妥善保存恢复密钥。"
+        case .passphrase:
+            return "用你自己的口令派生密钥。换机时只需记住口令，口令越复杂越安全。"
+        case .none:
+            return "不加密，只做压缩与完整性校验。适合备份内容本身不敏感、更在意可读性的情况。"
+        }
+    }
+
+    private func apply() async {
+        isApplying = true
+        errorMessage = nil
+        defer { isApplying = false }
+        do {
+            try await model.setEncryptionMode(
+                selection,
+                passphrase: selection == .passphrase ? passphrase : nil
+            )
+            passphrase = ""
+            confirmation = ""
+            model.showToast("加密方式已切换为「\(selection.displayName)」", style: .success)
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 }

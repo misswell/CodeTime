@@ -86,8 +86,23 @@ public struct ObjectEncoderLimits: Sendable, Equatable {
     public static let `default` = ObjectEncoderLimits()
 }
 
+/// One key a repository can be read with, plus the hasher that names its objects.
+private struct ObjectKeyProfile: Sendable {
+    let mode: RepositoryKeyMode
+    let masterKey: Data
+    let hasher: ContentHasher
+
+    init(mode: RepositoryKeyMode, masterKey: Data) {
+        self.mode = mode
+        self.masterKey = masterKey
+        self.hasher = ContentHasher(masterKey: masterKey, mode: mode)
+    }
+}
+
 public struct ObjectEncoder: Sendable {
-    private let masterKey: Data
+    /// The current key is first; the rest are keys this repository used before a
+    /// mode switch. New objects only ever use the first profile.
+    private let profiles: [ObjectKeyProfile]
     private let hasher: ContentHasher
     /// Whether objects are encrypted. Unencrypted objects are readable by
     /// anyone with access to the repository; they keep compression, size limits
@@ -99,6 +114,8 @@ public struct ObjectEncoder: Sendable {
     public let compressionThreshold: Int
     public let limits: ObjectEncoderLimits
 
+    private var masterKey: Data { profiles[0].masterKey }
+
     public init(
         masterKey: Data,
         keyVersion: UInt16 = 1,
@@ -106,9 +123,25 @@ public struct ObjectEncoder: Sendable {
         limits: ObjectEncoderLimits = .default,
         mode: RepositoryKeyMode = .generated
     ) {
-        self.masterKey = masterKey
-        self.mode = mode
-        self.hasher = ContentHasher(masterKey: masterKey, mode: mode)
+        self.init(
+            keyRing: RepositoryKeyRing(current: RepositoryKeyMaterial(mode: mode, masterKey: masterKey)),
+            keyVersion: keyVersion,
+            compressionThreshold: compressionThreshold,
+            limits: limits
+        )
+    }
+
+    /// Reads with every key in the ring, writes only with the current one.
+    public init(
+        keyRing: RepositoryKeyRing,
+        keyVersion: UInt16 = 1,
+        compressionThreshold: Int = 1024,
+        limits: ObjectEncoderLimits = .default
+    ) {
+        let profiles = keyRing.materials.map { ObjectKeyProfile(mode: $0.mode, masterKey: $0.masterKey) }
+        self.profiles = profiles
+        self.hasher = profiles[0].hasher
+        self.mode = profiles[0].mode
         self.keyVersion = keyVersion
         self.compressionThreshold = compressionThreshold
         self.limits = limits
@@ -120,7 +153,7 @@ public struct ObjectEncoder: Sendable {
 
     /// The object key is derived per key version. Key version therefore actually
     /// participates in HKDF instead of being a decorative header field.
-    private func objectKey(for version: UInt16) -> SymmetricKey {
+    private func objectKey(for version: UInt16, masterKey: Data) -> SymmetricKey {
         CryptoBox.deriveKey(
             masterKey: masterKey,
             salt: Data("codetime.v3.object".utf8),
@@ -135,13 +168,14 @@ public struct ObjectEncoder: Sendable {
     /// `formatVersion: 1` exists only for compatibility tests/migration fixtures;
     /// production always writes version 2.
     func encode(chunk: Data, formatVersion: UInt8) throws -> EncodedObject {
-        if !mode.isEncrypted {
-            return try encodePlaintext(chunk: chunk)
+        let profile = profiles[0]
+        if !profile.mode.isEncrypted {
+            return try encodePlaintext(chunk: chunk, profile: profile)
         }
         guard formatVersion == 1 || formatVersion == 2 else {
             throw ObjectCodecError.unsupportedFormat(formatVersion)
         }
-        let objectID = hasher.objectID(forChunk: chunk)
+        let objectID = profile.hasher.objectID(forChunk: chunk)
         let originalSize = chunk.count
 
         var body = chunk
@@ -181,7 +215,7 @@ public struct ObjectEncoder: Sendable {
         }
         let sealed = try AES.GCM.seal(
             authenticatedBody,
-            using: objectKey(for: keyVersion),
+            using: objectKey(for: keyVersion, masterKey: profile.masterKey),
             nonce: nonce,
             authenticating: header + Data(objectID.utf8)
         )
@@ -202,6 +236,12 @@ public struct ObjectEncoder: Sendable {
 
     /// Decodes and proves the object is the one we asked for.
     /// `expectingSize` is optional; when supplied a mismatch is an error.
+    ///
+    /// The object's own envelope decides which key can open it: a plaintext
+    /// object needs a `none` profile, an encrypted object needs the key it was
+    /// sealed with. Every profile in the ring is tried, so a repository that
+    /// changed its encryption mode still reads the versions written before the
+    /// switch. New writes never use a historical profile.
     public func decode(_ payload: Data, objectID: String, expectingSize: Int? = nil) throws -> Data {
         guard payload.count >= 5 else {
             throw ObjectCodecError.tooShort(payload.count)
@@ -211,9 +251,39 @@ public struct ObjectEncoder: Sendable {
         }
         let base = payload.startIndex
         let formatVersion = payload[base + 4]
-        if formatVersion == ObjectEnvelope.plaintextFormatVersion {
-            return try decodePlaintext(payload, objectID: objectID, expectingSize: expectingSize)
+        let isPlaintext = formatVersion == ObjectEnvelope.plaintextFormatVersion
+        let candidates = profiles.filter { $0.mode.isEncrypted != isPlaintext }
+        guard !candidates.isEmpty else {
+            throw ObjectCodecError.encryptionMismatch
         }
+        var firstFailure: ObjectCodecError?
+        for profile in candidates {
+            do {
+                return isPlaintext
+                    ? try decodePlaintext(payload, objectID: objectID, expectingSize: expectingSize, profile: profile)
+                    : try decodeEncrypted(payload, objectID: objectID, expectingSize: expectingSize, profile: profile)
+            } catch let error as ObjectCodecError {
+                // A wrong key only ever fails to authenticate; anything else is a
+                // real defect in the bytes and must be reported even if another
+                // key happens to open them.
+                if case .decryptionFailed = error {
+                    firstFailure = firstFailure ?? error
+                    continue
+                }
+                throw error
+            }
+        }
+        throw firstFailure ?? ObjectCodecError.decryptionFailed
+    }
+
+    private func decodeEncrypted(
+        _ payload: Data,
+        objectID: String,
+        expectingSize: Int?,
+        profile: ObjectKeyProfile
+    ) throws -> Data {
+        let base = payload.startIndex
+        let formatVersion = payload[base + 4]
         // A truncated or hostile header must fail as an error, never trap while
         // reading it. The version decides which minimum applies.
         let minimumHeader = formatVersion == ObjectEnvelope.legacyFormatVersion
@@ -221,9 +291,6 @@ public struct ObjectEncoder: Sendable {
             : ObjectEnvelope.headerSize
         guard payload.count >= minimumHeader + 16 else {
             throw ObjectCodecError.tooShort(payload.count)
-        }
-        guard mode.isEncrypted else {
-            throw ObjectCodecError.encryptionMismatch
         }
         guard formatVersion == 1 || formatVersion == 2 else {
             throw ObjectCodecError.unsupportedFormat(formatVersion)
@@ -262,7 +329,10 @@ public struct ObjectEncoder: Sendable {
         do {
             opened = try AES.GCM.open(
                 sealed,
-                using: objectKey(for: formatVersion == 1 ? 1 : storedKeyVersion),
+                using: objectKey(
+                    for: formatVersion == 1 ? 1 : storedKeyVersion,
+                    masterKey: profile.masterKey
+                ),
                 authenticating: header + Data(objectID.utf8)
             )
         } catch {
@@ -303,7 +373,7 @@ public struct ObjectEncoder: Sendable {
         if let expectingSize, expectingSize != chunk.count {
             throw ObjectCodecError.sizeMismatch(expected: expectingSize, actual: chunk.count)
         }
-        guard hasher.objectID(forChunk: chunk) == objectID else {
+        guard profile.hasher.objectID(forChunk: chunk) == objectID else {
             throw ObjectCodecError.plaintextHashMismatch
         }
         return chunk
@@ -311,8 +381,8 @@ public struct ObjectEncoder: Sendable {
 
     // MARK: - Unencrypted objects
 
-    private func encodePlaintext(chunk: Data) throws -> EncodedObject {
-        let objectID = hasher.objectID(forChunk: chunk)
+    private func encodePlaintext(chunk: Data, profile: ObjectKeyProfile) throws -> EncodedObject {
+        let objectID = profile.hasher.objectID(forChunk: chunk)
         let originalSize = chunk.count
         var body = chunk
         var compression = ObjectEnvelope.CompressionKind.none
@@ -349,11 +419,9 @@ public struct ObjectEncoder: Sendable {
     private func decodePlaintext(
         _ payload: Data,
         objectID: String,
-        expectingSize: Int?
+        expectingSize: Int?,
+        profile: ObjectKeyProfile
     ) throws -> Data {
-        guard !mode.isEncrypted else {
-            throw ObjectCodecError.encryptionMismatch
-        }
         // The full header must be present before any offset is read from it.
         guard payload.count >= ObjectEnvelope.plaintextHeaderSize else {
             throw ObjectCodecError.tooShort(payload.count)
@@ -394,7 +462,7 @@ public struct ObjectEncoder: Sendable {
         if let expectingSize, expectingSize != chunk.count {
             throw ObjectCodecError.sizeMismatch(expected: expectingSize, actual: chunk.count)
         }
-        guard hasher.objectID(forChunk: chunk) == objectID else {
+        guard profile.hasher.objectID(forChunk: chunk) == objectID else {
             throw ObjectCodecError.plaintextHashMismatch
         }
         return chunk

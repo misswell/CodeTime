@@ -30,6 +30,9 @@ public final class KeychainStore: MasterKeyProviding, RepositoryPasswordProvidin
         /// same key after a restart. It never leaves the local Keychain.
         static let passphrase = "repository-passphrase"
         static let passphraseDerivation = "repository-passphrase-derivation"
+        /// Keys this repository used before an encryption-mode switch, so
+        /// versions written earlier stay readable without re-uploading them.
+        static let keyRingHistory = "repository-key-ring-history"
     }
 
     public init(service: String = "com.codetime.app") {
@@ -205,6 +208,26 @@ public final class KeychainStore: MasterKeyProviding, RepositoryPasswordProvidin
         delete(account: Account.masterKey)
         delete(account: Account.repositoryPassword)
         delete(account: Account.preRecoveryMasterKey)
+        delete(account: Account.passphrase)
+        delete(account: Account.passphraseDerivation)
+        delete(account: Account.keyRingHistory)
+    }
+
+    /// Keys retired by an encryption-mode switch, newest first. They are kept in
+    /// the Keychain only; nothing about them is ever written to iCloud.
+    public func keyRingHistory() -> [RepositoryKeyMaterial] {
+        guard let data = load(account: Account.keyRingHistory),
+              let decoded = try? JSONDecoder().decode([RepositoryKeyMaterial].self, from: data)
+        else { return [] }
+        return decoded
+    }
+
+    public func storeKeyRingHistory(_ history: [RepositoryKeyMaterial]) throws {
+        if history.isEmpty {
+            delete(account: Account.keyRingHistory)
+            return
+        }
+        try save(try JSONEncoder().encode(history), account: Account.keyRingHistory)
     }
 
     public func markRecoveryKeyAcknowledged() {

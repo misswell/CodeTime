@@ -174,8 +174,9 @@ public struct CloudRestoreReport: Sendable, Equatable {
 /// manifest's content hash before the destination is touched, so a failed or
 /// interrupted restore leaves the user's existing tree exactly as it was.
 public struct CloudRestoreEngine: Sendable {
-    private let masterKey: Data
-    private let keyMode: RepositoryKeyMode
+    private let keyRing: RepositoryKeyRing
+    private var masterKey: Data { keyRing.current.masterKey }
+    private var keyMode: RepositoryKeyMode { keyRing.mode }
     let source: CloudObjectSource
     private let options: RestoreOptions
     private let chunker: ChunkerConfig
@@ -187,8 +188,21 @@ public struct CloudRestoreEngine: Sendable {
         options: RestoreOptions = .default,
         chunker: ChunkerConfig = .default
     ) {
-        self.masterKey = masterKey
-        self.keyMode = keyMode
+        self.init(
+            keyRing: RepositoryKeyRing(
+                current: RepositoryKeyMaterial(mode: keyMode, masterKey: masterKey)
+            ),
+            source: source, options: options, chunker: chunker
+        )
+    }
+
+    public init(
+        keyRing: RepositoryKeyRing,
+        source: CloudObjectSource,
+        options: RestoreOptions = .default,
+        chunker: ChunkerConfig = .default
+    ) {
+        self.keyRing = keyRing
         self.source = source
         self.options = options
         self.chunker = chunker
@@ -196,6 +210,26 @@ public struct CloudRestoreEngine: Sendable {
 
     public static func manifestContext(projectID: UUID, snapshotID: String) -> String {
         "v3:manifest:\(projectID.uuidString):\(snapshotID)"
+    }
+
+    /// A manifest written before a mode switch is still sealed with the key that
+    /// was current then. A plaintext manifest is only accepted when the ring
+    /// contains the unencrypted key, so a downgrade cannot be forged by simply
+    /// replacing the bytes with JSON.
+    static func openManifest(_ payload: Data, context: String, ring: RepositoryKeyRing) throws -> Data {
+        var lastError: Error?
+        for material in ring.materials where material.mode.isEncrypted {
+            do {
+                return try CryptoBox.open(payload, masterKey: material.masterKey, context: context)
+            } catch {
+                lastError = error
+            }
+        }
+        if ring.materials.contains(where: { !$0.mode.isEncrypted }),
+           (try? JSONDecoder().decode(SnapshotManifest.self, from: payload)) != nil {
+            return payload
+        }
+        throw lastError ?? CloudRestoreError.manifestCorrupt
     }
 
     // MARK: - Manifest
@@ -216,18 +250,16 @@ public struct CloudRestoreEngine: Sendable {
             throw CloudRestoreError.manifestHashMismatch
         }
         let plaintext: Data
-        if keyMode.isEncrypted {
-            do {
-                plaintext = try CryptoBox.open(
-                    payload,
-                    masterKey: masterKey,
-                    context: Self.manifestContext(projectID: commit.projectID, snapshotID: commit.snapshotID)
-                )
-            } catch {
-                throw CloudRestoreError.manifestCorrupt
-            }
-        } else {
-            plaintext = payload
+        do {
+            plaintext = try Self.openManifest(
+                payload,
+                context: Self.manifestContext(
+                    projectID: commit.projectID, snapshotID: commit.snapshotID
+                ),
+                ring: keyRing
+            )
+        } catch {
+            throw CloudRestoreError.manifestCorrupt
         }
         let manifest = try JSONDecoder().decode(SnapshotManifest.self, from: plaintext)
         guard manifest.digestMatches else {
@@ -262,7 +294,9 @@ public struct CloudRestoreEngine: Sendable {
 
     /// Verify every file from the store without writing a destination.
     public func verifyRecoveryTree(_ manifest: SnapshotManifest) async throws {
-        let verifier = RemoteIntegrityVerifier(masterKey: masterKey, source: source, keyVersion: manifest.keyVersion)
+        let verifier = RemoteIntegrityVerifier(
+            keyRing: keyRing, source: source, keyVersion: manifest.keyVersion
+        )
         try await visitRecoveryFiles(manifest) { file in
             var hash = SHA256()
             var size: Int64 = 0
@@ -772,7 +806,7 @@ public struct CloudRestoreEngine: Sendable {
         } else {
             payload = try await source.readObject(chunk.objectID)
         }
-        let data = try ObjectEncoder(masterKey: masterKey).decode(
+        let data = try ObjectEncoder(keyRing: keyRing).decode(
             payload,
             objectID: chunk.objectID,
             expectingSize: Int(chunk.plaintextSize)

@@ -37,6 +37,8 @@ public enum CloudRecoveryV3 {
     public static func scan(
         root: URL,
         masterKey: Data,
+        keyMode: RepositoryKeyMode = .generated,
+        keyRing: RepositoryKeyRing? = nil,
         access: any CloudFileAccess = LocalFileAccess(),
         eviction: ICloudEvictionManager? = nil,
         leaseManager: LocalCopyLeaseManager = LocalCopyLeaseManager(),
@@ -59,8 +61,11 @@ public enum CloudRecoveryV3 {
             try Task.checkCancellation()
             let deviceID = deviceURL.lastPathComponent
             if let onlyCandidateID, !onlyCandidateID.hasPrefix(deviceID + "-") { continue }
+            let ring = keyRing ?? RepositoryKeyRing(
+                current: RepositoryKeyMaterial(mode: keyMode, masterKey: masterKey)
+            )
             let store = CloudObjectStoreV3(
-                root: root, deviceID: deviceID, masterKey: masterKey,
+                root: root, deviceID: deviceID, keyRing: ring,
                 access: access, eviction: eviction, leaseManager: leaseManager,
                 localDurableIsUploaded: !(access is ICloudCoordinatedFileAccess)
             )
@@ -82,7 +87,7 @@ public enum CloudRecoveryV3 {
                     candidate.latestBackupAt = latest.committedAt
                     candidate.latestFileCount = latest.fileCount
                     candidate.latestBytes = latest.totalBytes
-                    let reader = CloudRestoreEngine(masterKey: masterKey, source: store)
+                    let reader = CloudRestoreEngine(keyRing: ring, source: store)
                     let manifest = try await reader.loadManifest(projectID: projectID, snapshotID: latest.snapshotID)
                     guard latest.projectID == projectID, latest.deviceID == deviceID,
                           manifest.projectID == projectID, manifest.snapshotID == latest.snapshotID,
@@ -151,9 +156,12 @@ public enum CloudRecoveryV3 {
         deviceID: String,
         projectID: UUID,
         masterKey: Data,
+        keyMode: RepositoryKeyMode = .generated,
         access: any CloudFileAccess = LocalFileAccess()
     ) async throws -> [SnapshotCommit] {
-        let store = CloudObjectStoreV3(root: root, deviceID: deviceID, masterKey: masterKey, access: access)
+        let store = CloudObjectStoreV3(
+            root: root, deviceID: deviceID, masterKey: masterKey, keyMode: keyMode, access: access
+        )
         return try await store.strictCommits(projectID: projectID)
             .sorted { $0.committedAt > $1.committedAt }
     }

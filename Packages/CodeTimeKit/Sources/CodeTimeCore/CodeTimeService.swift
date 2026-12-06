@@ -698,6 +698,16 @@ public actor CodeTimeService {
         }
     }
 
+    /// The current key plus every key retired by an encryption-mode switch.
+    /// Writes only ever use the first entry; reads try all of them so versions
+    /// written before a switch stay readable without being re-uploaded.
+    func repositoryKeyRing(settings: AppSettings) throws -> RepositoryKeyRing {
+        let key = try repositoryKey(settings: settings)
+        let current = RepositoryKeyMaterial(mode: key.mode, masterKey: key.masterKey)
+        let local = keychain.keyRingHistory().filter { $0 != current }
+        return RepositoryKeyRing(current: current, previous: local)
+    }
+
     func currentV3Store() async throws -> CloudObjectStoreV3 {
         let settings = try await currentSettings()
         _ = try await ensureV3Runtime(settings: settings)
@@ -711,14 +721,12 @@ public actor CodeTimeService {
         let eviction: ICloudEvictionManager? = location?.coordinated == true
             ? ICloudEvictionManager()
             : nil
-        let repositoryKey = try repositoryKey(settings: settings)
-        let masterKey = repositoryKey.masterKey
-        let objectValidatorEncoder = ObjectEncoder(masterKey: masterKey, mode: settings.keyMode)
+        let keyRing = try repositoryKeyRing(settings: settings)
+        let objectValidatorEncoder = ObjectEncoder(keyRing: keyRing)
         let store = CloudObjectStoreV3(
             root: root,
             deviceID: try currentDevice().id.uuidString,
-            masterKey: masterKey,
-            keyMode: settings.keyMode,
+            keyRing: keyRing,
             access: access,
             tracker: location?.tracker ?? NoopUploadTracker(),
             eviction: eviction,
@@ -761,6 +769,156 @@ public actor CodeTimeService {
         return report
     }
 
+    // MARK: - Encryption mode
+
+    /// The encryption mode the repository on disk actually uses. `format.json` is
+    /// the authority: settings are a local preference and may lag behind a switch
+    /// made on another Mac.
+    public func repositoryEncryptionMode() async -> RepositoryKeyMode? {
+        guard let settings = try? await currentSettings(),
+              let location = try? await resolveCloudRoot(settings: settings) else { return nil }
+        let root = location.root.appendingPathComponent(CloudFormatV3.folderName, isDirectory: true)
+        let access: any CloudFileAccess = location.coordinated
+            ? ICloudCoordinatedFileAccess()
+            : LocalFileAccess()
+        return (try? await CloudObjectStoreV3.readFormatFile(root: root, access: access))??.encryption
+    }
+
+    /// Changes how this repository encrypts *new* versions.
+    ///
+    /// Nothing already published is rewritten or re-uploaded. The key that was
+    /// current is sealed under the new key and recorded in `format.json`, so this
+    /// Mac and every other Mac can still read every earlier version. A version
+    /// written before the switch therefore keeps the protection it was written
+    /// with; only versions created after the switch use the new mode.
+    @discardableResult
+    public func setEncryptionMode(
+        _ mode: RepositoryKeyMode,
+        passphrase: String? = nil
+    ) async throws -> AppSettings {
+        let settings = try await currentSettings()
+        guard settings.engineMode == .cloudFirst else {
+            throw CodeTimeError.unsupported("加密方式只适用于云端优先备份")
+        }
+        let lease = try operationLeases.acquire(.exclusive, timeout: 60)
+        defer { lease.release() }
+
+        let root = try await v3StorageRoot(settings: settings)
+        let location = try await resolveCloudRoot(settings: settings)
+        let access: any CloudFileAccess = location?.coordinated == true
+            ? ICloudCoordinatedFileAccess()
+            : LocalFileAccess()
+        // A fresh install has no format file yet: the mode chosen in onboarding
+        // is recorded now and written with the first backup, so "no repository"
+        // is a valid starting point rather than an error.
+        let format = try await CloudObjectStoreV3.readFormatFile(root: root, access: access)
+        let existingMode = format?.encryption ?? settings.keyMode
+        let oldRing = try repositoryKeyRing(settings: settings)
+
+        // Build the new key. A passphrase switch needs a non-empty passphrase;
+        // the strength requirement is deliberately only "not empty", because the
+        // user owns this decision and the dialog states the consequence.
+        let newKey: RepositoryKey
+        switch mode {
+        case .generated:
+            // Switching back to the app key reuses the key this Mac already has
+            // when there is one; minting a fresh key would be a rotation nobody
+            // asked for and would add another entry to the history for nothing.
+            if let existing = oldRing.materials.first(where: { $0.mode == .generated }) {
+                newKey = RepositoryKey(mode: .generated, masterKey: existing.masterKey)
+            } else {
+                newKey = RepositoryKey(mode: .generated, masterKey: try RecoveryKey.generate())
+            }
+        case .passphrase:
+            let text = (passphrase ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { throw RepositoryKeyError.emptyPassphrase }
+            newKey = try RepositoryKeyDerivation.key(fromPassphrase: text)
+        case .none:
+            newKey = .unencrypted
+        }
+
+        // Seal every retired key under the new key so old versions stay readable
+        // from any Mac. A retired `none` mode has no secret to carry.
+        var records = format?.previousKeys ?? []
+        let newMaterial = RepositoryKeyMaterial(mode: newKey.mode, masterKey: newKey.masterKey)
+        let carried = oldRing.materials.filter { $0 != newMaterial }
+        for material in carried {
+            // A retired key is only publishable when the new key can seal it. A
+            // switch to `none` has no key to seal with, so the record names the
+            // old mode without carrying its key: this Mac keeps reading those
+            // versions from the Keychain, and another Mac must be given the old
+            // recovery key. The dialog states this before the switch happens.
+            guard material.mode.isEncrypted, newKey.mode.isEncrypted else {
+                records.removeAll { $0.mode == material.mode && $0.sealedKey == nil }
+                records.insert(
+                    CloudObjectStoreV3.PreviousKeyRecord(mode: material.mode, sealedKey: nil),
+                    at: 0
+                )
+                continue
+            }
+            let sealed = try CryptoBox.seal(
+                material.masterKey,
+                masterKey: newKey.masterKey,
+                context: CloudObjectStoreV3.previousKeyContext
+            )
+            records.removeAll { $0.mode == material.mode && $0.sealedKey == sealed }
+            records.insert(
+                CloudObjectStoreV3.PreviousKeyRecord(mode: material.mode, sealedKey: sealed),
+                at: 0
+            )
+        }
+
+        // Install local secrets first: the format rewrite below is the commit
+        // point, and it must never be reachable with a key this Mac cannot read.
+        switch mode {
+        case .generated:
+            try keychain.adoptV3RecoveryKey(newKey.masterKey)
+            keychain.removePassphrase()
+        case .passphrase:
+            try keychain.installPassphraseSecrets(
+                masterKey: newKey.masterKey, passphrase: passphrase ?? ""
+            )
+            if let derivation = newKey.derivation {
+                try keychain.storePassphraseDerivation(derivation)
+            }
+        case .none:
+            keychain.removePassphrase()
+        }
+        let history = RepositoryKeyRing(current: newMaterial, previous: carried).previous
+        try keychain.storeKeyRingHistory(history)
+
+        let store = CloudObjectStoreV3(
+            root: root,
+            deviceID: try currentDevice().id.uuidString,
+            keyRing: RepositoryKeyRing(current: newMaterial, previous: carried),
+            access: access,
+            leaseManager: v3LeaseManager
+        )
+        if format == nil {
+            // First mode choice on a fresh install: create the marker now with
+            // the chosen key so the first backup writes under it.
+            try await store.prepare(
+                deviceName: Host.current().localizedName ?? "Mac",
+                keyMode: mode,
+                keyDerivation: newKey.derivation,
+                passphraseVerifier: newKey.verifier
+            )
+        } else {
+            try await store.rewriteFormatForModeSwitch(
+                previousKeys: records,
+                keyDerivation: newKey.derivation,
+                passphraseVerifier: newKey.verifier
+            )
+        }
+
+        var updated = settings
+        updated.keyMode = mode
+        let saved = try await saveSettings(updated)
+        rebuildEngine()
+        await logger.info("备份加密方式已切换为 \(mode.description)，已有版本保持原有保护方式")
+        return saved
+    }
+
     /// Cross-device read side. History written by another Mac is still addressable
     /// after recovery; writes always go to this Mac's namespace.
     func currentV3Source() async throws -> CloudMultiDeviceStoreV3 {
@@ -774,10 +932,11 @@ public actor CodeTimeService {
         let access: CloudFileAccess = location?.coordinated == true
             ? ICloudCoordinatedFileAccess()
             : LocalFileAccess()
+        let keyRing = try repositoryKeyRing(settings: settings)
         let source = CloudMultiDeviceStoreV3(
             root: root,
             localDeviceID: try currentDevice().id.uuidString,
-            masterKey: try keychain.masterKey(),
+            keyRing: keyRing,
             access: access,
             tracker: location?.tracker ?? NoopUploadTracker(),
             eviction: location?.coordinated == true ? ICloudEvictionManager() : nil,
@@ -802,7 +961,7 @@ public actor CodeTimeService {
                 maxRetries: 5,
                 deferCloudPublish: settings.iCloudEnabled
             ),
-            masterKey: try keychain.masterKey()
+            keyRing: try repositoryKeyRing(settings: settings)
         )
         v3QueueCache = queue
         return queue
@@ -850,7 +1009,8 @@ public actor CodeTimeService {
             let lease = try operationLeases.acquire(.exclusive, timeout: 30)
             defer { lease.release() }
             let store = try await currentV3Store()
-            let key = try keychain.masterKey()
+            let settings = try await currentSettings()
+            let keyRing = try repositoryKeyRing(settings: settings)
             let deviceID = try currentDevice().id.uuidString
             var cursor = ""
             var retryNeeded = false
@@ -869,7 +1029,7 @@ public actor CodeTimeService {
                         }
                         try await CommittedSnapshotIndexRecovery.rebuild(
                             record: record, confirmedCommit: commit, deviceID: deviceID,
-                            masterKey: key, source: store, index: database, excluding: paths.root
+                            keyRing: keyRing, source: store, index: database, excluding: paths.root
                         )
                     } catch is CancellationError {
                         return false
@@ -910,8 +1070,9 @@ public actor CodeTimeService {
         let deviceID = try currentDevice().id.uuidString
         // The format marker is written once, before any object references it.
         try await store.prepare(deviceName: Host.current().localizedName ?? "Mac")
+        let keyRing = try repositoryKeyRing(settings: settings)
         let adapter = CloudFirstEngineAdapter(
-            masterKey: try keychain.masterKey(),
+            keyRing: keyRing,
             deviceID: deviceID,
             index: database,
             sink: queue,
@@ -1084,7 +1245,7 @@ public actor CodeTimeService {
             return Self.legacyResolution(localSnapshot)
         }
         let resolver = SnapshotFormatResolver(
-            masterKey: try keychain.masterKey(),
+            keyRing: try repositoryKeyRing(settings: settings),
             source: source,
             localSnapshotProbe: { [database] id in
                 try? await database.snapshotRecord(id)
@@ -1160,7 +1321,7 @@ public actor CodeTimeService {
         do {
             let settings = try await currentSettings()
             guard settings.engineMode == .cloudFirst else { return nil }
-            let encoder = ObjectEncoder(masterKey: try keychain.masterKey())
+            let encoder = ObjectEncoder(keyRing: try repositoryKeyRing(settings: settings))
             let reconciler = UploadJournalReconciler(
                 spoolRoot: paths.spoolPending,
                 index: database,
@@ -2001,7 +2162,7 @@ public actor CodeTimeService {
             // user-visible refresh must not wait for the device-list TTL.
             try? await source.refreshDeviceList(force: true)
             let resolver = SnapshotFormatResolver(
-                masterKey: try keychain.masterKey(),
+                keyRing: try repositoryKeyRing(settings: settings),
                 source: source,
                 localSnapshotProbe: { [database] id in try? await database.snapshotRecord(id) },
                 legacyProbe: { _, _ in nil }
@@ -2870,7 +3031,7 @@ public actor CodeTimeService {
 
         let collector = CloudGarbageCollector(
             store: store,
-            masterKey: try await keychain.masterKey(),
+            keyRing: try repositoryKeyRing(settings: settings),
             deviceID: try await currentDevice().id.uuidString,
             index: database,
             isSafeToCollect: { [self] in await isIdleForGarbageCollection() }
@@ -2924,7 +3085,7 @@ public actor CodeTimeService {
             defer { lease.release() }
             let collector = CloudGarbageCollector(
                 store: try await currentV3Store(),
-                masterKey: try await keychain.masterKey(),
+                keyRing: try repositoryKeyRing(settings: settings),
                 deviceID: try await currentDevice().id.uuidString,
                 index: database,
                 isSafeToCollect: { [self] in await isIdleForGarbageCollection() }
@@ -3820,11 +3981,136 @@ public actor CodeTimeService {
         knownICloudRoot: Bool = false,
         verifyCandidateID: String? = nil
     ) async throws -> [V3RecoveryProject] {
-        let key = try RecoveryKey.parse(recoveryKeyText)
+        try await v3RecoveryCandidates(
+            storageRoot: storageRoot,
+            credential: .recoveryKey(recoveryKeyText),
+            knownICloudRoot: knownICloudRoot,
+            verifyCandidateID: verifyCandidateID
+        )
+    }
+
+    /// Resolves what the user typed into a key, using the repository's own
+    /// metadata as the authority. The credential must match the mode the
+    /// repository was created with; there is no silent fallback, because a
+    /// "helpful" fallback would either weaken an encrypted repository or read an
+    /// unencrypted one with a key that means nothing.
+    public func repositoryRecoveryKey(
+        storageRoot: URL,
+        credential: RepositoryRecoveryCredential,
+        knownICloudRoot: Bool = false
+    ) async throws -> RepositoryKey {
+        let root = storageRoot.appendingPathComponent(CloudFormatV3.folderName, isDirectory: true)
+        let coordinated = Self.usesCoordinatedRecoveryAccess(storageRoot, knownICloudRoot: knownICloudRoot)
+        let access: any CloudFileAccess = coordinated
+            ? ICloudCoordinatedFileAccess()
+            : LocalFileAccess()
+        guard let format = try await CloudObjectStoreV3.readFormatFile(root: root, access: access) else {
+            throw CodeTimeError.repositoryUnavailable("所选目录中没有 Temvra 备份")
+        }
+        let mode = format.encryption ?? .generated
+        let current: RepositoryKeyMaterial
+        switch (mode, credential) {
+        case (.generated, .recoveryKey(let text)):
+            current = RepositoryKeyMaterial(mode: .generated, masterKey: try RecoveryKey.parse(text))
+        case (.passphrase, .passphrase(let text)):
+            guard let derivation = format.keyDerivation, let verifier = format.passphraseVerifier else {
+                throw CodeTimeError.repositoryUnavailable("该备份缺少口令参数，无法校验口令")
+            }
+            do {
+                let derived = try RepositoryKeyDerivation.verify(
+                    passphrase: text, derivation: derivation, verifier: verifier
+                )
+                current = RepositoryKeyMaterial(mode: .passphrase, masterKey: derived.masterKey)
+            } catch let error as RepositoryKeyError {
+                throw CodeTimeError.unauthorized(error.errorDescription ?? "口令不正确")
+            }
+        case (.none, _):
+            current = RepositoryKeyMaterial(mode: .none, masterKey: RepositoryKey.unencrypted.masterKey)
+        case (.generated, _):
+            throw CodeTimeError.unauthorized("该备份使用程序生成的密钥，请改填恢复密钥")
+        case (.passphrase, _):
+            throw CodeTimeError.unauthorized("该备份使用口令加密，请改填备份口令")
+        }
+        return RepositoryKey(
+            mode: current.mode,
+            masterKey: current.masterKey,
+            derivation: mode == .passphrase ? format.keyDerivation : nil,
+            verifier: mode == .passphrase ? format.passphraseVerifier : nil
+        )
+    }
+
+    /// The current key plus every retired key this credential can unlock.
+    ///
+    /// A version published before an encryption-mode switch is still sealed with
+    /// the key that was current then. Those keys travel in `format.json`, sealed
+    /// under the current key, so one correct credential is enough to read the
+    /// whole history. A retired key that was never sealed (a switch to
+    /// unencrypted) stays unreadable here by design and is reported instead of
+    /// being silently skipped.
+    public func repositoryRecoveryKeyRing(
+        storageRoot: URL,
+        credential: RepositoryRecoveryCredential,
+        knownICloudRoot: Bool = false
+    ) async throws -> (ring: RepositoryKeyRing, unreadablePreviousModes: [RepositoryKeyMode]) {
+        let current = try await repositoryRecoveryKey(
+            storageRoot: storageRoot, credential: credential, knownICloudRoot: knownICloudRoot
+        )
+        let root = storageRoot.appendingPathComponent(CloudFormatV3.folderName, isDirectory: true)
+        let coordinated = Self.usesCoordinatedRecoveryAccess(storageRoot, knownICloudRoot: knownICloudRoot)
+        let access: any CloudFileAccess = coordinated
+            ? ICloudCoordinatedFileAccess()
+            : LocalFileAccess()
+        let format = try await CloudObjectStoreV3.readFormatFile(root: root, access: access)
+        var previous: [RepositoryKeyMaterial] = []
+        var unreadable: [RepositoryKeyMode] = []
+        for record in format?.previousKeys ?? [] {
+            guard let sealed = record.sealedKey, current.mode.isEncrypted else {
+                unreadable.append(record.mode)
+                continue
+            }
+            do {
+                let opened = try CryptoBox.open(
+                    sealed,
+                    masterKey: current.masterKey,
+                    context: CloudObjectStoreV3.previousKeyContext
+                )
+                let material = RepositoryKeyMaterial(mode: record.mode, masterKey: opened)
+                if material != RepositoryKeyMaterial(mode: current.mode, masterKey: current.masterKey),
+                   !previous.contains(material) {
+                    previous.append(material)
+                }
+            } catch {
+                unreadable.append(record.mode)
+            }
+        }
+        return (
+            RepositoryKeyRing(
+                current: RepositoryKeyMaterial(mode: current.mode, masterKey: current.masterKey),
+                previous: previous
+            ),
+            unreadable
+        )
+    }
+
+    /// Discovers verified metadata, or checks all data for one selected project.
+    public func v3RecoveryCandidates(
+        storageRoot: URL,
+        credential: RepositoryRecoveryCredential,
+        knownICloudRoot: Bool = false,
+        verifyCandidateID: String? = nil
+    ) async throws -> [V3RecoveryProject] {
+        let recovered = try await repositoryRecoveryKeyRing(
+            storageRoot: storageRoot,
+            credential: credential,
+            knownICloudRoot: knownICloudRoot
+        )
         let root = storageRoot.appendingPathComponent(CloudFormatV3.folderName, isDirectory: true)
         let coordinated = Self.usesCoordinatedRecoveryAccess(storageRoot, knownICloudRoot: knownICloudRoot)
         return try await CloudRecoveryV3.scan(
-            root: root, masterKey: key,
+            root: root,
+            masterKey: recovered.ring.current.masterKey,
+            keyMode: recovered.ring.mode,
+            keyRing: recovered.ring,
             access: coordinated ? ICloudCoordinatedFileAccess() : LocalFileAccess(),
             eviction: coordinated ? ICloudEvictionManager() : nil,
             leaseManager: v3LeaseManager,
@@ -3878,7 +4164,38 @@ public actor CodeTimeService {
         snapshotID: String? = nil,
         knownICloudRoot: Bool = false
     ) async throws -> UUID {
-        let key = try RecoveryKey.parse(recoveryKeyText)
+        try await recoverV3Project(
+            storageRoot: storageRoot,
+            credential: .recoveryKey(recoveryKeyText),
+            candidate: candidate,
+            destination: destination,
+            snapshotID: snapshotID,
+            knownICloudRoot: knownICloudRoot
+        )
+    }
+
+    @discardableResult
+    public func recoverV3Project(
+        storageRoot: URL,
+        credential: RepositoryRecoveryCredential,
+        candidate: V3RecoveryProject,
+        destination: URL,
+        snapshotID: String? = nil,
+        knownICloudRoot: Bool = false
+    ) async throws -> UUID {
+        let resolved = try await repositoryRecoveryKey(
+            storageRoot: storageRoot,
+            credential: credential,
+            knownICloudRoot: knownICloudRoot
+        )
+        let recovered = try await repositoryRecoveryKeyRing(
+            storageRoot: storageRoot,
+            credential: credential,
+            knownICloudRoot: knownICloudRoot
+        )
+        let ring = recovered.ring
+        let key = ring.current.masterKey
+        let unreadablePreviousModes = recovered.unreadablePreviousModes
         let lease = try operationLeases.acquire(.exclusive)
         defer { lease.release() }
         let root = storageRoot.appendingPathComponent(CloudFormatV3.folderName, isDirectory: true)
@@ -3889,7 +4206,7 @@ public actor CodeTimeService {
         let store = CloudObjectStoreV3(
             root: root,
             deviceID: candidate.sourceDeviceID,
-            masterKey: key,
+            keyRing: ring,
             access: access,
             tracker: coordinated
                 ? UbiquitousUploadTracker(containerURL: await CloudLocation.iCloudDocuments())
@@ -3919,8 +4236,16 @@ public actor CodeTimeService {
         let recoverySettings = try await v3RecoverySettings(
             activeSettings, storageRoot: storageRoot, hasLocalData: installationHasData
         )
-        if installationHasData, try keychain.masterKey() != key {
-            throw CodeTimeError.restoreKeyMismatch
+        if installationHasData, resolved.mode.isEncrypted {
+            let localKey = try? keychain.masterKey()
+            let matches = localKey == key
+            // A passphrase repository derives the key, so a differing local key
+            // is only a mismatch when this installation already has data of its
+            // own; adopting another repository's key would silently point this
+            // Mac at the wrong cloud namespace.
+            if !matches {
+                throw CodeTimeError.restoreKeyMismatch
+            }
         }
         do {
             try SafePath.validateRestoreDestination(
@@ -3950,7 +4275,7 @@ public actor CodeTimeService {
             )
         }
         let reader = CloudRestoreEngine(
-            masterKey: key,
+            keyRing: ring,
             source: store,
             options: RestoreOptions(
                 sourceRoots: recoverySourceRoots + [storageRoot],
@@ -3967,10 +4292,27 @@ public actor CodeTimeService {
         // Bind an empty installation to the recovered key and storage before
         // making the imported history available to the scheduler.
         if !installationHasData {
-            try keychain.adoptV3RecoveryKey(key)
+            switch (resolved.mode, credential) {
+            case (.generated, _):
+                try keychain.adoptV3RecoveryKey(key)
+            case (.passphrase, .passphrase(let text)):
+                try keychain.installPassphraseSecrets(masterKey: key, passphrase: text)
+                if let derivation = resolved.derivation {
+                    try keychain.storePassphraseDerivation(derivation)
+                }
+            case (.passphrase, _):
+                throw CodeTimeError.unauthorized("该备份使用口令加密，请改填备份口令")
+            case (.none, _):
+                break
+            }
+            // Retired keys unlocked by this credential are kept locally, so the
+            // versions written before a mode switch stay readable here without
+            // asking for the old key again.
+            try keychain.storeKeyRingHistory(ring.previous)
         }
         var updated = recoverySettings
         updated.engineMode = .cloudFirst
+        updated.keyMode = resolved.mode
         let settings = try await saveSettings(updated)
         rebuildEngine()
 
@@ -4039,6 +4381,13 @@ public actor CodeTimeService {
             message: "已从 iCloud 恢复 \(project.name)",
             details: "版本 \(target.snapshotID) · \(target.fileCount) 个文件"
         ))
+        if !unreadablePreviousModes.isEmpty {
+            // Say it plainly: this Mac can restore what it just restored, but
+            // some older versions were written under a key that was not carried
+            // across the switch. Silence here would look like data loss later.
+            let modes = Set(unreadablePreviousModes.map(\.description)).sorted().joined(separator: "、")
+            await logger.warning("部分旧版本使用已不再携带的密钥（\(modes)），无法在此 Mac 恢复")
+        }
         return project.id
     }
 

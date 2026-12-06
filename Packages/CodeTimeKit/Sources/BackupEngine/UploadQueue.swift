@@ -202,9 +202,24 @@ public actor UploadQueue: CloudObjectSink, DeferredCloudPublishSink {
         store: any CloudObjectSink & CloudObjectSource,
         index: any CloudSnapshotIndex,
         configuration: UploadQueueConfiguration,
-        masterKey: Data
+        masterKey: Data,
+        keyMode: RepositoryKeyMode = .generated
     ) -> UploadQueue {
-        let encoder = ObjectEncoder(masterKey: masterKey)
+        verifyingV3(
+            store: store, index: index, configuration: configuration,
+            keyRing: RepositoryKeyRing(
+                current: RepositoryKeyMaterial(mode: keyMode, masterKey: masterKey)
+            )
+        )
+    }
+
+    public static func verifyingV3(
+        store: any CloudObjectSink & CloudObjectSource,
+        index: any CloudSnapshotIndex,
+        configuration: UploadQueueConfiguration,
+        keyRing: RepositoryKeyRing
+    ) -> UploadQueue {
+        let encoder = ObjectEncoder(keyRing: keyRing)
         return UploadQueue(
             base: store, index: index, configuration: configuration,
             validate: { payload, id, isPack in

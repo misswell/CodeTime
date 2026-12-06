@@ -10,7 +10,7 @@ import SharedModels
 public actor CloudMultiDeviceStoreV3: CloudObjectSource {
     private let root: URL
     private let localDeviceID: String
-    private let masterKey: Data
+    private let keyRing: RepositoryKeyRing
     private let access: CloudFileAccess
     private let tracker: CloudUploadTracking
     private let eviction: ICloudEvictionManager?
@@ -27,6 +27,27 @@ public actor CloudMultiDeviceStoreV3: CloudObjectSource {
         root: URL,
         localDeviceID: String,
         masterKey: Data,
+        keyMode: RepositoryKeyMode = .generated,
+        access: CloudFileAccess = LocalFileAccess(),
+        tracker: CloudUploadTracking = NoopUploadTracker(),
+        eviction: ICloudEvictionManager? = nil,
+        leaseManager: LocalCopyLeaseManager = LocalCopyLeaseManager(),
+        deviceListTTL: TimeInterval = 60
+    ) {
+        self.init(
+            root: root, localDeviceID: localDeviceID,
+            keyRing: RepositoryKeyRing(
+                current: RepositoryKeyMaterial(mode: keyMode, masterKey: masterKey)
+            ),
+            access: access, tracker: tracker, eviction: eviction,
+            leaseManager: leaseManager, deviceListTTL: deviceListTTL
+        )
+    }
+
+    public init(
+        root: URL,
+        localDeviceID: String,
+        keyRing: RepositoryKeyRing,
         access: CloudFileAccess = LocalFileAccess(),
         tracker: CloudUploadTracking = NoopUploadTracker(),
         eviction: ICloudEvictionManager? = nil,
@@ -35,7 +56,7 @@ public actor CloudMultiDeviceStoreV3: CloudObjectSource {
     ) {
         self.root = root
         self.localDeviceID = localDeviceID
-        self.masterKey = masterKey
+        self.keyRing = keyRing
         self.access = access
         self.tracker = tracker
         self.eviction = eviction
@@ -54,7 +75,7 @@ public actor CloudMultiDeviceStoreV3: CloudObjectSource {
         CloudObjectStoreV3(
             root: root,
             deviceID: deviceID,
-            masterKey: masterKey,
+            keyRing: keyRing,
             access: access,
             tracker: tracker,
             eviction: eviction,

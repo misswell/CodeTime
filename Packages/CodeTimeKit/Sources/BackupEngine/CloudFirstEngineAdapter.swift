@@ -47,7 +47,9 @@ public struct SnapshotCoordinator: Sendable {
 /// chunks the requested file needs, and verification walks the Merkle tree
 /// checking every referenced chunk.
 public struct CloudFirstEngineAdapter: BackupEngine {
-    private let masterKey: Data
+    private let keyRing: RepositoryKeyRing
+    private var masterKey: Data { keyRing.current.masterKey }
+    private var keyMode: RepositoryKeyMode { keyRing.mode }
     private let deviceID: String
     private let index: CloudSnapshotIndex
     private let sink: CloudObjectSink
@@ -63,6 +65,7 @@ public struct CloudFirstEngineAdapter: BackupEngine {
 
     public init(
         masterKey: Data,
+        keyMode: RepositoryKeyMode = .generated,
         deviceID: String,
         index: CloudSnapshotIndex,
         sink: CloudObjectSink,
@@ -76,7 +79,34 @@ public struct CloudFirstEngineAdapter: BackupEngine {
         prepareStore: (@Sendable () async throws -> Void)? = nil,
         clock: @escaping @Sendable () -> Date = { Date() }
     ) {
-        self.masterKey = masterKey
+        self.init(
+            keyRing: RepositoryKeyRing(
+                current: RepositoryKeyMaterial(mode: keyMode, masterKey: masterKey)
+            ),
+            deviceID: deviceID, index: index, sink: sink, source: source,
+            options: options, cache: cache, git: git,
+            snapshotProjectProvider: snapshotProjectProvider,
+            sourceRootsProvider: sourceRootsProvider,
+            protectedRoots: protectedRoots, prepareStore: prepareStore, clock: clock
+        )
+    }
+
+    public init(
+        keyRing: RepositoryKeyRing,
+        deviceID: String,
+        index: CloudSnapshotIndex,
+        sink: CloudObjectSink,
+        source: CloudObjectSource,
+        options: BackupRunOptions = .default,
+        cache: RestoreObjectCache? = nil,
+        git: GitCapturing? = nil,
+        snapshotProjectProvider: @escaping @Sendable (String) async -> UUID?,
+        sourceRootsProvider: (@Sendable () async throws -> [URL])? = nil,
+        protectedRoots: [URL] = [],
+        prepareStore: (@Sendable () async throws -> Void)? = nil,
+        clock: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.keyRing = keyRing
         self.deviceID = deviceID
         self.index = index
         self.sink = sink
@@ -125,7 +155,7 @@ public struct CloudFirstEngineAdapter: BackupEngine {
         var runOptions = options
         runOptions.phaseObserver = phaseObserver
         let engine = CloudFirstBackupEngine(
-            masterKey: masterKey,
+            keyRing: keyRing,
             deviceID: deviceID,
             index: index,
             sink: sink,
@@ -367,7 +397,7 @@ public struct CloudFirstEngineAdapter: BackupEngine {
         // Remote-only verification: no DiskChunkCache is passed here, and the
         // verifier reads actual object/pack bytes. A cache hit can never prove a
         // cloud object exists.
-        let verifier = RemoteIntegrityVerifier(masterKey: masterKey, source: source)
+        let verifier = RemoteIntegrityVerifier(keyRing: keyRing, source: source)
 
         func walk(_ node: DirectoryNode) async throws {
             for file in node.files {
@@ -424,7 +454,7 @@ public struct CloudFirstEngineAdapter: BackupEngine {
 
     private func restorer(sourceRoots: [URL] = []) -> CloudRestoreEngine {
         CloudRestoreEngine(
-            masterKey: masterKey,
+            keyRing: keyRing,
             source: source,
             options: RestoreOptions(
                 verifyHashes: true,

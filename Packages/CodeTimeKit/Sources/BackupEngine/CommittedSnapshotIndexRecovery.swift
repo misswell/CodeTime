@@ -9,7 +9,7 @@ public enum CommittedSnapshotIndexRecovery {
         record: SnapshotRecordV3,
         confirmedCommit commit: SnapshotCommit,
         deviceID: String,
-        masterKey: Data,
+        keyRing: RepositoryKeyRing,
         source: any CloudObjectSource,
         index: any StagedSnapshotIndex,
         excluding localDataRoot: URL
@@ -20,7 +20,7 @@ public enum CommittedSnapshotIndexRecovery {
               commit.fileCount == record.fileCount, commit.totalBytes == record.totalBytes else {
             throw CloudRestoreError.manifestCorrupt
         }
-        let reader = CloudRestoreEngine(masterKey: masterKey, source: source)
+        let reader = CloudRestoreEngine(keyRing: keyRing, source: source)
         let manifest = try await reader.loadManifest(for: commit)
         guard manifest.deviceID == deviceID, manifest.projectID == record.projectID,
               manifest.snapshotID == record.snapshotID, manifest.parentSnapshotID == record.parentSnapshotID,

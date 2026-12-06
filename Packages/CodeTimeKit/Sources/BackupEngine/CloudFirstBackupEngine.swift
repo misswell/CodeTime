@@ -183,8 +183,9 @@ public struct BackupRunReport: Sendable, Equatable {
 /// chunks → nodes → manifest (encrypted) → commit marker.
 /// A version that did not reach its commit marker is invisible to readers.
 public struct CloudFirstBackupEngine: Sendable {
-    private let masterKey: Data
-    private let keyMode: RepositoryKeyMode
+    private let keyRing: RepositoryKeyRing
+    private var masterKey: Data { keyRing.current.masterKey }
+    private var keyMode: RepositoryKeyMode { keyRing.mode }
     private let deviceID: String
     private let index: CloudSnapshotIndex
     private let sink: CloudObjectSink
@@ -200,8 +201,23 @@ public struct CloudFirstBackupEngine: Sendable {
         options: BackupRunOptions = .default,
         clock: @escaping @Sendable () -> Date = { Date() }
     ) {
-        self.masterKey = masterKey
-        self.keyMode = keyMode
+        self.init(
+            keyRing: RepositoryKeyRing(
+                current: RepositoryKeyMaterial(mode: keyMode, masterKey: masterKey)
+            ),
+            deviceID: deviceID, index: index, sink: sink, options: options, clock: clock
+        )
+    }
+
+    public init(
+        keyRing: RepositoryKeyRing,
+        deviceID: String,
+        index: CloudSnapshotIndex,
+        sink: CloudObjectSink,
+        options: BackupRunOptions = .default,
+        clock: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.keyRing = keyRing
         self.deviceID = deviceID
         self.index = index
         self.sink = sink
@@ -281,7 +297,7 @@ public struct CloudFirstBackupEngine: Sendable {
             excludedSize: scan.excludedBytes
         )
 
-        let encoder = ObjectEncoder(masterKey: masterKey, mode: keyMode)
+        let encoder = ObjectEncoder(keyRing: keyRing)
         let batchSize = 512
         var previousPath: String?
         while true {

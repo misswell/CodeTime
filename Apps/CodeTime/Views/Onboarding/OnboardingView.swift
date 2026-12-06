@@ -11,16 +11,31 @@ struct OnboardingView: View {
     @EnvironmentObject var model: AppModel
 
     private enum Step: Int, CaseIterable {
-        case storage, projects, recoveryKey, firstBackup
+        case storage, projects, encryption, recoveryKey, firstBackup
     }
 
     @State private var step: Step = .storage
     @State private var acknowledged = false
+    @State private var encryptionMode: RepositoryKeyMode = .generated
+    @State private var passphrase = ""
+    @State private var passphraseConfirmation = ""
+    @State private var encryptionError: String?
     @State private var isWorking = false
     @State private var storageError: String?
     @State private var refreshTick = 0
 
     private var key: String { model.recoveryKeyText }
+
+    private var encryptionChoiceIsValid: Bool {
+        switch encryptionMode {
+        case .generated, .none:
+            return true
+        case .passphrase:
+            let text = passphrase.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !text.isEmpty
+                && text == passphraseConfirmation.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
 
     var body: some View {
         ZStack {
@@ -38,6 +53,7 @@ struct OnboardingView: View {
                     switch step {
                     case .storage: storageStep
                     case .projects: projectsStep
+                    case .encryption: encryptionStep
                     case .recoveryKey: recoveryStep
                     case .firstBackup: firstBackupStep
                     }
@@ -120,6 +136,7 @@ struct OnboardingView: View {
         switch step {
         case .storage: return "继续"
         case .projects: return "继续"
+        case .encryption: return "继续"
         case .recoveryKey: return "继续"
         case .firstBackup:
             return model.firstBackup.isRunning ? "在后台继续" : "进入 Temvra"
@@ -133,6 +150,8 @@ struct OnboardingView: View {
             return model.cloudSetup.isChecking
         case .projects:
             return model.projects.isEmpty
+        case .encryption:
+            return !encryptionChoiceIsValid
         case .recoveryKey:
             return !key.isEmpty && !acknowledged
         case .firstBackup:
@@ -410,7 +429,121 @@ struct OnboardingView: View {
         }
     }
 
-    // MARK: Step 3 — recovery key
+    // MARK: Step 3 — encryption mode
+
+    private var encryptionStep: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 7) {
+                    Text("选择备份加密方式")
+                        .font(.system(size: 26, weight: .bold, design: .rounded))
+                    Text("这决定备份内容在 iCloud 中的保护方式。之后可以在设置中切换，已发布的版本保持原有保护。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                VStack(spacing: 8) {
+                    ForEach(RepositoryKeyMode.allCases, id: \.self) { mode in
+                        Button {
+                            encryptionMode = mode
+                            encryptionError = nil
+                        } label: {
+                            HStack(alignment: .top, spacing: 12) {
+                                Image(systemName: encryptionMode == mode ? "largecircle.fill.circle" : "circle")
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(encryptionMode == mode ? CT.accent : Color.secondary)
+                                    .padding(.top, 2)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(mode.displayName)
+                                            .font(.callout.weight(.semibold))
+                                        if mode == .generated {
+                                            Text("推荐")
+                                                .font(.caption2.weight(.semibold))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background(Capsule().fill(CT.accent.opacity(0.15)))
+                                                .foregroundStyle(CT.accent)
+                                        }
+                                    }
+                                    Text(modeExplanation(mode))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer()
+                            }
+                            .padding(14)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                RoundedRectangle(cornerRadius: 12)
+                                    .fill(encryptionMode == mode ? CT.accent.opacity(0.08) : Color.primary.opacity(0.03))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12)
+                                    .strokeBorder(
+                                        encryptionMode == mode ? CT.accent.opacity(0.5) : Color.primary.opacity(0.08)
+                                    )
+                            )
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isWorking)
+                    }
+                }
+
+                if encryptionMode == .passphrase {
+                    CTCard(padding: 16) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("设置备份口令")
+                                .font(.callout.weight(.semibold))
+                            SecureField("备份口令", text: $passphrase)
+                                .textFieldStyle(.roundedBorder)
+                            SecureField("再次输入口令", text: $passphraseConfirmation)
+                                .textFieldStyle(.roundedBorder)
+                            if !passphrase.isEmpty && passphrase != passphraseConfirmation {
+                                Text("两次输入的口令不一致。")
+                                    .font(.caption)
+                                    .foregroundStyle(CT.danger)
+                            }
+                            Text("口令不能为空。忘记口令且本机 Keychain 不可用时，云端备份将无法解密。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+
+                if encryptionMode == .none {
+                    Text("不加密时，任何能访问 iCloud Drive 中 Temvra 目录的人都能读取备份内容。")
+                        .font(.caption)
+                        .foregroundStyle(CT.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let encryptionError {
+                    Text(encryptionError)
+                        .font(.caption)
+                        .foregroundStyle(CT.danger)
+                }
+            }
+            .padding(28)
+        }
+    }
+
+    private func modeExplanation(_ mode: RepositoryKeyMode) -> String {
+        switch mode {
+        case .generated:
+            return "程序生成 256 位密钥，并给出恢复密钥。换机时凭恢复密钥恢复。"
+        case .passphrase:
+            return "用你记得住的口令派生密钥，换机时只需输入同一口令。"
+        case .none:
+            return "不加密，只压缩并校验完整性。速度最快，但内容对能访问云端目录的人可见。"
+        }
+    }
+
+    // MARK: Step 4 — recovery key
 
     private var recoveryStep: some View {
         ScrollView {
@@ -488,7 +621,7 @@ struct OnboardingView: View {
         }
     }
 
-    // MARK: Step 4 — first backup
+    // MARK: Step 5 — first backup
 
     private var firstBackupStep: some View {
         ScrollView {
@@ -637,7 +770,10 @@ struct OnboardingView: View {
             }
         case .projects:
             guard !model.projects.isEmpty else { return }
-            step = .recoveryKey
+            step = .encryption
+        case .encryption:
+            guard encryptionChoiceIsValid else { return }
+            await applyEncryptionChoice()
         case .recoveryKey:
             guard acknowledged || key.isEmpty else { return }
             step = .firstBackup
@@ -651,6 +787,25 @@ struct OnboardingView: View {
 
     private func ensureKey() async {
         await model.refreshRecoveryKeyText()
+    }
+
+    /// Applies the chosen mode before any snapshot exists. On a fresh install
+    /// the repository may not have been created yet; the mode is still recorded
+    /// so the first backup writes with the chosen key.
+    private func applyEncryptionChoice() async {
+        isWorking = true
+        encryptionError = nil
+        defer { isWorking = false }
+        do {
+            try await model.setEncryptionMode(
+                encryptionMode,
+                passphrase: encryptionMode == .passphrase ? passphrase : nil
+            )
+            await model.refreshRecoveryKeyText()
+            step = .recoveryKey
+        } catch {
+            encryptionError = error.localizedDescription
+        }
     }
 }
 
@@ -807,7 +962,11 @@ struct RecoveryKeySheet: View {
 struct CloudRecoverySheet: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
+    /// The repository decides which credential it accepts; the sheet lets the
+    /// user supply either one and reports a mismatch instead of guessing.
+    @State private var credentialKind: CredentialKind = .recoveryKey
     @State private var key = ""
+    @State private var passphrase = ""
     @State private var storageRoot: URL?
     @State private var knownICloudRoot = false
     @State private var scanTask: Task<Void, Never>?
@@ -831,8 +990,23 @@ struct CloudRecoverySheet: View {
         model.v3RecoveryCandidates.first { $0.id == selectedV3ID }
     }
 
+    private enum CredentialKind: String, CaseIterable {
+        case recoveryKey = "恢复密钥"
+        case passphrase = "备份口令"
+    }
+
+    private var credentialText: String {
+        credentialKind == .recoveryKey ? key : passphrase
+    }
+
+    private var credential: RepositoryRecoveryCredential {
+        credentialKind == .recoveryKey ? .recoveryKey(key) : .passphrase(passphrase)
+    }
+
     private var canScan: Bool {
-        storageRoot != nil && !key.trimmingCharacters(in: .whitespaces).isEmpty && !isRestoring && !isScanning && !isDetecting
+        storageRoot != nil
+            && !credentialText.trimmingCharacters(in: .whitespaces).isEmpty
+            && !isRestoring && !isScanning && !isDetecting
     }
 
     private var canRestore: Bool {
@@ -897,14 +1071,28 @@ struct CloudRecoverySheet: View {
 
             CTCard {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("恢复密钥")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    TextField("CT1-XXXXX-XXXXX-…", text: $key)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 12, design: .monospaced))
-                        .disabled(isRestoring || isScanning)
-                    Text("云端优先备份恢复到独立目录。旧版备份会先重建 Kopia 仓库。")
+                    Picker("", selection: $credentialKind) {
+                        ForEach(CredentialKind.allCases, id: \.self) { kind in
+                            Text(kind.rawValue).tag(kind)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .disabled(isRestoring || isScanning)
+
+                    if credentialKind == .recoveryKey {
+                        TextField("CT1-XXXXX-XXXXX-…", text: $key)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                            .disabled(isRestoring || isScanning)
+                    } else {
+                        SecureField("备份口令", text: $passphrase)
+                            .textFieldStyle(.roundedBorder)
+                            .disabled(isRestoring || isScanning)
+                    }
+                    Text(credentialKind == .recoveryKey
+                         ? "云端优先备份恢复到独立目录。旧版备份会先重建 Kopia 仓库。"
+                         : "口令派生的备份使用你的口令解密；口令不正确时不会读取任何数据。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -970,6 +1158,12 @@ struct CloudRecoverySheet: View {
         }
         .onDisappear { scanTask?.cancel() }
         .onChange(of: key) { _, _ in
+            if hasScanned { resetCandidates() }
+        }
+        .onChange(of: passphrase) { _, _ in
+            if hasScanned { resetCandidates() }
+        }
+        .onChange(of: credentialKind) { _, _ in
             if hasScanned { resetCandidates() }
         }
     }
@@ -1256,7 +1450,7 @@ struct CloudRecoverySheet: View {
                     _ = try await model.recoverV3Project(
                         candidate: candidate,
                         storageRoot: storageRoot,
-                        recoveryKey: key,
+                        credential: credential,
                         destination: destination,
                         knownICloudRoot: knownICloudRoot
                     )
@@ -1280,7 +1474,7 @@ struct CloudRecoverySheet: View {
             do {
                 let candidates = try await withRestoreAccess([storageRoot]) {
                     try await model.loadRecoveryCandidates(
-                        storageRoot: storageRoot, recoveryKey: key, knownICloudRoot: knownICloudRoot
+                        storageRoot: storageRoot, credential: credential, knownICloudRoot: knownICloudRoot
                     )
                 }
                 try Task.checkCancellation()
@@ -1309,7 +1503,7 @@ struct CloudRecoverySheet: View {
             do {
                 try await withRestoreAccess([storageRoot]) {
                     try await model.verifyV3RecoveryCandidate(
-                        candidate, storageRoot: storageRoot, recoveryKey: key,
+                        candidate, storageRoot: storageRoot, credential: credential,
                         knownICloudRoot: knownICloudRoot
                     )
                 }

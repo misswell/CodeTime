@@ -900,7 +900,10 @@ final class FifthRoundRegressionTests: XCTestCase {
         let storedCommit = try await store.confirmedCommitForIndex(projectID: projectID, snapshotID: record.snapshotID)
         let commit = try XCTUnwrap(storedCommit)
         try await CommittedSnapshotIndexRecovery.rebuild(
-            record: record, confirmedCommit: commit, deviceID: "crash-test", masterKey: key,
+            record: record, confirmedCommit: commit, deviceID: "crash-test",
+            keyRing: RepositoryKeyRing(
+                current: RepositoryKeyMaterial(mode: .generated, masterKey: key)
+            ),
             source: store, index: database, excluding: root
         )
 
