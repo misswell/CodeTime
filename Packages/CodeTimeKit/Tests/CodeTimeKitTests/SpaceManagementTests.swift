@@ -202,6 +202,20 @@ final class SpaceManagementTests: XCTestCase {
         XCTAssertFalse(report.isComplete)
     }
 
+    func testLocalCopyUsageCountsMaterializedFiles() throws {
+        let root = cacheRoot.appendingPathComponent("cloud", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 4096).write(to: root.appendingPathComponent("a.pack"))
+        try Data(repeating: 2, count: 1024).write(to: root.appendingPathComponent("b.pack"))
+
+        let snapshot = LocalCopyUsage.snapshot(of: root)
+
+        XCTAssertEqual(snapshot.materializedFiles, 2)
+        XCTAssertGreaterThanOrEqual(snapshot.materializedBytes, 5120)
+        XCTAssertEqual(snapshot.releasedFiles, 0)
+        XCTAssertFalse(snapshot.truncated)
+    }
+
     func testReleaseUploadedCopiesSkipsSmallMetadata() async throws {
         let probe = FakeProbe()
         let small = cacheRoot.appendingPathComponent("small.json")

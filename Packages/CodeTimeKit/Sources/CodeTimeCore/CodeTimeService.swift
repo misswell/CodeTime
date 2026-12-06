@@ -89,6 +89,16 @@ public struct V3StorageStatus: Sendable, Equatable {
     public var indexedChunkBytes: Int64
     public var cacheBudgetBytes: Int64
     public var isSpoolOversized: Bool
+    /// Bytes this Mac currently holds for cloud backup packs (materialized
+    /// iCloud copies). Released copies are not counted.
+    public var localCloudBytes: Int64
+    /// Files whose local copies are still materialized.
+    public var localCloudFiles: Int
+
+    /// Everything this app occupies on the local disk.
+    public var localTotalBytes: Int64 {
+        localCloudBytes + cacheBytes + spoolFileBytes + metadataBytes
+    }
 
     public init(
         pendingTasks: Int = 0,
@@ -101,7 +111,9 @@ public struct V3StorageStatus: Sendable, Equatable {
         metadataBytes: Int64 = 0,
         indexedChunkBytes: Int64 = 0,
         cacheBudgetBytes: Int64 = 0,
-        isSpoolOversized: Bool = false
+        isSpoolOversized: Bool = false,
+        localCloudBytes: Int64 = 0,
+        localCloudFiles: Int = 0
     ) {
         self.pendingTasks = pendingTasks
         self.pendingBytes = pendingBytes
@@ -114,6 +126,8 @@ public struct V3StorageStatus: Sendable, Equatable {
         self.indexedChunkBytes = indexedChunkBytes
         self.cacheBudgetBytes = cacheBudgetBytes
         self.isSpoolOversized = isSpoolOversized
+        self.localCloudBytes = localCloudBytes
+        self.localCloudFiles = localCloudFiles
     }
 }
 
@@ -218,6 +232,7 @@ public actor CodeTimeService {
     private var v3QueueCache: UploadQueue?
     private var v3AdapterCache: CloudFirstEngineAdapter?
     private var v3StoreRootCache: URL?
+    private var localCopyUsageCache: (root: URL, at: Date, snapshot: LocalCopyUsage.Snapshot)?
     private var v3RestoreCache: DiskChunkCache?
     private var v3RuntimeFingerprint: RuntimeConfigurationFingerprint?
     private var v3IndexRecovery: Task<Bool, Never>?
@@ -707,6 +722,7 @@ public actor CodeTimeService {
             return LocalCopyReleaseReport()
         }
         let root = try await v3StorageRoot(settings: settings)
+        localCopyUsageCache = nil
         let report = await ICloudEvictionManager().releaseUploadedCopies(in: root)
         await logger.info(
             "本地云端副本释放：释放 \(report.released) 个文件（\(report.releasedBytes) 字节），"
@@ -1372,6 +1388,20 @@ public actor CodeTimeService {
             let spool = await queue.status()
             let cacheBytes = (try? await database.cacheBytes()) ?? 0
             let chunkBytes = (try? await database.chunkBytes()) ?? 0
+            var localCloud = LocalCopyUsage.Snapshot()
+            if let root = try? await v3StorageRoot(settings: settings) {
+                if let cached = localCopyUsageCache,
+                   cached.root == root,
+                   Date().timeIntervalSince(cached.at) < 30 {
+                    localCloud = cached.snapshot
+                } else {
+                    let snapshot = await Task.detached(priority: .utility) {
+                        LocalCopyUsage.snapshot(of: root)
+                    }.value
+                    localCopyUsageCache = (root, Date(), snapshot)
+                    localCloud = snapshot
+                }
+            }
             return V3StorageStatus(
                 pendingTasks: spool.pendingTasks,
                 pendingBytes: spool.pendingBytes,
@@ -1385,7 +1415,9 @@ public actor CodeTimeService {
                 )[.size] as? NSNumber)?.int64Value ?? 0,
                 indexedChunkBytes: chunkBytes,
                 cacheBudgetBytes: settings.effectiveCacheBytes,
-                isSpoolOversized: spool.oversized
+                isSpoolOversized: spool.oversized,
+                localCloudBytes: localCloud.materializedBytes,
+                localCloudFiles: localCloud.materializedFiles
             )
         } catch {
             await logger.warning("读取本地空间统计失败：\(error.localizedDescription)")

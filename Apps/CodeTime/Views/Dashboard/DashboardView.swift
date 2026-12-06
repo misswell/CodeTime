@@ -206,9 +206,9 @@ struct StorageSummaryCard: View {
                     Spacer()
                     if isV3 {
                         VStack(alignment: .trailing, spacing: 2) {
-                            Text(CodeTimeFormat.bytes(model.v3Storage?.cacheBytes ?? 0))
+                            Text(CodeTimeFormat.bytes(model.v3Storage?.localTotalBytes ?? 0))
                                 .font(.system(size: 16, weight: .semibold, design: .rounded))
-                            Text("下载缓存 / \(CodeTimeFormat.bytes(model.v3Storage?.cacheBudgetBytes ?? 0))")
+                            Text("本地占用 · 含 iCloud 本地副本")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -246,7 +246,14 @@ struct StorageSummaryCard: View {
                             storage.pendingTasks == 0 ? "没有待上传任务" : "\(storage.pendingTasks) 个任务 · 不可删除"
                         )
                         storageItem(
-                            "备份数据块",
+                            "iCloud 本地副本",
+                            CodeTimeFormat.bytes(storage.localCloudBytes),
+                            storage.localCloudFiles == 0
+                                ? "已全部释放，云端保留"
+                                : "\(storage.localCloudFiles) 个文件 · 可释放"
+                        )
+                        storageItem(
+                            "云端备份大小",
                             CodeTimeFormat.bytes(storage.indexedChunkBytes),
                             storageLocation ?? "尚未设置存储位置"
                         )

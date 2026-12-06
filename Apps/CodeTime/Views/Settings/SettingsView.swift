@@ -325,11 +325,11 @@ private struct CloudSettingsView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(CodeTimeFormat.bytes(
                                 model.settings.engineMode == .cloudFirst
-                                    ? (model.v3Storage?.pendingBytes ?? 0) + (model.v3Storage?.cacheBytes ?? 0)
+                                    ? (model.v3Storage?.localTotalBytes ?? 0)
                                     : (model.repositoryBytes ?? 0)
                             ))
                                 .font(.system(size: 22, weight: .bold, design: .rounded))
-                            Text(model.settings.engineMode == .cloudFirst ? "本地缓存 + 待上传" : "本机仓库占用")
+                            Text(model.settings.engineMode == .cloudFirst ? "本地占用（含 iCloud 本地副本）" : "本机仓库占用")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -375,9 +375,16 @@ private struct CloudSettingsView: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 VStack(alignment: .leading, spacing: 2) {
+                                    Text(CodeTimeFormat.bytes(storage.localCloudBytes))
+                                        .font(.system(size: 18, weight: .semibold, design: .rounded))
+                                    Text("iCloud 本地副本（\(storage.localCloudFiles) 个文件）")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
                                     Text(CodeTimeFormat.bytes(storage.indexedChunkBytes))
                                         .font(.system(size: 18, weight: .semibold, design: .rounded))
-                                    Text("云端数据块")
+                                    Text("云端备份大小")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }

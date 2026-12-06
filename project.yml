@@ -84,6 +84,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.codetime.app
         PRODUCT_NAME: Temvra
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGN_ENTITLEMENTS: Apps/CodeTime/CodeTime-Debug.entitlements
         COMBINE_HIDPI_IMAGES: YES
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks"
