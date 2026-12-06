@@ -355,7 +355,7 @@ public enum SingleMacICloudAcceptance {
             let info = Bundle.main.infoDictionary ?? [:]
             let entry: [String: Any] = [
                 "scenario": scenario, "result": "passed", "evidence_kind": "real",
-                "producer": "codetime-signed-app-icloud-v1", "host": ProcessInfo.processInfo.hostName,
+                "producer": "codetime-signed-app-icloud-v1", "host": SingleMacICloudAcceptance.stableHostName,
                 "device_id": run.device.uuidString, "run_id": run.id.uuidString,
                 "app_version": info["CFBundleShortVersionString"] as? String ?? "",
                 "app_build": info["CFBundleVersion"] as? String ?? "",
@@ -367,6 +367,21 @@ public enum SingleMacICloudAcceptance {
             print("CODETIME_SINGLE_MAC_EVIDENCE \(String(decoding: data, as: UTF8.self))")
             fflush(stdout)
         }
+    }
+
+    /// A stable machine identity for the evidence chain.
+    ///
+    /// `ProcessInfo.hostName` resolves through DNS, so it degrades to the bare
+    /// host name when the network is unavailable and back to the fully qualified
+    /// name when it returns. A single acceptance run spans several processes and
+    /// a network blip would otherwise split one Mac's evidence into two
+    /// identities, which the evidence checker correctly rejects. The local host
+    /// name is set on the machine and does not depend on resolution.
+    static var stableHostName: String {
+        let local = Host.current().name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !local.isEmpty { return local }
+        let fallback = ProcessInfo.processInfo.hostName
+        return fallback.isEmpty ? "unknown-host" : fallback
     }
 
     private struct TestAccess: CloudFileAccess {
