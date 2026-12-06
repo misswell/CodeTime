@@ -26,6 +26,10 @@ public final class KeychainStore: MasterKeyProviding, RepositoryPasswordProvidin
         static let repositoryPassword = "repository-password"
         static let recoveryAcknowledged = "recovery-acknowledged"
         static let preRecoveryMasterKey = "pre-v3-recovery-master-key"
+        /// The passphrase the user chose, so an unattended backup can derive the
+        /// same key after a restart. It never leaves the local Keychain.
+        static let passphrase = "repository-passphrase"
+        static let passphraseDerivation = "repository-passphrase-derivation"
     }
 
     public init(service: String = "com.codetime.app") {
@@ -115,6 +119,59 @@ public final class KeychainStore: MasterKeyProviding, RepositoryPasswordProvidin
             repositoryPassword: password,
             isNew: isNew
         )
+    }
+
+    /// The user's passphrase, stored in the Keychain so scheduled backups can
+    /// derive the repository key without prompting.
+    public func passphrase() throws -> String {
+        let (data, status) = loadResult(account: Account.passphrase)
+        if status == errSecItemNotFound {
+            throw SecurityError.missingSecret("repository-passphrase")
+        }
+        guard status == errSecSuccess,
+              let data,
+              let text = String(data: data, encoding: .utf8),
+              !text.isEmpty else {
+            throw status == errSecSuccess
+                ? SecurityError.missingSecret("repository-passphrase")
+                : SecurityError.keychain(status)
+        }
+        return text
+    }
+
+    /// Salt and cost the current passphrase was derived with. Stored next to
+    /// the passphrase so a restart derives the identical key.
+    public func passphraseDerivation() -> PassphraseDerivation? {
+        let (data, status) = loadResult(account: Account.passphraseDerivation)
+        guard status == errSecSuccess, let data else { return nil }
+        return try? JSONDecoder().decode(PassphraseDerivation.self, from: data)
+    }
+
+    public func storePassphraseDerivation(_ derivation: PassphraseDerivation) throws {
+        try save(try JSONEncoder().encode(derivation), account: Account.passphraseDerivation)
+    }
+
+    public func storePassphrase(_ passphrase: String) throws {
+        guard !passphrase.isEmpty else {
+            throw SecurityError.missingSecret("repository-passphrase")
+        }
+        try save(Data(passphrase.utf8), account: Account.passphrase)
+    }
+
+    public func removePassphrase() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: Account.passphrase,
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    /// Installs the key and passphrase chosen for a new passphrase repository.
+    public func installPassphraseSecrets(masterKey: Data, passphrase: String) throws {
+        guard masterKey.count == 32 else { throw SecurityError.invalidRecoveryKey }
+        try save(masterKey, account: Account.masterKey)
+        try storePassphrase(passphrase)
     }
 
     /// Used when restoring a repository on a new Mac. The caller must first decrypt the

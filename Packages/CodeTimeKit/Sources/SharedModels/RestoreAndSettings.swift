@@ -275,6 +275,10 @@ public struct AppSettings: Codable, Hashable, Sendable {
     /// Monotonic revision; other processes compare it against their cached copy.
     public var configRevision: Int
     public var engineMode: EngineMode
+    /// How the cloud repository is encrypted. Chosen when the repository is
+    /// first created; changing it rebuilds the repository and re-uploads every
+    /// snapshot.
+    public var keyMode: RepositoryKeyMode
     public var cachePreset: CachePreset
     public var cacheBudgetBytes: Int64?
     /// §6.3 spool soft ceiling (default 2GB). Reaching it pauses backups; staged
@@ -302,6 +306,7 @@ public struct AppSettings: Codable, Hashable, Sendable {
         scheduler: SchedulerSettings = .default,
         configRevision: Int = 0,
         engineMode: EngineMode = .kopia,
+        keyMode: RepositoryKeyMode = .generated,
         cachePreset: CachePreset = .balanced,
         cacheBudgetBytes: Int64? = nil,
         spoolSoftLimitBytes: Int64 = 2 * 1024 * 1024 * 1024,
@@ -325,6 +330,7 @@ public struct AppSettings: Codable, Hashable, Sendable {
         self.scheduler = scheduler
         self.configRevision = configRevision
         self.engineMode = engineMode
+        self.keyMode = keyMode
         self.cachePreset = cachePreset
         self.cacheBudgetBytes = cacheBudgetBytes
         self.spoolSoftLimitBytes = spoolSoftLimitBytes
@@ -337,7 +343,7 @@ public struct AppSettings: Codable, Hashable, Sendable {
         case showExcludedPreview, hasCompletedOnboarding, lastRecoveryKeyAcknowledgedAt
         case pauseOnBattery, cloudGracePeriodDays, minimumCloudGenerations
         case localMirrorBookmark, localMirrorAccessState, scheduler, configRevision
-        case engineMode, cachePreset, cacheBudgetBytes, spoolSoftLimitBytes
+        case engineMode, keyMode, cachePreset, cacheBudgetBytes, spoolSoftLimitBytes
         case legacyLocalCleanupApproved
     }
 
@@ -360,6 +366,7 @@ public struct AppSettings: Codable, Hashable, Sendable {
         localMirrorAccessState = try c.decodeIfPresent(SecurityAccessState.self, forKey: .localMirrorAccessState) ?? .unknown
         configRevision = try c.decodeIfPresent(Int.self, forKey: .configRevision) ?? 0
         engineMode = try c.decodeIfPresent(EngineMode.self, forKey: .engineMode) ?? .kopia
+        keyMode = try c.decodeIfPresent(RepositoryKeyMode.self, forKey: .keyMode) ?? .generated
         cachePreset = try c.decodeIfPresent(CachePreset.self, forKey: .cachePreset) ?? .balanced
         cacheBudgetBytes = try c.decodeIfPresent(Int64.self, forKey: .cacheBudgetBytes)
         spoolSoftLimitBytes = try c.decodeIfPresent(Int64.self, forKey: .spoolSoftLimitBytes)

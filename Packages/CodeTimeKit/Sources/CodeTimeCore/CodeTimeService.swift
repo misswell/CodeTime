@@ -678,6 +678,26 @@ public actor CodeTimeService {
         return root
     }
 
+    /// The key this repository is opened with. A passphrase repository derives
+    /// the key from the passphrase in the Keychain; an unencrypted repository
+    /// has no secret at all.
+    func repositoryKey(settings: AppSettings) throws -> RepositoryKey {
+        switch settings.keyMode {
+        case .generated:
+            return RepositoryKey(mode: .generated, masterKey: try keychain.masterKey())
+        case .passphrase:
+            let passphrase = try keychain.passphrase()
+            let derivation = keychain.passphraseDerivation()
+                ?? PassphraseDerivation(salt: RepositoryKeyDerivation.randomSaltValue())
+            return try RepositoryKeyDerivation.key(
+                fromPassphrase: passphrase,
+                derivation: derivation
+            )
+        case .none:
+            return .unencrypted
+        }
+    }
+
     func currentV3Store() async throws -> CloudObjectStoreV3 {
         let settings = try await currentSettings()
         _ = try await ensureV3Runtime(settings: settings)
@@ -691,12 +711,14 @@ public actor CodeTimeService {
         let eviction: ICloudEvictionManager? = location?.coordinated == true
             ? ICloudEvictionManager()
             : nil
-        let masterKey = try keychain.masterKey()
-        let objectValidatorEncoder = ObjectEncoder(masterKey: masterKey)
+        let repositoryKey = try repositoryKey(settings: settings)
+        let masterKey = repositoryKey.masterKey
+        let objectValidatorEncoder = ObjectEncoder(masterKey: masterKey, mode: settings.keyMode)
         let store = CloudObjectStoreV3(
             root: root,
             deviceID: try currentDevice().id.uuidString,
             masterKey: masterKey,
+            keyMode: settings.keyMode,
             access: access,
             tracker: location?.tracker ?? NoopUploadTracker(),
             eviction: eviction,

@@ -113,6 +113,9 @@ public enum RepositoryKeyDerivation {
         return PassphraseVerifier(tag: Data(tag))
     }
 
+    /// A fresh salt for a new passphrase repository.
+    public static func randomSaltValue() -> Data { randomSalt() }
+
     static func randomSalt() -> Data {
         var bytes = [UInt8](repeating: 0, count: 16)
         let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)

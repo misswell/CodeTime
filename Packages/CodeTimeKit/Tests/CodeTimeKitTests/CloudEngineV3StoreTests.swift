@@ -60,6 +60,105 @@ final class CloudEngineV3StoreTests: XCTestCase {
         XCTAssertEqual(read?.format, CloudFormatV3.version)
     }
 
+    func testUnencryptedRepositoryPublishesAndReadsBackAFullSnapshot() async throws {
+        let plain = CloudObjectStoreV3(
+            root: root,
+            deviceID: deviceID,
+            masterKey: Data("unencrypted-test-key".utf8),
+            keyMode: .none
+        )
+        _ = try await plain.prepare(deviceName: deviceID)
+
+        let encoder = ObjectEncoder(
+            masterKey: Data("unencrypted-test-key".utf8),
+            mode: .none
+        )
+        let content = Data(String(repeating: "temvra", count: 200).utf8)
+        let object = try encoder.encode(chunk: content)
+        _ = try await plain.putObject(object.payload, objectID: object.objectID)
+
+        let stored = try await plain.readObject(object.objectID)
+        XCTAssertEqual(stored, object.payload, "不加密对象按原样存放")
+        XCTAssertEqual(
+            try encoder.decode(stored, objectID: object.objectID),
+            content
+        )
+
+        let snapshotID = "plain-snapshot"
+        let manifest = manifestPayload(snapshotID)
+        let hash = try await plain.putManifest(manifest, projectID: projectID, snapshotID: snapshotID)
+        try await plain.putCommit(commit(snapshotID: snapshotID, hash: hash))
+
+        let commits = try await plain.commits(projectID: projectID)
+        XCTAssertEqual(commits.map(\.snapshotID), [snapshotID])
+        let storedManifest = try await plain.readManifestPayload(projectID: projectID, snapshotID: snapshotID)
+        XCTAssertEqual(storedManifest, manifest)
+    }
+
+    func testPassphraseRepositoryIsReadableOnlyWithTheSamePassphrase() async throws {
+        let derivation = PassphraseDerivation(
+            salt: Data(repeating: 9, count: 16),
+            rounds: 1_000
+        )
+        let key = try RepositoryKeyDerivation.key(
+            fromPassphrase: "my backup phrase",
+            derivation: derivation
+        )
+        let writer = CloudObjectStoreV3(
+            root: root,
+            deviceID: deviceID,
+            masterKey: key.masterKey,
+            keyMode: .passphrase
+        )
+        let format = try await writer.prepare(
+            deviceName: deviceID,
+            keyMode: .passphrase,
+            keyDerivation: derivation,
+            passphraseVerifier: key.verifier
+        )
+        XCTAssertEqual(format.encryption, .passphrase)
+        XCTAssertEqual(format.keyDerivation, derivation)
+        XCTAssertNotNil(format.passphraseVerifier)
+
+        let node = DirectoryNode(
+            path: "",
+            files: [
+                FileNode(path: "secret.txt", kind: .file, size: 3, contentHash: "h", chunks: [])
+                    .withComputedID()
+            ],
+            directories: []
+        ).withComputedID()
+        _ = try await writer.putNode(node)
+
+        // The stored bytes must not be readable as JSON.
+        let raw = try Data(contentsOf: writer.layout.nodeURL(node.nodeID))
+        XCTAssertNil(try? JSONDecoder().decode(DirectoryNode.self, from: raw), "口令仓库的节点必须加密")
+
+        // The same passphrase reopens it; a wrong one is refused before any read.
+        let verifier = try XCTUnwrap(format.passphraseVerifier)
+        let reopened = try RepositoryKeyDerivation.verify(
+            passphrase: "my backup phrase",
+            derivation: derivation,
+            verifier: verifier
+        )
+        let reader = CloudObjectStoreV3(
+            root: root,
+            deviceID: deviceID,
+            masterKey: reopened.masterKey,
+            keyMode: .passphrase
+        )
+        let readBack = try await reader.readNode(node.nodeID)
+        XCTAssertEqual(readBack.nodeID, node.nodeID)
+
+        XCTAssertThrowsError(
+            try RepositoryKeyDerivation.verify(
+                passphrase: "not my phrase",
+                derivation: derivation,
+                verifier: verifier
+            )
+        )
+    }
+
     func testCT270_LocalDurableIsNotTreatedAsUploaded() async throws {
         let objectID = String(repeating: "aa", count: 32)
         let localOnly = CloudObjectStoreV3(
