@@ -21,10 +21,14 @@ public enum ObjectEnvelope {
     public static let magic = Data("CTO3".utf8)
     public static let formatVersion: UInt8 = 2
     public static let legacyFormatVersion: UInt8 = 1
+    /// Unencrypted objects: compression + plaintext hash, no ciphertext.
+    public static let plaintextFormatVersion: UInt8 = 3
     /// magic + version + compression + keyVersion + originalSize + nonce
     public static let headerSize: Int = 4 + 1 + 1 + 2 + 8 + 12
     /// magic + version + compression + keyVersion + originalSize + plaintextHash + nonce
     public static let legacyHeaderSize: Int = 4 + 1 + 1 + 2 + 8 + 32 + 12
+    /// magic + version + compression + reserved + originalSize + plaintextHash
+    public static let plaintextHeaderSize: Int = 4 + 1 + 1 + 2 + 8 + 32
 
     public enum CompressionKind: UInt8, Sendable, CaseIterable {
         case none = 0
@@ -37,6 +41,9 @@ public enum ObjectCodecError: Error, Sendable, Equatable {
     case badMagic
     case unsupportedFormat(UInt8)
     case unsupportedCompression(UInt8)
+    /// The repository mode and the object format disagree. A downgrade must not
+    /// silently succeed.
+    case encryptionMismatch
     case plaintextHashMismatch
     case sizeMismatch(expected: Int, actual: Int)
     case decryptionFailed
@@ -81,6 +88,10 @@ public struct ObjectEncoderLimits: Sendable, Equatable {
 public struct ObjectEncoder: Sendable {
     private let masterKey: Data
     private let hasher: ContentHasher
+    /// Whether objects are encrypted. Unencrypted objects are readable by
+    /// anyone with access to the repository; they keep compression, size limits
+    /// and a SHA-256 integrity check.
+    public let mode: RepositoryKeyMode
     /// Key version used for new objects.
     public let keyVersion: UInt16
     /// Chunks below this size are not worth compressing (header/FSE overhead).
@@ -91,10 +102,12 @@ public struct ObjectEncoder: Sendable {
         masterKey: Data,
         keyVersion: UInt16 = 1,
         compressionThreshold: Int = 1024,
-        limits: ObjectEncoderLimits = .default
+        limits: ObjectEncoderLimits = .default,
+        mode: RepositoryKeyMode = .generated
     ) {
         self.masterKey = masterKey
-        self.hasher = ContentHasher(masterKey: masterKey)
+        self.mode = mode
+        self.hasher = ContentHasher(masterKey: masterKey, mode: mode)
         self.keyVersion = keyVersion
         self.compressionThreshold = compressionThreshold
         self.limits = limits
@@ -121,6 +134,9 @@ public struct ObjectEncoder: Sendable {
     /// `formatVersion: 1` exists only for compatibility tests/migration fixtures;
     /// production always writes version 2.
     func encode(chunk: Data, formatVersion: UInt8) throws -> EncodedObject {
+        if !mode.isEncrypted {
+            return try encodePlaintext(chunk: chunk)
+        }
         guard formatVersion == 1 || formatVersion == 2 else {
             throw ObjectCodecError.unsupportedFormat(formatVersion)
         }
@@ -186,7 +202,7 @@ public struct ObjectEncoder: Sendable {
     /// Decodes and proves the object is the one we asked for.
     /// `expectingSize` is optional; when supplied a mismatch is an error.
     public func decode(_ payload: Data, objectID: String, expectingSize: Int? = nil) throws -> Data {
-        guard payload.count >= 4 + 1 + 1 + 2 + 8 + 12 + 16 else {
+        guard payload.count >= 5 else {
             throw ObjectCodecError.tooShort(payload.count)
         }
         guard payload.prefix(4) == ObjectEnvelope.magic else {
@@ -194,6 +210,12 @@ public struct ObjectEncoder: Sendable {
         }
         let base = payload.startIndex
         let formatVersion = payload[base + 4]
+        if formatVersion == ObjectEnvelope.plaintextFormatVersion {
+            return try decodePlaintext(payload, objectID: objectID, expectingSize: expectingSize)
+        }
+        guard mode.isEncrypted else {
+            throw ObjectCodecError.encryptionMismatch
+        }
         guard formatVersion == 1 || formatVersion == 2 else {
             throw ObjectCodecError.unsupportedFormat(formatVersion)
         }
@@ -263,6 +285,96 @@ public struct ObjectEncoder: Sendable {
             chunk = inflated
         }
 
+        guard chunk.count == originalSize else {
+            throw ObjectCodecError.sizeMismatch(expected: originalSize, actual: chunk.count)
+        }
+        guard Data(SHA256.hash(data: chunk)) == expectedHash else {
+            throw ObjectCodecError.plaintextHashMismatch
+        }
+        if let expectingSize, expectingSize != chunk.count {
+            throw ObjectCodecError.sizeMismatch(expected: expectingSize, actual: chunk.count)
+        }
+        guard hasher.objectID(forChunk: chunk) == objectID else {
+            throw ObjectCodecError.plaintextHashMismatch
+        }
+        return chunk
+    }
+
+    // MARK: - Unencrypted objects
+
+    private func encodePlaintext(chunk: Data) throws -> EncodedObject {
+        let objectID = hasher.objectID(forChunk: chunk)
+        let originalSize = chunk.count
+        var body = chunk
+        var compression = ObjectEnvelope.CompressionKind.none
+        if originalSize >= compressionThreshold,
+           let squeezed = Self.lzfseCompress(chunk),
+           squeezed.count < chunk.count {
+            body = squeezed
+            compression = .lzfse
+        }
+        let plaintextHash = Data(SHA256.hash(data: chunk))
+        var header = Data()
+        header.append(ObjectEnvelope.magic)
+        header.append(ObjectEnvelope.plaintextFormatVersion)
+        header.append(compression.rawValue)
+        header.append(0)
+        header.append(0)
+        for shift in stride(from: 56, through: 0, by: -8) {
+            header.append(UInt8((UInt64(originalSize) >> UInt64(shift)) & 0xFF))
+        }
+        header.append(plaintextHash)
+        var payload = header
+        payload.append(body)
+        return EncodedObject(
+            objectID: objectID,
+            payload: payload,
+            originalSize: originalSize,
+            storedSize: payload.count,
+            compression: compression,
+            keyVersion: 0,
+            formatVersion: ObjectEnvelope.plaintextFormatVersion
+        )
+    }
+
+    private func decodePlaintext(
+        _ payload: Data,
+        objectID: String,
+        expectingSize: Int?
+    ) throws -> Data {
+        guard !mode.isEncrypted else {
+            throw ObjectCodecError.encryptionMismatch
+        }
+        guard payload.count >= ObjectEnvelope.plaintextHeaderSize else {
+            throw ObjectCodecError.tooShort(payload.count)
+        }
+        let base = payload.startIndex
+        guard let compression = ObjectEnvelope.CompressionKind(rawValue: payload[base + 5]) else {
+            throw ObjectCodecError.unsupportedCompression(payload[base + 5])
+        }
+        let rawOriginalSize = Self.readUInt64(payload, at: base + 8)
+        guard let originalSize = Int(exactly: rawOriginalSize),
+              originalSize >= 0,
+              originalSize <= limits.maxObjectBytes,
+              originalSize <= limits.maxDecompressedBytes else {
+            throw ObjectCodecError.sizeLimitExceeded(
+                rawOriginalSize > UInt64(Int.max) ? Int.max : Int(rawOriginalSize)
+            )
+        }
+        let hashStart = base + 16
+        let expectedHash = payload.subdata(in: hashStart..<(hashStart + 32))
+        let body = payload.subdata(in: (base + ObjectEnvelope.plaintextHeaderSize)..<payload.endIndex)
+
+        let chunk: Data
+        switch compression {
+        case .none:
+            chunk = body
+        case .lzfse:
+            guard let inflated = Self.lzfseDecompress(body, originalSize: originalSize) else {
+                throw ObjectCodecError.decompressionFailed
+            }
+            chunk = inflated
+        }
         guard chunk.count == originalSize else {
             throw ObjectCodecError.sizeMismatch(expected: originalSize, actual: chunk.count)
         }

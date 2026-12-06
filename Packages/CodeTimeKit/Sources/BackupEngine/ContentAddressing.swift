@@ -18,9 +18,13 @@ import CryptoKit
 /// stored exactly once and never re-uploaded.
 public struct ContentHasher: Sendable {
     private let dedupKey: SymmetricKey
+    private let mode: RepositoryKeyMode
 
     /// Derives the repository-scoped dedup key from the master key via HKDF.
-    public init(masterKey: Data) {
+    /// An unencrypted repository derives no secret at all: object names are the
+    /// plain SHA-256 of the content.
+    public init(masterKey: Data, mode: RepositoryKeyMode = .generated) {
+        self.mode = mode
         self.dedupKey = CryptoBox.deriveKey(
             masterKey: masterKey,
             salt: Data("codetime.v3.objectid".utf8),
@@ -30,6 +34,9 @@ public struct ContentHasher: Sendable {
 
     /// 64 hex characters, namespaced under the first two characters by the store.
     public func objectID(forChunk data: Data) -> String {
+        if mode == .none {
+            return Hashing.sha256Hex(data)
+        }
         let digest = SHA256.hash(data: data)
         let mac = HMAC<SHA256>.authenticationCode(for: Data(digest), using: dedupKey)
         return mac.map { String(format: "%02x", $0) }.joined()
