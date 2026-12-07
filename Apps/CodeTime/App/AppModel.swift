@@ -371,6 +371,9 @@ final class AppModel: ObservableObject {
             }
             installObservers()
             startRefreshLoop()
+            // `cloudSetup` starts as `.checking`; without this probe the dashboard
+            // shows "正在检测 iCloud…" forever until the user opens Settings.
+            await refreshCloudSetup()
             if let migrationNotice {
                 showToast(migrationNotice, style: .success)
             }

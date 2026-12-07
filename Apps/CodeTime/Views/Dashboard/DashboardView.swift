@@ -20,6 +20,56 @@ struct DashboardView: View {
         Dictionary(uniqueKeysWithValues: model.projects.map { ($0.id, $0.name) })
     }
 
+    // MARK: - Storage metrics
+    //
+    // The cards used to read `v3Storage` alone, so on the legacy Kopia engine
+    // every byte figure rendered as "—" even though the numbers existed. Each
+    // metric now resolves through `StorageMetrics`, which picks the best source
+    // for the running engine and labels it.
+
+    private var cloudConfigured: Bool {
+        model.settings.iCloudEnabled || !(model.settings.localMirrorPath ?? "").isEmpty
+    }
+
+    private var newestSnapshotTotals: (files: Int, bytes: Int64)? {
+        let complete = model.allSnapshots
+            .filter { $0.status == .complete }
+            .map { (projectID: $0.projectID, createdAt: $0.createdAt, fileCount: $0.fileCount, totalSize: $0.totalSize) }
+        return StorageMetrics.newestSnapshotTotals(from: complete)
+    }
+
+    private var localUsage: StorageMetric {
+        StorageMetrics.local(
+            cloudFirstTotal: model.v3Storage?.localTotalBytes,
+            legacyRepositoryBytes: model.repositoryBytes
+        )
+    }
+
+    private var cloudUsage: StorageMetric {
+        StorageMetrics.cloud(
+            cloudFirstChunkBytes: model.v3Storage?.indexedChunkBytes,
+            publishedBytes: model.cloudSummary?.byteSize,
+            cloudConfigured: cloudConfigured
+        )
+    }
+
+    private var contentUsage: StorageMetric {
+        let totals = newestSnapshotTotals
+        return StorageMetrics.content(
+            cloudFirstBytes: model.v3Storage?.backupContentBytes,
+            cloudFirstFiles: model.v3Storage?.backupContentFiles,
+            newestSnapshotFiles: totals?.files,
+            newestSnapshotBytes: totals?.bytes
+        )
+    }
+
+    /// A figure that has not been measured yet reads as text, never as a dash
+    /// that looks like a rendering failure.
+    private func metricValue(_ metric: StorageMetric) -> String {
+        guard let bytes = metric.bytes else { return "—" }
+        return CodeTimeFormat.bytes(bytes)
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
@@ -52,15 +102,15 @@ struct DashboardView: View {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 4), spacing: 14) {
                     MetricCard(
                         title: "本地占用",
-                        value: model.v3Storage.map { CodeTimeFormat.bytes($0.localTotalBytes) } ?? "—",
-                        caption: "含 iCloud 本地副本",
+                        value: metricValue(localUsage),
+                        caption: localUsage.caption,
                         symbol: "internaldrive",
                         tint: CT.accent
                     )
                     MetricCard(
                         title: "iCloud 占用",
-                        value: model.v3Storage.map { CodeTimeFormat.bytes($0.indexedChunkBytes) } ?? "—",
-                        caption: "增量去重后",
+                        value: metricValue(cloudUsage),
+                        caption: cloudUsage.caption,
                         symbol: "icloud.and.arrow.up",
                         tint: CT.mint
                     )
@@ -73,8 +123,8 @@ struct DashboardView: View {
                     )
                     MetricCard(
                         title: "备份内容",
-                        value: model.v3Storage.map { CodeTimeFormat.bytes($0.backupContentBytes) } ?? "—",
-                        caption: model.v3Storage.map { "去重前 · \($0.backupContentFiles) 个文件" } ?? "等待首次备份",
+                        value: metricValue(contentUsage),
+                        caption: contentUsage.caption,
                         symbol: "doc.on.doc",
                         tint: CT.success
                     )
