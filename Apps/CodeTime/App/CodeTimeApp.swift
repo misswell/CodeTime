@@ -34,7 +34,12 @@ struct CodeTimeApp: App {
     @StateObject private var model = AppModel()
 
     var body: some Scene {
-        WindowGroup(id: "main") {
+        // A single-instance window. `WindowGroup` accepts many instances, so
+        // every `openWindow(id: "main")` — the View menu, Check for Updates, the
+        // menu bar item — opened an extra window instead of raising the one the
+        // user already had. `Window` focuses the existing window instead, and
+        // keeps `start()` from running again per window.
+        Window("Temvra", id: "main") {
             RootView()
                 .environmentObject(model)
                 .task { await model.start() }

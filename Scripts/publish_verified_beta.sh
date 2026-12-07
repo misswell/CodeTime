@@ -11,12 +11,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 ./Scripts/validate_release_tag.sh "$TAG" "${GITHUB_SHA:?expected candidate commit}"
 
-ATTEMPT="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" | jq -er --arg sha "$GITHUB_SHA" \
-  'select(.head_sha == $sha and .conclusion == "success" and .name == "Release Temvra") | .run_attempt')"
-if [[ ! "$ATTEMPT" =~ ^[0-9]+$ ]]; then
-  echo "Candidate execution attempt could not be verified" >&2
-  exit 1
-fi
+gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" | jq -e --arg sha "$GITHUB_SHA" \
+  'select(.head_sha == $sha and .conclusion == "success" and .name == "Release Temvra")' >/dev/null \
+  || { echo "Candidate run does not match the build commit" >&2; exit 1; }
 
 WORK="$(mktemp -d "${RUNNER_TEMP:-/tmp}/codetime-verified-beta.XXXXXX")"
 MOUNT="$WORK/mount"
@@ -28,7 +25,23 @@ cleanup() {
 trap cleanup EXIT
 for FILES in 100000 1000000; do
   PERF="$WORK/performance-$FILES"
-  if ! gh run download "$RUN" --repo "$GITHUB_REPOSITORY" --name "codetime-v3-performance-$FILES-$RUN-$ATTEMPT" --dir "$PERF" 2>/dev/null; then
+  # Find the report by name prefix, not by `run_attempt`.
+  #
+  # A GitHub run's `run_attempt` counts EVERY job rerun in that run, but a
+  # performance report is only produced by the attempt that actually ran the
+  # benchmark. Beta 18 hit exactly this: the `beta` job was rerun for macOS
+  # runner capacity, so `run_attempt` reached 3 and then 5 while the report
+  # stayed at `-1`. Pinning the artifact name to the current attempt made the
+  # publish step fail with "missing 100000-file performance report" even though
+  # a valid report existed. The report itself already carries `run_id` and
+  # `commit`, which identify it unambiguously; `run_attempt` adds nothing.
+  PREFIX="codetime-v3-performance-$FILES-$RUN-"
+  # `gh api --jq` forwards only the filter (no `--arg`), so the prefix is
+  # spliced in as a jq string literal. It is built from digits and a fixed
+  # ASCII prefix, never from user input.
+  ARTIFACT="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/artifacts" \
+    --jq "[.artifacts[] | select(.name | startswith(\"$PREFIX\")) | select(.expired | not)] | sort_by(.created_at) | last | .name")"
+  if [ -z "$ARTIFACT" ] || [ "$ARTIFACT" = "null" ]; then
     if [ "$FILES" = "1000000" ]; then
       # Release candidates run the 100k scenario unless full_scale was requested.
       echo "million-file performance report not part of this candidate; skipped"
@@ -37,9 +50,16 @@ for FILES in 100000 1000000; do
     echo "missing 100000-file performance report" >&2
     exit 1
   fi
+  echo "performance report: $ARTIFACT"
+  if ! gh run download "$RUN" --repo "$GITHUB_REPOSITORY" --name "$ARTIFACT" --dir "$PERF" 2>/dev/null; then
+    echo "could not download performance report $ARTIFACT" >&2
+    exit 1
+  fi
   DIGEST="$(shasum -a 256 "$PERF/v3-performance.log" | awk '{print $1}')"
-  jq -e --arg sha "$GITHUB_SHA" --arg run "$RUN" --arg attempt "$ATTEMPT" --arg digest "$DIGEST" \
-    '.commit == $sha and .run_id == $run and .run_attempt == $attempt and .configuration == "release"
+  # The attempt that produced the report is whatever the report itself records;
+  # it is not compared against the run's current attempt.
+  jq -e --arg sha "$GITHUB_SHA" --arg run "$RUN" --arg digest "$DIGEST" \
+    '.commit == $sha and .run_id == $run and .configuration == "release"
      and .transcript_sha256 == $digest and .gate == "PASS"' "$PERF/v3-performance.json" >/dev/null
   python3 Scripts/check_v3_performance.py "$PERF/v3-performance.log" --files "$FILES" \
     --require-restore --require-resource-samples --require-disk-high-water

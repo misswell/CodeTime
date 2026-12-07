@@ -983,4 +983,38 @@ final class CloudSetupRegressionTests: XCTestCase {
             "AppModel 不得再硬编码受保护目录"
         )
     }
+
+    /// The app window must be single-instance.
+    ///
+    /// `WindowGroup` accepts any number of instances, so each `openWindow(id:
+    /// "main")` call — the View menu, Check for Updates, the menu bar item —
+    /// created another window instead of raising the existing one. Users ended
+    /// up with two or three copies of the app, each holding its own AppModel and
+    /// therefore its own scheduler and iCloud state. `Window` focuses the
+    /// existing window instead. This pins the scene type so a future edit cannot
+    /// quietly reintroduce multi-instance windows.
+    func testAppWindowIsSingleInstance() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let app = try String(
+            contentsOf: repoRoot.appendingPathComponent("Apps/CodeTime/App/CodeTimeApp.swift"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(
+            app.contains("Window(\"Temvra\", id: \"main\")"),
+            "主窗口必须是单实例 Window 场景"
+        )
+        // Check only executable lines: the explanation above the scene names the
+        // multi-instance type on purpose.
+        let codeLines = app
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.hasPrefix("//") && !$0.hasPrefix("///") }
+        XCTAssertFalse(
+            codeLines.contains { $0.contains("WindowGroup") },
+            "WindowGroup 会为每次 openWindow 新建窗口，主窗口不得使用"
+        )
+    }
 }
