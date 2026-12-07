@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import SystemConfiguration
 import SharedModels
 import BackupEngine
 import CloudMirrorStore
@@ -371,15 +372,21 @@ public enum SingleMacICloudAcceptance {
 
     /// A stable machine identity for the evidence chain.
     ///
-    /// `ProcessInfo.hostName` resolves through DNS, so it degrades to the bare
-    /// host name when the network is unavailable and back to the fully qualified
-    /// name when it returns. A single acceptance run spans several processes and
-    /// a network blip would otherwise split one Mac's evidence into two
-    /// identities, which the evidence checker correctly rejects. The local host
-    /// name is set on the machine and does not depend on resolution.
+    /// A single acceptance run spans several processes. Any host name that can
+    /// change between them splits one Mac's evidence into two identities, which
+    /// the evidence checker correctly rejects. Two sources are NOT safe:
+    /// `ProcessInfo.hostName` resolves through DNS (it degrades to the bare name
+    /// when resolution fails), and `Host.current().name` intermittently returns
+    /// empty inside the App Sandbox — which then fell through to that same
+    /// DNS-derived name. SystemConfiguration reads the name stored on the
+    /// machine, with no DNS lookup and no sandbox issue.
     static var stableHostName: String {
-        let local = Host.current().name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !local.isEmpty { return local }
+        if let local = SCDynamicStoreCopyLocalHostName(nil) as String? {
+            let trimmed = local.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        let hostLocal = Host.current().name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !hostLocal.isEmpty { return hostLocal }
         let fallback = ProcessInfo.processInfo.hostName
         return fallback.isEmpty ? "unknown-host" : fallback
     }
