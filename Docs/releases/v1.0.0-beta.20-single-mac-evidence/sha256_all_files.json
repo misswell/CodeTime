@@ -1,0 +1,32 @@
+{
+  "app_build": "1",
+  "app_version": "1.0.0",
+  "assertions": {
+    "checked_files": 3,
+    "expected_files": 3,
+    "sha256_all": true
+  },
+  "candidate_sha256": "0b215cb68e47cbfcd18acaa3d5dc38373df9b7f28649285780680423add9bfd5",
+  "commit": "b129b69f685766f5f12a157629be42b2565ae9d3",
+  "device_id": "5D683DF6-3962-45D2-BEBA-D19BD95EDFB6",
+  "evidence_kind": "real",
+  "host": "GFMBA",
+  "measurements": {
+    "restored_sha256": {
+      ".hidden": "44299d5a7e80109ed114379506d435468e3855c2ec3f7b3a4ebef55113be9afb",
+      "a.txt": "4c7d8d9154f2cd7b03e01e611e641b2a4f6a7f7961967356236bcd8f5c7674fd",
+      "nested/tool": "3781e70e05fdc89bf03495c22a48b4eb44148762124897cf7069494c06ff4531"
+    },
+    "source_sha256": {
+      ".hidden": "44299d5a7e80109ed114379506d435468e3855c2ec3f7b3a4ebef55113be9afb",
+      "a.txt": "4c7d8d9154f2cd7b03e01e611e641b2a4f6a7f7961967356236bcd8f5c7674fd",
+      "nested/tool": "3781e70e05fdc89bf03495c22a48b4eb44148762124897cf7069494c06ff4531"
+    }
+  },
+  "observed_at": "2026-12-07T18:11:15Z",
+  "producer": "codetime-signed-app-icloud-v1",
+  "result": "passed",
+  "run_id": "7B8C7E71-3A58-41DC-A92F-570F7C1B5692",
+  "scenario": "sha256_all_files",
+  "runtime_log_sha256": "c7f3f576e3c0291ed73aad5c5b6967a28a654ffefefffee1afced4afb169cae7"
+}
