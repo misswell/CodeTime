@@ -1050,7 +1050,12 @@ final class AppModel: ObservableObject {
         case .legacyLocalCleanupPending:
             showToast("已保留旧本地仓库 \(CodeTimeFormat.bytes(status.legacyLocalBytes))", style: .info)
         case .blocked:
-            showToast("迁移已暂停：\(status.detail)", style: .warning)
+            // Say what to do next. A bare "blocked" after a progress spinner that
+            // vanished in two seconds told the user nothing at all.
+            let hint = status.detail.contains("正在运行")
+                ? "有备份或恢复任务正在运行。等它结束后再点「重新尝试」，迁移会从断点继续，不会重复上传。"
+                : status.detail
+            showToast("迁移未开始：\(hint)", style: .warning)
         default:
             showToast(status.detail, style: .info)
         }

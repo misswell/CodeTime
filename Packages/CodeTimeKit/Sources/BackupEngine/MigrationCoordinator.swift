@@ -127,14 +127,21 @@ public struct BackupMigrationCoordinator: Sendable {
             if !state.hasLegacy {
                 return MigrationStatus(phase: .complete, detail: "没有旧版备份需要迁移")
             }
-            let phase = recorded ?? (state.cloudV2Verified ? .legacyCloudVerified : .legacyDetected)
+            // `blocked` is a past outcome, not a stage. The journal keeps it so the
+            // reason survives a restart, but replaying it as the current phase made
+            // the card report a transient failure forever: after one "backup is
+            // running" collision the UI still said that hours later, with no way to
+            // tell whether it was still true. Report the last real stage instead and
+            // let `run()` try again — it is idempotent and resumes from the journal.
+            let resumePhase = recorded == .blocked ? nil : recorded
+            let phase = resumePhase ?? (state.cloudV2Verified ? .legacyCloudVerified : .legacyDetected)
             // A previous build could stop at `legacyLocalCleanupPending` and wait
             // for a second confirmation. Cleanup is now part of the migration, so
             // that state is simply "not finished yet" and needs no user decision.
             return MigrationStatus(
-                phase: phase == .blocked ? .blocked : phase,
+                phase: phase,
                 detail: "检测到旧版本地仓库 \(state.localBytes) 字节",
-                requiresUserAction: phase == .blocked,
+                requiresUserAction: false,
                 legacyLocalBytes: state.localBytes
             )
         } catch {

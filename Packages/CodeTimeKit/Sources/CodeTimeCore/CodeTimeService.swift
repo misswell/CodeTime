@@ -1645,7 +1645,10 @@ public actor CodeTimeService {
     public func runBackupMigration(releaseLegacyLocalSpace: Bool = true) async -> MigrationStatus {
         let runtimeLease: OperationLease
         do {
-            runtimeLease = try operationLeases.acquire(.exclusive, timeout: 30)
+            // Async wait: a backup holding the shared side can run for a long
+            // time on iCloud, and blocking a cooperative thread here starved the
+            // very calls that backup needed. See OperationLeaseManager.acquireAsync.
+            runtimeLease = try await operationLeases.acquireAsync(.exclusive, timeout: 30)
         } catch {
             return MigrationStatus(phase: .blocked, detail: "备份/恢复任务正在运行，迁移稍后重试", requiresUserAction: true)
         }

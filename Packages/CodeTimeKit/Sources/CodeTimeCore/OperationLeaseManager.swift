@@ -27,6 +27,12 @@ public final class OperationLeaseManager: @unchecked Sendable {
 
     /// Blocks until the requested mode is available or the timeout elapses.
     /// `timeout == 0` performs a single non-blocking attempt.
+    ///
+    /// This is the synchronous form, for callers already on a blocking thread.
+    /// Async callers must use `acquireAsync` instead: `Thread.sleep` inside an
+    /// async context parks a cooperative-pool thread, and when the pool is busy
+    /// with iCloud file coordination the wait never even starts — the caller
+    /// returns "busy" immediately instead of waiting out its timeout.
     public func acquire(_ mode: Mode, timeout: TimeInterval = 0) throws -> OperationLease {
         let fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard fd >= 0 else {
@@ -50,6 +56,40 @@ public final class OperationLeaseManager: @unchecked Sendable {
                 )
             }
             Thread.sleep(forTimeInterval: 0.05)
+        }
+    }
+
+    /// Async form of `acquire`. Waits with `Task.sleep` so the cooperative pool
+    /// stays free while another task holds the lease — a migration waiting for a
+    /// long backup to finish must not occupy a thread that the backup itself
+    /// needs for its iCloud calls.
+    public func acquireAsync(_ mode: Mode, timeout: TimeInterval = 0) async throws -> OperationLease {
+        let fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw CodeTimeError.repositoryUnavailable("无法打开运行时锁：\(path)")
+        }
+        let operation = mode == .shared ? LOCK_SH : LOCK_EX
+        let deadline = Date().addingTimeInterval(max(0, timeout))
+        while true {
+            if flock(fd, operation | LOCK_NB) == 0 {
+                return OperationLease(fd: fd, path: path)
+            }
+            let code = errno
+            guard code == EWOULDBLOCK || code == EAGAIN else {
+                close(fd)
+                throw CodeTimeError.repositoryBusy("运行时锁失败（errno \(code)）")
+            }
+            if Date() >= deadline {
+                close(fd)
+                throw CodeTimeError.repositoryBusy(
+                    mode == .exclusive ? "备份/恢复任务正在运行，维护操作稍后重试" : "维护任务正在运行"
+                )
+            }
+            if Task.isCancelled {
+                close(fd)
+                throw CodeTimeError.repositoryBusy("等待运行时锁时被取消")
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
         }
     }
 }

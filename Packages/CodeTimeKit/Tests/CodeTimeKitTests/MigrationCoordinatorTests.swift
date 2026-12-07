@@ -264,4 +264,27 @@ final class MigrationCoordinatorTests: XCTestCase {
         XCTAssertFalse(status.requiresUserAction, "清理是迁移的一部分，不再要求二次确认")
         XCTAssertEqual(probe.calls, ["inspect"], "status 不得执行任何迁移步骤")
     }
+
+    /// A recorded `blocked` is a past outcome, not a current stage.
+    ///
+    /// Replaying it made the migration card report a transient failure forever:
+    /// one "backup is running" collision left the UI saying that hours later, with
+    /// no way to tell whether it was still true, and "重新尝试" looked like it did
+    /// nothing because the card never left that state.
+    func testBlockedJournalEntryDoesNotStickAsCurrentStatus() async throws {
+        let probe = FakeProbe()
+        probe.state.cloudV2Present = true
+        probe.state.cloudV2Verified = true
+        let journal = FakeJournal()
+        try await journal.appendMigrationEvent(
+            MigrationJournalEntryV3(phase: MigrationPhase.blocked.rawValue, detail: "备份/恢复任务正在运行")
+        )
+
+        let status = await coordinator(probe, journal).status()
+
+        XCTAssertNotEqual(status.phase, .blocked, "历史阻塞记录不得作为当前状态回放")
+        XCTAssertEqual(status.phase, .legacyCloudVerified, "应回到最后一个真实完成的阶段")
+        XCTAssertFalse(status.requiresUserAction)
+        XCTAssertEqual(probe.calls, ["inspect"], "status 不得执行任何迁移步骤")
+    }
 }
