@@ -447,7 +447,7 @@ private struct CloudSettingsView: View {
                 if let migration = model.migrationStatus, migration.phase != .complete {
                     SettingsCard(
                         title: "迁移旧备份",
-                        subtitle: "旧历史继续保留在 Cloud Format v2；只有新格式基线验证通过并且你明确同意后，才会释放旧本地仓库。"
+                        subtitle: "旧历史继续保留在 Cloud Format v2；新格式基线验证通过后，一次迁移就会释放旧本地仓库，只保留索引与有界缓存。"
                     ) {
                         HStack(alignment: .top, spacing: 12) {
                             Image(systemName: migration.phase == .blocked

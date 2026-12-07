@@ -1573,11 +1573,11 @@
     "id": "CT-158",
     "test": "testCT158_HappyPathWithConsentReleasesLegacyLast",
     "file": "Packages/CodeTimeKit/Tests/CodeTimeKitTests/MigrationCoordinatorTests.swift",
-    "purpose": "v2→v3 迁移状态机：顺序、失败阻塞、崩溃续跑、释放旧仓库需显式同意",
+    "purpose": "v2→v3 迁移状态机：顺序、失败阻塞、崩溃续跑、默认同意即释放旧仓库",
     "required": true,
     "manualAcceptance": false,
     "acceptanceReason": "",
-    "invariant": "旧云副本与 v3 基线都验证通过后才允许清理；失败一律 blocked 且保留旧数据"
+    "invariant": "旧云副本与 v3 基线都验证通过后才允许清理；失败一律 blocked 且保留旧数据；保留旧仓库是显式选择而非默认"
   },
   {
     "id": "CT-159",
@@ -1611,13 +1611,13 @@
   },
   {
     "id": "CT-162",
-    "test": "testCT162_MigrationReleasesLegacyOnlyWithConsentAndKeepsHistory",
+    "test": "testCT162_MigrationReleasesLegacyAndKeepsHistory",
     "file": "Packages/CodeTimeKit/Tests/CodeTimeKitTests/ServiceMigrationIntegrationTests.swift",
-    "purpose": "服务层 v2→v3 迁移：基线验证、显式同意后才释放旧仓库、旧历史保留",
+    "purpose": "服务层 v2→v3 迁移：旧引擎下即可报告待迁移、一次调用完成并释放旧仓库、旧历史保留",
     "required": true,
     "manualAcceptance": false,
     "acceptanceReason": "",
-    "invariant": "未同意时旧仓库原样保留；切换后旧版本仍可列出；同意后才允许清理"
+    "invariant": "旧仓库存在时状态非 complete（UI 迁移入口的前提）；迁移完成后本机仓库为空且引擎切到 v3；旧版本仍可列出与恢复"
   },
   {
     "id": "CT-163",

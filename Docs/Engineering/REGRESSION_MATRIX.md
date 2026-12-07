@@ -162,11 +162,11 @@
 | CT-155 | `testCT155_FullProjectRestoreIsBitForBit` | 按需恢复：staging、逐文件校验、单文件/目录范围、路径穿越拒绝、失败不触碰目标 | 是 | 否 |
 | CT-156 | `testCT156_CacheStoresReadsAndEvictsLRUWithinBudget` | 缓存预算/固定条目/越界拒绝 + iCloud 本地副本驱逐的确认与失败上报 | 是 | 否 |
 | CT-157 | `testCT157_PackFormatRoundTripsEveryObject` | 不可变对象包：格式往返、越界/重复/截断拒绝、引擎打包并恢复 | 是 | 否 |
-| CT-158 | `testCT158_HappyPathWithConsentReleasesLegacyLast` | v2→v3 迁移状态机：顺序、失败阻塞、崩溃续跑、释放旧仓库需显式同意 | 是 | 否 |
+| CT-158 | `testCT158_HappyPathWithConsentReleasesLegacyLast` | v2→v3 迁移状态机：顺序、失败阻塞、崩溃续跑、默认同意即释放旧仓库 | 是 | 否 |
 | CT-159 | `testCT159_FailedUploadKeepsSpooledBytesAndResumeCompletes` | 持久化待上传队列：失败保留加密数据、软上限暂停、崩溃续传、引擎离线后恢复 | 是 | 否 |
 | CT-160 | `testCT160_BackupBrowseDiffRestoreAndVerifyThroughTheAdapter` | BackupEngine v3 适配层：备份/列表/浏览/读取/Diff/单文件恢复/全量校验 | 是 | 否 |
 | CT-161 | `testCT161_ServiceBacksUpBrowsesRestoresAndReportsSpace` | 服务层真正走 v3 引擎：设置切换、快照、浏览、恢复、空间统计 | 是 | 否 |
-| CT-162 | `testCT162_MigrationReleasesLegacyOnlyWithConsentAndKeepsHistory` | 服务层 v2→v3 迁移：基线验证、显式同意后才释放旧仓库、旧历史保留 | 是 | 否 |
+| CT-162 | `testCT162_MigrationReleasesLegacyAndKeepsHistory` | 服务层 v2→v3 迁移：旧引擎下即可报告待迁移、一次调用完成并释放旧仓库、旧历史保留 | 是 | 否 |
 | CT-163 | `testCT163_TombstonesFirstThenSweepsOnlyExpiredUnreferencedData` | v3 两阶段云端 GC：先墓碑、引用重算、宽限期后只删除无引用对象/版本 | 是 | 否 |
 | CT-164 | `testCT164_NewMacDiscoversAndRestoresV3Project` | 新 Mac：发现 v3 项目、用恢复密钥恢复版本、注册项目并继续浏览历史 | 是 | 否 |
 | CT-165 | `testCT165_OnboardingStartsFreshInstallOnV3` | 全新安装且云端可用时默认启用 v3；已有快照的安装保持旧引擎直到迁移 | 是 | 否 |

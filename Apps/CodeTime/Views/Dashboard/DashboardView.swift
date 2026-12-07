@@ -219,6 +219,11 @@ struct DashboardView: View {
 struct StorageSummaryCard: View {
     @EnvironmentObject var model: AppModel
 
+    /// Same single confirmation as the Settings card: one "yes" covers the whole
+    /// migration, including releasing the old local repository. The upload is
+    /// many gigabytes, so it must never start from a stray click.
+    @State private var confirmMigration = false
+
     private var isV3: Bool { model.settings.engineMode == .cloudFirst }
 
     private var storageLocation: String? {
@@ -228,7 +233,11 @@ struct StorageSummaryCard: View {
     }
 
     private var storageDescription: String {
-        guard isV3 else { return "Kopia 仓库保留完整数据副本，用于快速浏览与本地恢复。" }
+        // Legacy engine: this Mac still holds a complete copy because the
+        // migration has not run yet. Say that plainly instead of presenting it
+        // as the intended design — the target is backups in the cloud and only
+        // an index here.
+        guard isV3 else { return "尚未迁移：本机仍保存完整加密副本。迁移后只保留索引与有界缓存。" }
         guard let storageLocation else { return "请在设置中选择 iCloud Drive 或本地镜像。" }
         return "备份历史保存在\(storageLocation)。应用数据目录保留索引、下载缓存和受保护的待上传数据。"
     }
@@ -243,7 +252,7 @@ struct StorageSummaryCard: View {
                         .frame(width: 38, height: 38)
                         .background(Circle().fill(CT.accent.opacity(0.12)))
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(isV3 ? "云端优先 · 本地只保留必要数据" : "本地加密仓库")
+                        Text(isV3 ? "云端优先 · 本地只保留必要数据" : "旧版引擎 · 尚未迁移")
                             .font(.subheadline.weight(.semibold))
                         Text(storageDescription)
                             .font(.caption)
@@ -326,15 +335,41 @@ struct StorageSummaryCard: View {
                         .foregroundStyle(.orange)
                     }
                 } else if model.repositoryBytes ?? 0 > 0 {
-                    HStack {
-                        Text("检测到旧版本地仓库。迁移会保留旧历史并验证新格式，之后才允许释放本地空间。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("查看迁移选项") {
-                            model.selectedSection = .settings
+                    // The old local repository is the whole reason this Mac is
+                    // holding gigabytes. Offer the migration here, with the size
+                    // and the one click that finishes it, instead of a footnote
+                    // that sends the user hunting through Settings tabs.
+                    HStack(alignment: .top, spacing: 12) {
+                        Image(systemName: "arrow.triangle.2.circlepath.icloud")
+                            .foregroundStyle(CT.accent)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("本机仍保留旧版完整仓库（\(CodeTimeFormat.bytes(model.repositoryBytes ?? 0))）")
+                                .font(.subheadline.weight(.semibold))
+                            Text("迁移会把旧历史上传到 iCloud 并校验，然后释放本机仓库，只保留索引与有界缓存。旧版本仍可从 iCloud 恢复。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
+                        Spacer()
+                        Button("开始迁移…") {
+                            confirmMigration = true
+                        }
+                        .buttonStyle(.borderedProminent)
                         .controlSize(.small)
+                        .disabled(model.isBusy)
+                        .confirmationDialog(
+                            "开始迁移到云端优先引擎？",
+                            isPresented: $confirmMigration,
+                            titleVisibility: .visible
+                        ) {
+                            Button("开始迁移") {
+                                Task { await model.runMigration() }
+                            }
+                            Button("取消", role: .cancel) {}
+                        } message: {
+                            Text(model.migrationEstimate?.detail
+                                 ?? "迁移会把旧历史上传到 iCloud 并校验，然后释放本机仓库，只保留索引与有界缓存；旧版本仍可从 iCloud 恢复。上传期间请不要退出应用。")
+                        }
                     }
                 }
             }

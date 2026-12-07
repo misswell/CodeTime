@@ -714,9 +714,12 @@ final class AppModel: ObservableObject {
                 firstBackup.detail = "iCloud 已完成确认，云端版本已发布。"
                 showToast("云端备份已发布", style: .success)
             }
-            if settings.engineMode == .cloudFirst {
-                migrationStatus = await service.backupMigrationStatus()
-            }
+            // Load the migration status on BOTH engines. Gating this on
+            // `.cloudFirst` hid the migration card from exactly the installs that
+            // still need it: a Kopia install kept `migrationStatus` nil forever, so
+            // "开始迁移" never appeared and the legacy repository was never
+            // released.
+            migrationStatus = await service.backupMigrationStatus()
             migrationEstimate = await service.migrationCapacityEstimate()
             if selectedProjectID == nil, let first = projects.first {
                 selectedProjectID = first.id

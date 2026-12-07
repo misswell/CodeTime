@@ -31,7 +31,7 @@ final class ServiceMigrationIntegrationTests: XCTestCase {
         try super.tearDownWithError()
     }
 
-    func testCT162_MigrationReleasesLegacyOnlyWithConsentAndKeepsHistory() async throws {
+    func testCT162_MigrationReleasesLegacyAndKeepsHistory() async throws {
         _ = try await service.bootstrap()
         let mirror = workspace.appendingPathComponent("mirror", isDirectory: true)
         try FileManager.default.createDirectory(at: mirror, withIntermediateDirectories: true)
@@ -46,6 +46,16 @@ final class ServiceMigrationIntegrationTests: XCTestCase {
         let project = try await service.addProject(url: projectRoot, name: "legacy")
         let legacy = try await service.createSnapshot(projectID: project.id, trigger: .manual)
         XCTAssertEqual(legacy.snapshot.cloudState, .synced)
+
+        // The UI only offers "开始迁移" when this status says there is something
+        // to migrate, and it used to be read only on the cloud-first engine —
+        // the one engine that never needs migrating. A legacy install therefore
+        // had no migration entry point at all. Pin the precondition the UI needs.
+        let before = await service.backupMigrationStatus()
+        XCTAssertNotEqual(before.phase, .complete, "旧仓库存在时必须报告待迁移")
+        XCTAssertGreaterThan(before.legacyLocalBytes, 0)
+        let engineBefore = try await service.currentSettings().engineMode
+        XCTAssertEqual(engineBefore, .kopia, "迁移前应仍停在旧引擎")
 
         // One call now finishes the migration, including releasing the legacy
         // local repository: backups belong in the cloud and this Mac keeps only
