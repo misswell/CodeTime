@@ -987,10 +987,10 @@ final class AppModel: ObservableObject {
         await refreshStorageStatus()
     }
 
-    /// Runs the v2→v3 migration. Releasing the old local repository is a separate
-    /// explicit decision; without it the baseline is still verified and v3 becomes
-    /// the active engine.
-    func runMigration(releaseLegacyLocalSpace: Bool = false) async {
+    /// Runs the v2→v3 migration. Releasing the old local repository is part of the
+    /// migration: the cloud keeps the history and this Mac keeps only the index and
+    /// a bounded cache, so there is no second question to answer.
+    func runMigration(releaseLegacyLocalSpace: Bool = true) async {
         guard let service else { return }
         isBusy = true
         busyLabel = "正在迁移旧备份…"
@@ -1001,9 +1001,9 @@ final class AppModel: ObservableObject {
         persistedSettings = settings
         switch status.phase {
         case .complete:
-            showToast("迁移完成", style: .success)
+            showToast("迁移完成，本机只保留索引与缓存", style: .success)
         case .legacyLocalCleanupPending:
-            showToast("基线已验证。旧本地仓库仍占用空间，可选择释放", style: .info)
+            showToast("已保留旧本地仓库 \(CodeTimeFormat.bytes(status.legacyLocalBytes))", style: .info)
         case .blocked:
             showToast("迁移已暂停：\(status.detail)", style: .warning)
         default:

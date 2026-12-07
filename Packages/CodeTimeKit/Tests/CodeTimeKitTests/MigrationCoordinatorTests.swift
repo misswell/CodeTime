@@ -158,17 +158,34 @@ final class MigrationCoordinatorTests: XCTestCase {
         XCTAssertFalse(probe.state.localPresent)
     }
 
-    func testCT158_WithoutConsentLegacyStaysOnDisk() async throws {
+    /// The default consent now finishes the job. Backups live in the cloud and
+    /// this Mac keeps only an index, so stopping to ask "release the old repo?"
+    /// a second time would leave the disk full and the migration pointless.
+    func testCT158_DefaultConsentReleasesLegacyLocalSpace() async throws {
         let probe = FakeProbe()
         let journal = FakeJournal()
         let status = await coordinator(probe, journal).run(consent: .default)
 
-        XCTAssertEqual(status.phase, .legacyLocalCleanupPending)
-        XCTAssertTrue(status.requiresUserAction)
-        XCTAssertEqual(status.legacyLocalBytes, 4_000_000_000)
-        XCTAssertFalse(probe.calls.contains("cleanup"), "未获同意不得删除本地旧仓库")
-        XCTAssertTrue(probe.state.localPresent)
+        XCTAssertEqual(status.phase, .complete)
+        XCTAssertFalse(status.requiresUserAction)
+        XCTAssertTrue(probe.calls.contains("cleanup"))
+        XCTAssertFalse(probe.state.localPresent)
         XCTAssertTrue(probe.state.cloudV2Verified, "旧备份必须先完成云端校验")
+    }
+
+    /// Callers that must inspect the migration without changing local storage can
+    /// still opt out explicitly, but that is no longer the default and no longer
+    /// asks the user to decide later.
+    func testCT158_ExplicitKeepLegacyLeavesTheRepositoryAndNeedsNoUserAction() async throws {
+        let probe = FakeProbe()
+        let journal = FakeJournal()
+        let status = await coordinator(probe, journal).run(consent: .keepLegacyLocal)
+
+        XCTAssertEqual(status.phase, .legacyLocalCleanupPending)
+        XCTAssertFalse(status.requiresUserAction, "不再要求用户二次确认")
+        XCTAssertEqual(status.legacyLocalBytes, 4_000_000_000)
+        XCTAssertFalse(probe.calls.contains("cleanup"), "明确要求保留时不得删除")
+        XCTAssertTrue(probe.state.localPresent)
     }
 
     func testCT158_PublishFailureBlocksBeforeTouchingAnythingLocal() async throws {
@@ -244,7 +261,7 @@ final class MigrationCoordinatorTests: XCTestCase {
 
         let status = await coordinator(probe, journal).status()
         XCTAssertEqual(status.phase, .legacyLocalCleanupPending)
-        XCTAssertTrue(status.requiresUserAction)
+        XCTAssertFalse(status.requiresUserAction, "清理是迁移的一部分，不再要求二次确认")
         XCTAssertEqual(probe.calls, ["inspect"], "status 不得执行任何迁移步骤")
     }
 }

@@ -880,13 +880,28 @@ public actor KopiaBackupEngine: BackupEngine {
 
     // MARK: - Mapping
 
+    /// First candidate that is a real count. Kopia reports 0 for statistics it
+    /// did not compute, which must not override a source that did count.
+    private static func firstPositive(_ candidates: Int?...) -> Int? {
+        for candidate in candidates {
+            if let candidate, candidate > 0 { return candidate }
+        }
+        return candidates.compactMap { $0 }.first
+    }
+
     private func mapSnapshot(
         _ raw: KopiaSnapshotJSON,
         projectID: UUID,
         fallbackTrigger: BackupTrigger
     ) -> Snapshot {
         let errorCount = max(raw.stats?.errorCount ?? 0, raw.rootEntry?.summ?.numFailed ?? 0)
-        let fileCount = raw.stats?.fileCount ?? raw.rootEntry?.summ?.files ?? 0
+        // `snapshot list --json` omits `rootEntry`, and some Kopia versions report
+        // `stats.fileCount` as 0 for snapshots taken with a policy that skips the
+        // estimate. Treat 0 as "not reported" so the UI never claims a non-empty
+        // snapshot has 0 files; prefer whichever source actually counted.
+        let fileCount = Self.firstPositive(
+            raw.stats?.fileCount, raw.rootEntry?.summ?.files
+        ) ?? 0
         let totalSize = raw.stats?.totalSize ?? raw.rootEntry?.summ?.size ?? 0
         var trigger = raw.tags?["trigger"].flatMap(BackupTrigger.init(rawValue:)) ?? fallbackTrigger
         if raw.tags?["trigger"] == nil, let description = raw.description {

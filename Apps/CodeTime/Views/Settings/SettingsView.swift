@@ -204,9 +204,11 @@ private struct CloudSettingsView: View {
     @State private var isWorking = false
     @State private var migrationPrompt: MigrationPrompt?
 
+    /// One confirmation covers the whole migration, including releasing the old
+    /// local repository: a second "release?" question would ask something the
+    /// user already decided when they chose to move backups into the cloud.
     private enum MigrationPrompt: String, Identifiable {
         case start
-        case release
         var id: String { rawValue }
     }
 
@@ -472,16 +474,18 @@ private struct CloudSettingsView: View {
                                 }
                             }
                             Spacer()
-                            if migration.phase == .legacyLocalCleanupPending {
-                                Button("释放旧本地空间…") {
-                                    migrationPrompt = .release
-                                }
-                                .buttonStyle(.bordered)
-                            } else if migration.phase == .blocked {
+                            if migration.phase == .blocked {
                                 Button("重新尝试…") {
                                     migrationPrompt = .start
                                 }
                                 .buttonStyle(.bordered)
+                            } else if migration.phase == .legacyLocalCleanupPending {
+                                // Only reachable from a build that stopped to ask a
+                                // second time; resuming finishes the cleanup.
+                                Button("继续迁移…") {
+                                    migrationPrompt = .start
+                                }
+                                .buttonStyle(.borderedProminent)
                             } else {
                                 Button("开始迁移…") {
                                     migrationPrompt = .start
@@ -490,28 +494,21 @@ private struct CloudSettingsView: View {
                             }
                         }
                         .confirmationDialog(
-                            migrationPrompt == .release ? "释放旧本地仓库？" : "开始迁移到云端优先引擎？",
+                            "开始迁移到云端优先引擎？",
                             isPresented: Binding(
                                 get: { migrationPrompt != nil },
                                 set: { if !$0 { migrationPrompt = nil } }
                             ),
                             titleVisibility: .visible
                         ) {
-                            if migrationPrompt == .release {
-                                Button("释放旧本地空间", role: .destructive) {
-                                    migrationPrompt = nil
-                                    Task { await model.runMigration(releaseLegacyLocalSpace: true) }
-                                }
-                            } else {
-                                Button("开始迁移") {
-                                    migrationPrompt = nil
-                                    Task { await model.runMigration() }
-                                }
+                            Button("开始迁移") {
+                                migrationPrompt = nil
+                                Task { await model.runMigration() }
                             }
                             Button("取消", role: .cancel) { migrationPrompt = nil }
                         } message: {
                             Text(model.migrationEstimate?.detail
-                                 ?? "迁移会保留旧历史，只在新格式验证通过后询问是否释放旧本地仓库。")
+                                 ?? "迁移后新备份只保存在 iCloud，本机仅保留索引与有界缓存；旧本地仓库会被释放，旧版本仍可从 iCloud 恢复。")
                         }
                     }
                 }

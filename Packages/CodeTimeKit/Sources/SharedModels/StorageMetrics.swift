@@ -95,12 +95,11 @@ public enum StorageMetrics {
         newestSnapshotBytes: Int64?
     ) -> StorageMetric {
         if let cloudFirstBytes {
-            let files = cloudFirstFiles ?? 0
             return StorageMetric(
                 bytes: cloudFirstBytes,
-                files: files,
+                files: cloudFirstFiles,
                 source: .cloudFirst,
-                caption: "去重前 · \(files) 个文件"
+                caption: contentCaption(files: cloudFirstFiles)
             )
         }
         if let newestSnapshotBytes, let newestSnapshotFiles {
@@ -108,10 +107,18 @@ public enum StorageMetrics {
                 bytes: newestSnapshotBytes,
                 files: newestSnapshotFiles,
                 source: .legacyRepository,
-                caption: "去重前 · \(newestSnapshotFiles) 个文件"
+                caption: contentCaption(files: newestSnapshotFiles)
             )
         }
         return StorageMetric(bytes: nil, source: .unavailable, caption: "等待首次备份")
+    }
+
+    /// A byte total with no file count must not read as "0 个文件": the engine
+    /// reports 0 for statistics it never computed, and claiming zero files for a
+    /// multi-gigabyte snapshot is simply false.
+    private static func contentCaption(files: Int?) -> String {
+        guard let files, files > 0 else { return "去重前" }
+        return "去重前 · \(files) 个文件"
     }
 
     /// Totals of the newest complete snapshot in each project, matching the

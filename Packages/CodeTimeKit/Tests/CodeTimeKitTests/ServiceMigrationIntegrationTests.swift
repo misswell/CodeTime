@@ -47,14 +47,16 @@ final class ServiceMigrationIntegrationTests: XCTestCase {
         let legacy = try await service.createSnapshot(projectID: project.id, trigger: .manual)
         XCTAssertEqual(legacy.snapshot.cloudState, .synced)
 
-        // Baseline (no consent): v3 is verified, old data still on disk.
-        let pending = await service.runBackupMigration()
-        XCTAssertEqual(pending.phase, .legacyLocalCleanupPending, pending.detail)
-        XCTAssertTrue(pending.requiresUserAction)
-        let repoContents = try FileManager.default.contentsOfDirectory(atPath: paths.repositories.path)
-        XCTAssertFalse(repoContents.isEmpty, "未获同意时不得清理旧仓库")
-        let afterBaseline = try await service.currentSettings()
-        XCTAssertEqual(afterBaseline.engineMode, .cloudFirst, "基线验证后新备份应使用 v3")
+        // One call now finishes the migration, including releasing the legacy
+        // local repository: backups belong in the cloud and this Mac keeps only
+        // the index, so asking a second time would leave the disk full.
+        let done = await service.runBackupMigration()
+        XCTAssertEqual(done.phase, .complete, done.detail)
+        XCTAssertFalse(done.requiresUserAction)
+        let cleaned = try FileManager.default.contentsOfDirectory(atPath: paths.repositories.path)
+        XCTAssertTrue(cleaned.isEmpty, "迁移完成应释放旧本地仓库")
+        let finalSettings = try await service.currentSettings()
+        XCTAssertEqual(finalSettings.engineMode, .cloudFirst, "迁移后新备份应使用 v3")
         XCTAssertTrue(FileManager.default.fileExists(
             atPath: mirror.appendingPathComponent("v3/format.json").path
         ))
@@ -63,16 +65,6 @@ final class ServiceMigrationIntegrationTests: XCTestCase {
         let history = try await service.refreshSnapshots(projectID: project.id)
         XCTAssertTrue(history.contains { $0.id == legacy.snapshot.id }, "旧历史不得消失")
         XCTAssertGreaterThanOrEqual(history.count, 2)
-
-        // Explicit consent releases the local repository; the old version is
-        // still listed (it lives in Cloud Format v2 from now on).
-        let done = await service.runBackupMigration(releaseLegacyLocalSpace: true)
-        XCTAssertEqual(done.phase, .complete, done.detail)
-        let cleaned = try FileManager.default.contentsOfDirectory(atPath: paths.repositories.path)
-        XCTAssertTrue(cleaned.isEmpty, "同意后才允许释放旧本地仓库")
-        let finalSettings = try await service.currentSettings()
-        XCTAssertEqual(finalSettings.engineMode, .cloudFirst)
-        XCTAssertTrue(finalSettings.legacyLocalCleanupApproved)
 
         let historyAfterCleanup = try await service.refreshSnapshots(projectID: project.id)
         XCTAssertTrue(historyAfterCleanup.contains { $0.id == legacy.snapshot.id })

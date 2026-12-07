@@ -1636,12 +1636,13 @@ public actor CodeTimeService {
         }
     }
 
-    /// Runs or resumes the migration. Releasing the old local repository only
-    /// happens with `releaseLegacyLocalSpace` (or a previous explicit approval).
-    /// On success the active engine switches to v3; on any blocked phase the
-    /// legacy engine and its data stay exactly as they were.
+    /// Runs or resumes the migration. Releasing the old local repository is part of
+    /// the migration, not a second decision: backups belong in the cloud and this
+    /// Mac keeps only the index and a bounded cache. On success the active engine
+    /// switches to v3; on any blocked phase the legacy engine and its data stay
+    /// exactly as they were.
     @discardableResult
-    public func runBackupMigration(releaseLegacyLocalSpace: Bool = false) async -> MigrationStatus {
+    public func runBackupMigration(releaseLegacyLocalSpace: Bool = true) async -> MigrationStatus {
         let runtimeLease: OperationLease
         do {
             runtimeLease = try operationLeases.acquire(.exclusive, timeout: 30)

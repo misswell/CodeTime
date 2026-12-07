@@ -63,12 +63,21 @@ public protocol MigrationProbing: Sendable {
 }
 
 public struct MigrationConsent: Sendable, Equatable {
-    /// The user explicitly opted into releasing the old local repository.
+    /// Releasing the old local repository is part of the migration, not a second
+    /// question. The product promise is that backups live in the cloud and this
+    /// Mac keeps only an index plus a bounded cache, so a migration that left
+    /// ~10 GB of legacy repository behind would not have done its job. The user
+    /// still approves once, before anything runs, and that approval covers the
+    /// cleanup — old history stays recoverable from the cloud.
     public var releaseLegacyLocalSpace: Bool
 
-    public init(releaseLegacyLocalSpace: Bool = false) {
+    public init(releaseLegacyLocalSpace: Bool = true) {
         self.releaseLegacyLocalSpace = releaseLegacyLocalSpace
     }
+
+    /// Keeps the legacy repository on disk. Only for callers that must inspect
+    /// the migration without changing local storage.
+    public static let keepLegacyLocal = MigrationConsent(releaseLegacyLocalSpace: false)
 
     public static let `default` = MigrationConsent()
 }
@@ -119,10 +128,13 @@ public struct BackupMigrationCoordinator: Sendable {
                 return MigrationStatus(phase: .complete, detail: "没有旧版备份需要迁移")
             }
             let phase = recorded ?? (state.cloudV2Verified ? .legacyCloudVerified : .legacyDetected)
+            // A previous build could stop at `legacyLocalCleanupPending` and wait
+            // for a second confirmation. Cleanup is now part of the migration, so
+            // that state is simply "not finished yet" and needs no user decision.
             return MigrationStatus(
                 phase: phase == .blocked ? .blocked : phase,
                 detail: "检测到旧版本地仓库 \(state.localBytes) 字节",
-                requiresUserAction: phase == .legacyLocalCleanupPending,
+                requiresUserAction: phase == .blocked,
                 legacyLocalBytes: state.localBytes
             )
         } catch {
@@ -203,15 +215,18 @@ public struct BackupMigrationCoordinator: Sendable {
             )
         }
 
-        // 3. Releasing old local space needs the user's explicit decision.
+        // 3. Release the legacy local repository. This is the point of the
+        // migration: the cloud holds the history and this Mac keeps only the
+        // index and a bounded cache. Stopping here for a second confirmation
+        // would leave the disk full and the promise unmet.
         if !consent.releaseLegacyLocalSpace {
             try? await journal.appendMigrationEvent(
                 MigrationJournalEntryV3(phase: MigrationPhase.legacyLocalCleanupPending.rawValue, updatedAt: clock())
             )
             return MigrationStatus(
                 phase: .legacyLocalCleanupPending,
-                detail: "旧本地仓库仍占用 \(state.localBytes) 字节；释放后旧版本仍可从 iCloud 恢复，但恢复时需要临时下载完整旧仓库",
-                requiresUserAction: true,
+                detail: "已保留旧本地仓库 \(state.localBytes) 字节（调用方要求保留）",
+                requiresUserAction: false,
                 legacyLocalBytes: state.localBytes
             )
         }
