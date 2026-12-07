@@ -328,6 +328,49 @@ public enum UbiquitousFiles {
         )
     }
 
+    /// Like `ensureDownloaded`, but returns immediately when the file already has
+    /// local bytes.
+    ///
+    /// `ubiquitousItemDownloadingStatus` reports `.current` for a fully uploaded
+    /// item and `.downloaded` only for one that was fetched. Neither describes
+    /// "this file was written here and is being uploaded right now", so waiting
+    /// for a download confirmation on such a file stalls until the timeout. Local
+    /// reads (hashing an object we just wrote) must not wait on upload state.
+    public static func ensureDownloadedIfNeeded(_ url: URL, timeout: TimeInterval = 300) async throws {
+        let initial = try downloadObservation(of: url)
+        guard initial.isUbiquitousItem == true else {
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                throw CloudStoreError.metadataUnavailable("\(url.lastPathComponent)：文件不存在")
+            }
+            return
+        }
+        if initial.status == .current || initial.status == .downloaded {
+            return
+        }
+        // A dataless placeholder has no local bytes; only then is a download the
+        // right thing to wait for.
+        let localBytes = (try? url.resourceValues(forKeys: [.fileAllocatedSizeKey, .fileSizeKey]))
+        let hasLocalBytes = (localBytes?.fileAllocatedSize ?? 0) > 0
+            || (localBytes?.fileSize ?? 0) > 0
+        if hasLocalBytes { return }
+        try await waitForConfirmedDownload(
+            url,
+            timeout: timeout,
+            initial: initial,
+            refreshURL: { URL(fileURLWithPath: $0.path) },
+            observe: downloadObservation,
+            startDownload: {
+                do { try FileManager.default.startDownloadingUbiquitousItem(at: $0) }
+                catch {
+                    throw CloudStoreError.notDownloaded("\($0.lastPathComponent)：\(error.localizedDescription)")
+                }
+            },
+            pause: {
+                try await Task.sleep(nanoseconds: 300_000_000)
+            }
+        )
+    }
+
     static func waitForConfirmedDownload(
         _ url: URL,
         timeout: TimeInterval,
@@ -545,7 +588,12 @@ public struct ICloudCoordinatedFileAccess: CloudFileAccess {
     }
 
     public func hash(_ url: URL) async throws -> String {
-        try await download(url, timeout: 300)
+        // Only fetch a placeholder that has no local bytes. A file this process
+        // just wrote (the migration copies every object here, then hashes it) is
+        // fully materialised already; asking iCloud to "confirm a download" for
+        // it waits up to the timeout while the item is merely *uploading*.
+        // `hash` is a local read: it must not block on iCloud's upload state.
+        try await UbiquitousFiles.ensureDownloadedIfNeeded(url, timeout: 300)
         return try coordinateReading(url) { actual in
             try Hashing.sha256Hex(fileURL: actual)
         }

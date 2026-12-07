@@ -201,6 +201,70 @@ struct ToastView: View {
     }
 }
 
+/// Persistent, non-blocking progress for work that runs for minutes or hours.
+/// A toast disappears after 3.5 s, which is why a multi-gigabyte migration
+/// previously looked like nothing had happened.
+struct OperationProgressBanner: View {
+    var progress: OperationProgress
+    var onCancel: (() -> Void)?
+
+    @State private var elapsed: TimeInterval = 0
+
+    private func elapsedText(_ total: TimeInterval) -> String {
+        let seconds = max(0, Int(total))
+        if seconds < 60 { return "\(seconds) 秒" }
+        let minutes = seconds / 60
+        if minutes < 60 { return "\(minutes) 分 \(seconds % 60) 秒" }
+        return "\(minutes / 60) 小时 \(minutes % 60) 分"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 9) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(progress.title)
+                    .font(.callout.weight(.semibold))
+                Spacer(minLength: 12)
+                Text("已运行 \(elapsedText(elapsed))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                if let onCancel {
+                    Button("取消", action: onCancel)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+            }
+            if let fraction = progress.fraction {
+                ProgressView(value: fraction)
+                    .progressViewStyle(.linear)
+            }
+            Text(progress.detail)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(maxWidth: 520, alignment: .leading)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(CT.accent.opacity(0.25), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
+        .task(id: progress.startedAt) {
+            // The migration can block for minutes inside an iCloud call, so the
+            // clock is driven from the view rather than from migration progress.
+            while !Task.isCancelled {
+                elapsed = Date().timeIntervalSince(progress.startedAt)
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
+    }
+}
+
 extension ProjectStatus {
     var color: Color {
         switch self {

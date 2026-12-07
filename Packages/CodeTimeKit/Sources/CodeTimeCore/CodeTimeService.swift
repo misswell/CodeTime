@@ -1677,7 +1677,10 @@ public actor CodeTimeService {
         let consent = MigrationConsent(
             releaseLegacyLocalSpace: releaseLegacyLocalSpace || settings.legacyLocalCleanupApproved
         )
-        let status = await coordinator.run(consent: consent)
+        // Honouring task cancellation lets the UI stop a migration that is stuck
+        // behind a slow iCloud call. Every phase is journaled, so cancelling and
+        // starting again resumes instead of re-uploading.
+        let status = await coordinator.run(consent: consent, isCancelled: { Task.isCancelled })
 
         switch status.phase {
         case .nativeBaselineVerified, .legacyLocalCleanupPending, .complete:

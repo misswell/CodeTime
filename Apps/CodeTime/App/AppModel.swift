@@ -83,6 +83,17 @@ struct Toast: Identifiable, Equatable {
     var style: Style
 }
 
+/// Progress for work that can outlast a user's patience — the v2→v3 migration
+/// uploads the whole legacy repository, which is gigabytes and can take hours on
+/// a slow iCloud connection. Without this the window looked frozen.
+struct OperationProgress: Equatable {
+    var title: String
+    var detail: String
+    /// 0…1 when a total is known, nil for indeterminate work.
+    var fraction: Double?
+    var startedAt: Date
+}
+
 struct RestoreContext: Identifiable {
     let id = UUID()
     var project: Project
@@ -145,6 +156,12 @@ final class AppModel: ObservableObject {
 
     @Published var isBusy = false
     @Published var busyLabel: String?
+    /// Long-running work (migration, verification) surfaces here so the user can
+    /// see that something is happening. `busyLabel` was set but never rendered,
+    /// which made a multi-hour migration look like a dead button.
+    @Published var progress: OperationProgress?
+    /// The running migration, so it can be cancelled without killing the app.
+    private var migrationTask: Task<MigrationStatus, Never>?
     @Published var activeProjectIDs: Set<UUID> = []
     @Published var toast: Toast?
 
@@ -990,6 +1007,12 @@ final class AppModel: ObservableObject {
         await refreshStorageStatus()
     }
 
+    /// Stops a migration that is waiting on a slow iCloud call. Progress up to the
+    /// last journaled phase is kept, so starting again resumes from there.
+    func cancelMigration() {
+        migrationTask?.cancel()
+    }
+
     /// Runs the v2→v3 migration. Releasing the old local repository is part of the
     /// migration: the cloud keeps the history and this Mac keeps only the index and
     /// a bounded cache, so there is no second question to answer.
@@ -997,8 +1020,27 @@ final class AppModel: ObservableObject {
         guard let service else { return }
         isBusy = true
         busyLabel = "正在迁移旧备份…"
-        defer { isBusy = false; busyLabel = nil }
-        let status = await service.runBackupMigration(releaseLegacyLocalSpace: releaseLegacyLocalSpace)
+        let legacyBytes = migrationStatus?.legacyLocalBytes ?? repositoryBytes ?? 0
+        progress = OperationProgress(
+            title: "正在迁移旧备份",
+            detail: "正在把本机 \(CodeTimeFormat.bytes(legacyBytes)) 旧仓库上传到 iCloud 并校验。"
+                + "期间可以继续使用其他功能，请不要退出应用。",
+            fraction: nil,
+            startedAt: Date()
+        )
+        migrationTask = Task {
+            await service.runBackupMigration(releaseLegacyLocalSpace: releaseLegacyLocalSpace)
+        }
+        let status = await migrationTask?.value ?? MigrationStatus(phase: .blocked, detail: "迁移未启动")
+        migrationTask = nil
+        isBusy = false
+        busyLabel = nil
+        progress = nil
+        guard !Task.isCancelled else {
+            showToast("迁移已取消。已完成的步骤已记录，下次会从断点继续。", style: .info)
+            await refreshAll(silent: true)
+            return
+        }
         migrationStatus = status
         settings = await (try? service.currentSettings()) ?? settings
         persistedSettings = settings

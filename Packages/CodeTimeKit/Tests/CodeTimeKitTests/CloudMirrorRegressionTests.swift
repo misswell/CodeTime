@@ -440,6 +440,41 @@ final class CloudMirrorRegressionTests: XCTestCase {
         }
     }
 
+    // Hashing an object the process just wrote must not wait on iCloud's upload
+    // state. The migration copies every object into the cloud directory and then
+    // hashes it; `hash` used to call `ensureDownloaded` unconditionally, which
+    // waits up to 300 s per object while the item is merely uploading. That is
+    // what made the migration appear to hang.
+    func testHashOfLocalFileDoesNotWaitForDownloadConfirmation() async throws {
+        let directory = try makeEnvironmentFile("local-object", contents: "payload")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("object.cto")
+        try Data("payload".utf8).write(to: file)
+
+        // Must return promptly: no iCloud round-trip for a file with local bytes.
+        let started = Date()
+        try await UbiquitousFiles.ensureDownloadedIfNeeded(file, timeout: 300)
+        let elapsed = Date().timeIntervalSince(started)
+        XCTAssertLessThan(elapsed, 5, "本地已有字节的文件不应等待下载确认")
+    }
+
+    // A dataless placeholder still has to be fetched — the fast path above must
+    // not silently accept an absent file as readable.
+    func testEnsureDownloadedIfNeededStillRejectsMissingFile() async throws {
+        let directory = try makeEnvironmentFile("placeholder-missing", contents: "x")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let missing = directory.appendingPathComponent("absent.cto")
+
+        await assertThrowsAsync(
+            try await UbiquitousFiles.ensureDownloadedIfNeeded(missing, timeout: 0.1)
+        ) { error in
+            guard let storeError = error as? CloudStoreError,
+                  case .metadataUnavailable = storeError else {
+                return XCTFail("缺失文件必须显式报错，实际：\(error)")
+            }
+        }
+    }
+
     // CT-008: 两个进程并发上传同一对象时，对象只保留一份且两份清单都有效。
     func testCT008_ConcurrentPublisherOfSameObjectKeepsOneVerifiedCopy() async throws {
         let cloud = try makeCloud("ct008")

@@ -149,6 +149,15 @@ struct RootView: View {
                 }
             }
         }
+        .overlay(alignment: .top) {
+            if let progress = model.progress {
+                OperationProgressBanner(progress: progress) {
+                    model.cancelMigration()
+                }
+                .padding(.top, 12)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
         .overlay(alignment: .bottom) {
             if let toast = model.toast {
                 ToastView(toast: toast)
