@@ -1,0 +1,16 @@
+19:13:48 === real UI online update: patched local build -> published Beta 14 ===
+19:13:48 precondition: installed pid=65085 agent=not-loaded temp_version_before=1.0.0-beta.14
+19:13:50 temp install copy: /private/tmp/temvra-beta11-uat.t7QJLW/e2e/install/Temvra.app version=1.0.0-beta.15
+19:13:50 close installed update sheet: no-sheet
+19:13:52 quit installed (event): quit event accepted
+19:13:52 installed Temvra not running
+19:13:52 temp app launched pid=71241
+19:14:00 windows=windows=1
+19:14:00 sheet at launch: no-sheet
+19:14:01 menu: pressed
+19:14:05 install button: enabled [50x24@-1146.0 enabled=true] [89x24@-1088.0 enabled=true] [0x0@-1016.0 enabled=false] [0x0@-1016.0 enabled=false] [6x159@-1008.0 enabled=false] [6x0@-10
+19:14:05 sheet after check: [Temvra 在线更新] [已安装版本 1.0.0-beta.15] [Temvra 1.0.0-beta.16 可用。] [Temvra 会先下载并验证更新，再等待备份任务安全结束并重启。]
+19:14:06 click: pressed [50x24@-1146.0 enabled=true] [89x24@-1088.0 enabled=true] [0x0@-1016.0 enabled=false] [0x0@-1016.0 enabled=false] [6x159@-1008.0 enabled=false] [6x0@-10
+19:14:08 +2s temp_pids=[71241 ] updater=[] version=1.0.0-beta.15 ui=[Temvra 在线更新] [已安装版本 1.0.0-beta.15]
+19:15:52 +106s temp_pids=[71241 ] updater=[] version=1.0.0-beta.15 ui=[Temvra 在线更新] [已安装版本 1.0.0-beta.15] [The request timed out.] [The request timed out.]
+19:16:13 restore: relaunched /Applications/Temvra.app

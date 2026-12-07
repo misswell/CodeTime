@@ -1,0 +1,61 @@
+19:16:24 === real UI online update: patched local build -> published Beta 14 ===
+19:16:24 precondition: installed pid=74362 agent=not-loaded temp_version_before=1.0.0-beta.15
+19:16:26 temp install copy: /private/tmp/temvra-beta11-uat.t7QJLW/e2e/install/Temvra.app version=1.0.0-beta.15
+19:16:26 close installed update sheet: no-sheet
+19:16:27 quit installed (event): quit event accepted
+19:16:27 installed Temvra not running
+19:16:27 temp app launched pid=74683
+19:16:33 windows=windows=1
+19:16:33 sheet at launch: no-sheet
+19:16:33 menu: pressed
+19:16:37 install button: enabled [50x24@-1146.0 enabled=true] [89x24@-1088.0 enabled=true] [0x0@-1016.0 enabled=false] [0x0@-1016.0 enabled=false] [6x159@-1008.0 enabled=false] [6x0@-10
+19:16:37 sheet after check: [Temvra 在线更新] [已安装版本 1.0.0-beta.15] [Temvra 1.0.0-beta.16 可用。] [Temvra 会先下载并验证更新，再等待备份任务安全结束并重启。]
+19:16:38 click: pressed [50x24@-1146.0 enabled=true] [89x24@-1088.0 enabled=true] [0x0@-1016.0 enabled=false] [0x0@-1016.0 enabled=false] [6x159@-1008.0 enabled=false] [6x0@-10
+19:16:40 +2s temp_pids=[74683 ] updater=[] version=1.0.0-beta.15 ui=[Temvra 在线更新] [已安装版本 1.0.0-beta.15]
+19:17:07 +29s temp_pids=[] updater=[75709 ] version=1.0.0-beta.15
+19:17:09 +31s temp_pids=[75782 ] updater=[75709 ] version=1.0.0-beta.16
+19:17:12 +34s temp_pids=[75782 ] updater=[] version=1.0.0-beta.16
+19:17:16 outcome=swapped-and-running elapsed=38s
+19:17:16 === final state ===
+19:17:16 temp copy version=1.0.0-beta.16 commit=19b6ed00ec4f33d25743f2b22aba682ce68ab162
+19:17:16 temp copy codesign --verify --deep --strict=PASS
+19:17:16 temp copy Gatekeeper: /private/tmp/temvra-beta11-uat.t7QJLW/e2e/install/Temvra.app: accepted source=Notarized Developer ID 
+19:17:17 temp copy stapler: Processing: /private/tmp/temvra-beta11-uat.t7QJLW/e2e/install/Temvra.app The validate action worked! 
+19:17:17 hidden backups left: 0
+19:17:17 quarantined entries left in the updated bundle: 0
+19:17:17 container state (updater log, failure marker, job file):
+    |===== /Users/guofeng/Library/Containers/com.codetime.app/Data/Library/Application Support/CodeTime/online-update.log =====
+    |[2026-12-05T16:59:00Z] updater launched for version 1.0.0-beta.10
+    |[2026-12-05T16:59:05Z] online update installed and launched: /tmp/temvra-beta11-uat.t7QJLW/e2e/install/Temvra.app
+    |[2026-12-05T17:07:38Z] updater launched for version 1.0.0-beta.10
+    |[2026-12-05T17:07:39Z] online update failed: Temvra 未能在限定时间内安全退出，现有安装未被修改。
+    |[2026-12-05T23:38:22Z] updater launched for version 1.0.0-beta.10
+    |[2026-12-05T23:38:28Z] online update installed and launched: /tmp/temvra-beta11-uat.t7QJLW/e2e/install/Temvra.app
+    |[2026-12-05T23:53:26Z] updater launched for version 1.0.0-beta.10
+    |[2026-12-05T23:53:32Z] online update installed and launched: /tmp/temvra-beta11-uat.t7QJLW/e2e/install/Temvra.app
+    |[2026-12-06T04:20:50Z] updater launched for version 1.0.0-beta.12
+    |[2026-12-06T04:20:55Z] online update installed and launched: /tmp/temvra-beta11-uat.t7QJLW/e2e/install/Temvra.app
+    |[2026-12-06T10:50:19Z] updater launched for version 1.0.0-beta.13
+    |[2026-12-06T10:50:24Z] online update installed and launched: /Applications/Temvra.app
+    |[2026-12-06T12:31:56Z] updater launched for version 1.0.0-beta.13
+    |[2026-12-06T12:32:01Z] online update installed and launched: /tmp/temvra-beta11-uat.t7QJLW/e2e/install/Temvra.app
+    |[2026-12-06T13:01:04Z] updater launched for version 1.0.0-beta.14
+    |[2026-12-06T13:01:09Z] online update installed and launched: /Applications/Temvra.app
+    |[2026-12-06T23:50:38Z] updater launched for version 1.0.0-beta.14
+    |[2026-12-06T23:50:43Z] online update installed and launched: /tmp/temvra-beta11-uat.t7QJLW/e2e/install/Temvra.app
+    |[2026-12-07T00:09:02Z] updater launched for version 1.0.0-beta.15
+    |[2026-12-07T00:09:08Z] online update installed and launched: /Applications/Temvra.app
+    |[2026-12-07T11:17:06Z] updater launched for version 1.0.0-beta.16
+    |[2026-12-07T11:17:11Z] online update installed and launched: /tmp/temvra-beta11-uat.t7QJLW/e2e/install/Temvra.app
+    |
+    |===== /Users/guofeng/Library/Containers/com.codetime.app/Data/Library/Application Support/CodeTime/update-failure.txt =====
+    |(unreadable)
+    |===== /Users/guofeng/Library/Containers/com.codetime.app/Data/Library/Application Support/.codetime-lifecycle/online-update-job.json =====
+    |(unreadable)19:17:17 updater log (fallback location, real home):
+19:17:17 system log (updater launch, denials):
+19:17:21 system log (hand-off timeline):
+    |2026-12-07 19:16:27.576 Df Temvra[74362:29467e2] [com.apple.AppKit:Application] Termination complete. Exiting without sudden termination.
+    |2026-12-07 19:17:06.420 Df launchd[1:294746f] [gui/501/application.com.codetime.app.updater.732225631.732225636.2F5C3EDE-3F75-4C88-AC95-8CC599AF772C [75709]:] Successfully spawned TemvraUpdater[75709] because l
+    |2026-12-07 19:17:07.089 Df Temvra[74683:2946ca4] [com.apple.AppKit:Application] Termination complete. Exiting without sudden termination.
+19:17:22 RESULT=PASS
+19:17:25 restore: relaunched /Applications/Temvra.app
