@@ -155,13 +155,58 @@ jobs:
             ${{ runner.temp }}/codetime-regression.log
           if-no-files-found: error
 
+  # Inlined from v3-performance.yml on purpose.
+  #
+  # Beta 19 failed four times because this job, when reached through
+  # `workflow_call`, never received a macOS runner: `runner_name` stayed empty,
+  # `steps` stayed at 0, and the queued job was dropped after exactly 15 minutes
+  # with no logs. Running the same workflow directly on the same commit got a
+  # runner immediately and finished in ~6 minutes, and `regression` in the very
+  # same run also got one — so this was specific to the reusable call, not macOS
+  # capacity in general. Declaring the job inline also keeps the benchmark in the
+  # same run as the release, which is what publish_verified_beta.sh requires.
   candidate-performance:
     needs: classify
     if: needs.classify.outputs.channel == 'beta' && !inputs.candidate_run_id
-    uses: ./.github/workflows/v3-performance.yml
-    with:
-      release_candidate: true
-      full_scale: ${{ inputs.full_performance || false }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        files: ${{ fromJSON(inputs.full_performance && '[100000,1000000]' || '[100000]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build release benchmark
+        run: swift build --package-path Packages/CodeTimeKit -c release --product V3Acceptance
+      - name: Verify backup, incremental reuse and full restore
+        shell: bash
+        env:
+          FILE_COUNT: ${{ matrix.files }}
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/v3-performance.log"
+          work="$(mktemp -d "$RUNNER_TEMP/codetime-v3.XXXXXX")"
+          trap 'rm -rf "$work"' EXIT
+          printf 'commit=%s\nrun=%s\nattempt=%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$log"
+          sw_vers >> "$log"
+          sysctl hw.model hw.memsize hw.logicalcpu >> "$log"
+          sysctl machdep.cpu.brand_string >> "$log" 2>/dev/null || uname -m >> "$log"
+          swift --version >> "$log"
+          binary_dir="$(swift build --package-path Packages/CodeTimeKit -c release --show-bin-path)"
+          binary="$binary_dir/V3Acceptance"
+          "$binary" perf "$work" small "$FILE_COUNT" 1024 2>&1 | tee -a "$log" | awk '!/^V3PERF_DISK_SAMPLE /'
+          "$binary" restore-perf "$work" "$work/restored" 2>&1 | tee -a "$log"
+          python3 Scripts/check_v3_performance.py "$log" --files "$FILE_COUNT" --require-restore \
+            --require-disk-high-water --binary "$binary" --report "$RUNNER_TEMP/v3-performance.json"
+      - name: Archive benchmark result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: codetime-v3-performance-${{ matrix.files }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/v3-performance.log
+            ${{ runner.temp }}/v3-performance.json
+          if-no-files-found: ignore
 
   beta:
     needs: [classify, regression, candidate-performance]
