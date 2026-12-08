@@ -204,6 +204,51 @@ struct ToastView: View {
 /// Persistent, non-blocking progress for work that runs for minutes or hours.
 /// A toast disappears after 3.5 s, which is why a multi-gigabyte migration
 /// previously looked like nothing had happened.
+/// The migration's last verdict, kept inline on the card.
+///
+/// A toast lives for 3.5 seconds; the progress banner disappears the moment the
+/// attempt ends. For a job that can fail in five seconds or run for hours, that
+/// left the user unable to tell success from failure after stepping away.
+struct MigrationOutcomeRow: View {
+    var outcome: MigrationOutcome
+
+    private var tint: Color {
+        switch outcome.kind {
+        case .running: return CT.accent
+        case .succeeded: return CT.success
+        case .failed: return CT.warning
+        case .cancelled: return .secondary
+        }
+    }
+
+    private var symbol: String {
+        switch outcome.kind {
+        case .running: return "arrow.triangle.2.circlepath"
+        case .succeeded: return "checkmark.circle.fill"
+        case .failed: return "exclamationmark.triangle.fill"
+        case .cancelled: return "xmark.circle"
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 7) {
+            Image(systemName: symbol)
+                .font(.caption)
+                .foregroundStyle(tint)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(outcome.title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(tint)
+                Text(outcome.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.top, 4)
+    }
+}
+
 struct OperationProgressBanner: View {
     var progress: OperationProgress
     var onCancel: (() -> Void)?

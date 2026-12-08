@@ -1651,6 +1651,8 @@ public actor CodeTimeService {
     /// exactly as they were.
     @discardableResult
     public func runBackupMigration(releaseLegacyLocalSpace: Bool = true) async -> MigrationStatus {
+        let startedAt = Date()
+        await logger.info("开始 v2→v3 迁移（释放旧本地仓库=\(releaseLegacyLocalSpace)）")
         let runtimeLease: OperationLease
         do {
             // Async wait: a backup holding the shared side can run for a long
@@ -1658,13 +1660,16 @@ public actor CodeTimeService {
             // very calls that backup needed. See OperationLeaseManager.acquireAsync.
             runtimeLease = try await operationLeases.acquireAsync(.exclusive, timeout: 30)
         } catch {
-            return MigrationStatus(phase: .blocked, detail: "备份/恢复任务正在运行，迁移稍后重试", requiresUserAction: true)
+            let detail = "备份/恢复任务正在运行，迁移稍后重试（等待 30 秒未获得运行时锁）"
+            await logger.error("迁移被阻断：\(detail) — \(error.localizedDescription)")
+            return MigrationStatus(phase: .blocked, detail: detail, requiresUserAction: true)
         }
         defer { runtimeLease.release() }
         let settings: AppSettings
         do {
             settings = try await currentSettings()
         } catch {
+            await logger.error("迁移被阻断：无法读取设置 — \(error.localizedDescription)")
             return MigrationStatus(phase: .blocked, detail: "无法读取设置：\(error)", requiresUserAction: true)
         }
         let coordinator: BackupMigrationCoordinator
@@ -1678,6 +1683,7 @@ public actor CodeTimeService {
             }
             coordinator = made
         } catch {
+            await logger.error("迁移被阻断：无法开始迁移 — \(error.localizedDescription)")
             return MigrationStatus(
                 phase: .blocked,
                 detail: "无法开始迁移：\(error.localizedDescription)",

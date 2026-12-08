@@ -472,6 +472,13 @@ private struct CloudSettingsView: View {
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
+                                // The spinner disappears as soon as the attempt ends,
+                                // so the card keeps the verdict. Without this the user
+                                // comes back to a window that looks untouched and has no
+                                // way to tell success from failure.
+                                if let outcome = model.migrationOutcome {
+                                    MigrationOutcomeRow(outcome: outcome)
+                                }
                             }
                             Spacer()
                             if migration.phase == .blocked {
@@ -646,6 +653,38 @@ private struct CloudSettingsView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
+            }
+            Divider().padding(.vertical, 4)
+            HStack {
+                Text("最近日志")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("刷新") {
+                    Task { await model.reloadLogTail() }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            if model.recentLogLines.isEmpty {
+                Text("暂无日志。迁移或备份后这里会显示最近记录。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else {
+                // Monospaced and selectable: this is the only place a sandboxed
+                // install can show why a migration stopped.
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(model.recentLogLines.enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(line.contains("[ERROR]") ? CT.danger : .secondary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+                .frame(maxHeight: 160)
             }
         }
     }

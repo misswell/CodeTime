@@ -94,6 +94,26 @@ struct OperationProgress: Equatable {
     var startedAt: Date
 }
 
+/// The outcome of the last migration attempt, kept until the user acts on it.
+///
+/// A toast disappears after 3.5 seconds. For work that can run for hours, and
+/// that can also fail in five seconds, that is not enough to tell the user
+/// whether it succeeded: they look back at the window and the spinner is simply
+/// gone. The card shows this instead, so the answer stays on screen.
+struct MigrationOutcome: Equatable {
+    enum Kind: Equatable {
+        case running
+        case succeeded
+        case failed
+        case cancelled
+    }
+
+    var kind: Kind
+    var title: String
+    var detail: String
+    var finishedAt: Date
+}
+
 struct RestoreContext: Identifiable {
     let id = UUID()
     var project: Project
@@ -160,6 +180,12 @@ final class AppModel: ObservableObject {
     /// see that something is happening. `busyLabel` was set but never rendered,
     /// which made a multi-hour migration look like a dead button.
     @Published var progress: OperationProgress?
+    /// Last migration result, kept on the card so the user can still tell what
+    /// happened after the spinner is gone.
+    @Published var migrationOutcome: MigrationOutcome?
+    /// Tail of the app log, shown in Diagnostics so a failed migration can be
+    /// explained without external tooling (the app runs sandboxed).
+    @Published var recentLogLines: [String] = []
     /// The running migration, so it can be cancelled without killing the app.
     private var migrationTask: Task<MigrationStatus, Never>?
     @Published var activeProjectIDs: Set<UUID> = []
@@ -1028,6 +1054,12 @@ final class AppModel: ObservableObject {
             fraction: nil,
             startedAt: Date()
         )
+        migrationOutcome = MigrationOutcome(
+            kind: .running,
+            title: "正在迁移旧备份",
+            detail: "已开始上传 \(CodeTimeFormat.bytes(legacyBytes))，请保持应用运行。",
+            finishedAt: Date()
+        )
         migrationTask = Task {
             await service.runBackupMigration(releaseLegacyLocalSpace: releaseLegacyLocalSpace)
         }
@@ -1036,7 +1068,14 @@ final class AppModel: ObservableObject {
         isBusy = false
         busyLabel = nil
         progress = nil
+        let finishedAt = Date()
         guard !Task.isCancelled else {
+            migrationOutcome = MigrationOutcome(
+                kind: .cancelled,
+                title: "迁移已取消",
+                detail: "已完成的步骤已记录，下次开始会从断点继续，不会重复上传。",
+                finishedAt: finishedAt
+            )
             showToast("迁移已取消。已完成的步骤已记录，下次会从断点继续。", style: .info)
             await refreshAll(silent: true)
             return
@@ -1046,8 +1085,20 @@ final class AppModel: ObservableObject {
         persistedSettings = settings
         switch status.phase {
         case .complete:
+            migrationOutcome = MigrationOutcome(
+                kind: .succeeded,
+                title: "迁移完成",
+                detail: "旧历史已上传并校验，本机只保留索引与缓存。",
+                finishedAt: finishedAt
+            )
             showToast("迁移完成，本机只保留索引与缓存", style: .success)
         case .legacyLocalCleanupPending:
+            migrationOutcome = MigrationOutcome(
+                kind: .succeeded,
+                title: "迁移已完成，旧仓库仍保留",
+                detail: "新格式已校验通过；旧本地仓库 \(CodeTimeFormat.bytes(status.legacyLocalBytes)) 还在，可稍后释放。",
+                finishedAt: finishedAt
+            )
             showToast("已保留旧本地仓库 \(CodeTimeFormat.bytes(status.legacyLocalBytes))", style: .info)
         case .blocked:
             // Say what to do next. A bare "blocked" after a progress spinner that
@@ -1055,11 +1106,31 @@ final class AppModel: ObservableObject {
             let hint = status.detail.contains("正在运行")
                 ? "有备份或恢复任务正在运行。等它结束后再点「重新尝试」，迁移会从断点继续，不会重复上传。"
                 : status.detail
+            migrationOutcome = MigrationOutcome(
+                kind: .failed,
+                title: "迁移未完成",
+                detail: hint,
+                finishedAt: finishedAt
+            )
             showToast("迁移未开始：\(hint)", style: .warning)
         default:
+            migrationOutcome = MigrationOutcome(
+                kind: .failed,
+                title: "迁移停在 \(status.phase.rawValue)",
+                detail: status.detail.isEmpty ? "可以再次开始，会从断点继续。" : status.detail,
+                finishedAt: finishedAt
+            )
             showToast(status.detail, style: .info)
         }
         await refreshAll(silent: true)
+        await reloadLogTail()
+    }
+
+    /// Reads the log tail so the Diagnostics tab can show why the last attempt
+    /// stopped. Called after a migration and on demand.
+    func reloadLogTail() async {
+        guard let service else { return }
+        recentLogLines = await service.logger.tail(lines: 60)
     }
 
     /// One-tap enable. Verifies the target BEFORE persisting anything; on failure

@@ -32,6 +32,18 @@ public actor FileLogger {
         write("ERROR", message)
     }
 
+    /// The last `lines` lines of the current log, newest last.
+    ///
+    /// The migration runs inside the app's sandbox, so its failures are not
+    /// visible to any outside tool. Surfacing the tail in the Diagnostics tab is
+    /// the only way a user can tell why an attempt stopped.
+    public func tail(lines: Int = 40) -> [String] {
+        guard let data = try? Data(contentsOf: fileURL),
+              let text = String(data: data, encoding: .utf8) else { return [] }
+        let all = text.split(separator: "\n", omittingEmptySubsequences: true)
+        return all.suffix(max(1, lines)).map(String.init)
+    }
+
     private func write(_ level: String, _ message: String) {
         let line = "[\(CodeTimeDateCoding.string(from: Date()))] [\(level)] \(message)\n"
         guard let data = line.data(using: .utf8) else { return }
