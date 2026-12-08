@@ -3651,6 +3651,20 @@ public actor CodeTimeService {
             }
         }
         defer { uploadHeartbeat.cancel() }
+        // A retry upload holds `publish.lock` for as long as iCloud takes to
+        // confirm every object. Without a runtime lease it can run alongside a
+        // migration, which then blocks on that same lock and reports the vague
+        // "仓库正在被另一个任务使用". Taking the shared side makes the two
+        // mutually exclusive up front, so the migration fails fast with an
+        // accurate reason instead of waiting out the upload.
+        let uploadRuntimeLease: OperationLease
+        do {
+            uploadRuntimeLease = try await operationLeases.acquireAsync(.shared, timeout: 30)
+        } catch {
+            await logger.warning("云端发布被跳过：备份/迁移任务正在运行 — \(error.localizedDescription)")
+            return false
+        }
+        defer { uploadRuntimeLease.release() }
         do {
             let settings = try await currentSettings()
             guard let store = try await makeCloudStoreIfConfigured(settings: settings) else {

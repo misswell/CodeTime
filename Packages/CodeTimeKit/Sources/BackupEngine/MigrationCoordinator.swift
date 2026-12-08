@@ -183,6 +183,15 @@ public struct BackupMigrationCoordinator: Sendable {
             )
             do {
                 try await probe.publishLegacyToCloud()
+            } catch CodeTimeError.repositoryBusy {
+                // The publish lock is held for a whole iCloud upload. Say which
+                // task holds it and what to do, instead of echoing the bare
+                // lock name back at someone who cannot act on it.
+                return await block(
+                    "旧备份上传未能完成：有备份正在等待 iCloud 确认上传。"
+                        + "请等该备份结束后再点「开始迁移」，迁移会从当前进度继续，不会重传已完成的部分。",
+                    bytes: state.localBytes
+                )
             } catch {
                 return await block("旧备份上传未能完成：\(error)", bytes: state.localBytes)
             }

@@ -1810,10 +1810,24 @@ public actor CloudMirrorStore: CloudStore {
         return lock
     }
 
+    /// The publish lock is held for the whole upload, which can wait on iCloud
+    /// for `uploadTimeout` (900s). A fixed 600s wait here made that a guaranteed
+    /// loss: any migration or GC arriving while a backup was waiting on the
+    /// provider timed out 5 minutes before the holder could possibly finish and
+    /// reported "仓库正在被另一个任务使用". Wait at least as long as the holder
+    /// may legitimately take, plus one poll interval to observe its release.
+    private nonisolated func publishLockWait() -> TimeInterval {
+        max(600, configuration.uploadTimeout + ProcessFileLock.pollInterval)
+    }
+
+    /// Test seam: the regression suite pins the wait against `uploadTimeout`
+    /// instead of asserting a hardcoded number.
+    nonisolated var publishLockWaitForTesting: TimeInterval { publishLockWait() }
+
     private func acquirePublishLock() async throws -> ProcessFileLock? {
         guard let lockURL = configuration.publishLockURL else { return nil }
         let lock = ProcessFileLock(path: lockURL.path)
-        try await lock.acquire(timeout: 600)
+        try await lock.acquire(timeout: publishLockWait())
         return lock
     }
 
@@ -1845,6 +1859,9 @@ public actor CloudMirrorStore: CloudStore {
     // MARK: - Cross-process lock
 
     private final class ProcessFileLock: @unchecked Sendable {
+        /// Poll interval while waiting for another process to release the lock.
+        static let pollInterval: TimeInterval = 0.2
+
         private let path: String
         private var descriptor: Int32 = -1
 
@@ -1857,7 +1874,7 @@ public actor CloudMirrorStore: CloudStore {
                 if Date() >= deadline {
                     throw CodeTimeError.repositoryBusy("仓库正在被另一个任务使用")
                 }
-                try await Task.sleep(nanoseconds: 200_000_000)
+                try await Task.sleep(nanoseconds: UInt64(Self.pollInterval * 1_000_000_000))
             }
         }
 

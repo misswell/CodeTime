@@ -639,6 +639,31 @@ final class ThirdRoundRegressionTests: XCTestCase {
         XCTAssertEqual(cleanupViolations, 0)
     }
 
+    /// A publish holds `publish.lock` for the whole iCloud upload, which may
+    /// legitimately take `uploadTimeout`. Waiting a fixed 600s for that lock
+    /// guaranteed a loss whenever the upload was slower: GC and migration timed
+    /// out while the holder still had minutes left, and the migration card
+    /// reported the bare `repositoryBusy("仓库正在被另一个任务使用")`.
+    ///
+    /// The invariant is a relation between two numbers, so it is checked
+    /// directly: the wait must cover the holder's worst case.
+    func testPublishLockWaitCoversTheLongestUploadItCanBlockOn() async throws {
+        let cloud = try RegressionCloud(name: "publish-lock-wait")
+        let device = UUID()
+        let uploadTimeout: TimeInterval = 900
+        let store = cloud.store(
+            deviceID: device,
+            publishLockURL: cloud.workspace.root.appendingPathComponent("publish.lock"),
+            uploadTimeout: uploadTimeout
+        )
+        let wait = store.publishLockWaitForTesting
+        XCTAssertGreaterThanOrEqual(
+            wait, uploadTimeout,
+            "等待 publish 锁的时间（\(wait)s）必须覆盖上传可能持锁的最长时间（\(uploadTimeout)s）"
+        )
+        XCTAssertGreaterThan(wait, 600, "原先固定的 600s 短于 900s 上传超时，必然先超时失败")
+    }
+
     // MARK: - CT-067 interrupted migration staging
 
     private func writeMigrationJournal(target: URL, state: String, staging: URL) throws {
