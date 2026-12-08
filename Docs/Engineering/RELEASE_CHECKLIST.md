@@ -15,6 +15,8 @@
 
 Beta 构建运行归档候选包。真实单 Mac 验收通过后，在 `release-acceptance` 归档与候选 ZIP 摘要一致的报告和证据。发布运行手动提供候选构建的 `candidate_run_id`，工作流校验同一提交的两份性能报告并下载原候选安装包。ZIP 中的应用和 DMG 均需通过签名、公证票据和 Gatekeeper 核验。
 
+发布动作只由 `publish-beta` 作业执行（`workflow_dispatch` + `publish_release` + `candidate_run_id`），它跑完 `Scripts/publish_verified_beta.sh` 的整条校验链后才创建 Release。**不要在本机用 `gh release create` / `gh release upload` 手工发布**：那样会绕过签名、公证票据、Gatekeeper、双包二进制一致性和候选包摘要校验，等于把已经验证过的产物换成"看起来一样"的产物。若 `publish-beta` 失败，修脚本后重跑该作业，而不是降级为手工上传。
+
 ## 1. 代码与测试门禁
 
 - [ ] `swift build --package-path Packages/CodeTimeKit` 无错误、无新增警告。
