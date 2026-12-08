@@ -312,6 +312,37 @@ final class CloudMirrorStoreTests: XCTestCase {
         XCTAssertEqual(text, "content-one")
     }
 
+    /// Occupied cloud bytes are the object pool, not the sum of generation sizes.
+    ///
+    /// Each generation records the FULL size of its snapshot while content is
+    /// deduplicated across generations. Adding those numbers up counted shared
+    /// objects once per version: a ~10 GB repository with 159 versions read as
+    /// ~1.9 TB, and the migration estimate climbed with every backup even though
+    /// nothing new was stored. The estimate now uses `storageSummary`; this pins
+    /// why that matters.
+    func testStorageSummaryDoesNotDoubleCountSharedObjects() async throws {
+        let first = CloudGeneration(repositoryID: repositoryID, deviceID: UUID(), snapshotIDs: ["s1"])
+        try await store.publish(repositoryId: repositoryID, generation: first)
+
+        // A second generation over unchanged content: the object pool grows only
+        // by the new manifest, so occupied bytes must stay below the sum.
+        try await Task.sleep(nanoseconds: 1_100_000_000)
+        let second = CloudGeneration(repositoryID: repositoryID, deviceID: UUID(), snapshotIDs: ["s2"])
+        try await store.publish(repositoryId: repositoryID, generation: second)
+
+        let generations = try await store.listGenerations(repositoryId: repositoryID)
+        XCTAssertEqual(generations.count, 2)
+        let summed = generations.reduce(Int64(0)) { $0 + $1.byteSize }
+
+        let summary = try await store.storageSummary(repositoryId: repositoryID)
+        XCTAssertGreaterThan(summary.byteSize, 0)
+        XCTAssertLessThan(
+            summary.byteSize, summed,
+            "共享对象不得按版本数重复计入实际占用（累加=\(summed)，实际=\(summary.byteSize)）"
+        )
+        XCTAssertEqual(summary.generationCount, 2)
+    }
+
     func testCleanupRetainsReferencedObjects() async throws {
         var generations: [CloudGeneration] = []
         for index in 0..<3 {

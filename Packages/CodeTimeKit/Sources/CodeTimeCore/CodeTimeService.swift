@@ -1553,8 +1553,16 @@ public actor CodeTimeService {
         if let settings = try? await currentSettings(),
            let store = try? await makeCloudStoreIfConfigured(settings: settings),
            let repository {
-            legacyCloud = ((try? await store.listGenerations(repositoryId: repository.id)) ?? [])
-                .reduce(0) { $0 + $1.byteSize }
+            // Real occupied bytes, not the sum of every generation's byteSize.
+            //
+            // Each generation records the FULL size of its snapshot, and content
+            // is deduplicated across generations in the shared object pool. Adding
+            // those numbers up counted the same bytes once per version: 159
+            // versions of a ~10 GB repository read as ~1.9 TB, and the number kept
+            // climbing with every backup even though nothing new was stored.
+            // `storageSummary` walks the object pool instead, so it reports what
+            // iCloud actually holds.
+            legacyCloud = ((try? await store.storageSummary(repositoryId: repository.id))?.byteSize) ?? 0
         }
         let detail = "预计新基线需上传约 \(CodeTimeFormat.bytes(estimate))（内容去重后通常更少）；"
             + "旧 v2 历史继续保留，云端占用可能暂时增加到约 "
