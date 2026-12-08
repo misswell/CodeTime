@@ -1,0 +1,28 @@
+{
+  "app_build": "1",
+  "app_version": "1.0.0",
+  "assertions": {
+    "cache_within_budget": true,
+    "locks_bounded": true,
+    "spool_within_budget": true
+  },
+  "candidate_sha256": "d7da70822ba65d23d3c5cd40651f9eddefaa6b4651049de20b7512cf966237ff",
+  "commit": "29b1034fe6ab433deb11f605d76e0aa70e132845",
+  "device_id": "2ED5F947-9A27-4851-9FEA-5750FA37BD49",
+  "evidence_kind": "real",
+  "host": "GFMBA",
+  "measurements": {
+    "cache_bytes": 800063,
+    "cache_limit": 1048576,
+    "lock_files": 4,
+    "lock_limit": 1024,
+    "spool_bytes": 0,
+    "spool_limit": 16777216
+  },
+  "observed_at": "2026-12-08T04:53:12Z",
+  "producer": "codetime-signed-app-icloud-v1",
+  "result": "passed",
+  "run_id": "80D3C81D-4C93-45FD-9ACD-C995818D52F7",
+  "scenario": "space_management",
+  "runtime_log_sha256": "c3c0f507913b958fadc77356be1d8c39339166b6ed25a0be8c513987ba614292"
+}
