@@ -60,6 +60,44 @@ case "$cmd" in
     bash "$0" collect "$candidate" "$commit" "$log" "$output/evidence"
     ;;
 
+  # Reuse evidence for a byte-identical candidate instead of re-running the suite.
+  #
+  # The 13-scenario suite uploads to iCloud, evicts, restores and runs GC: it
+  # takes 5-8 minutes and needs a working network. If the candidate zip hashes
+  # to the same value as an already-accepted one, the binary the scenarios
+  # exercised is identical, so the evidence still describes this artifact. The
+  # SHA is the binding: a different build fails this check and must be run.
+  reuse)
+    [ "$#" -eq 3 ] || fail "usage: $0 reuse <candidate.zip> <commit> <new-run-directory>"
+    candidate="$1"; commit="$2"; output="$3"
+    [[ "$commit" =~ ^[a-f0-9]{40}$ ]] || fail "commit must be a 40-character Git SHA"
+    sha="$(shasum -a 256 "$candidate" | awk '{print $1}')"
+    mkdir "$output"
+    mkdir "$output/evidence"
+    git -C "$ROOT" fetch origin release-acceptance --quiet 2>/dev/null || true
+    reused=""
+    for report in $(git -C "$ROOT" ls-tree -r --name-only origin/release-acceptance 2>/dev/null \
+                      | grep -E '^Docs/releases/.*-single-mac-acceptance\.md$'); do
+      tag="$(basename "$report" -single-mac-acceptance.md)"
+      evidence_dir="Docs/releases/${tag}-single-mac-evidence"
+      recorded="$(git -C "$ROOT" show "origin/release-acceptance:$report" 2>/dev/null \
+                    | sed -n 's/^- Candidate Artifact SHA-256：//p' | head -1)"
+      [ "$recorded" = "$sha" ] || continue
+      git -C "$ROOT" archive origin/release-acceptance "$evidence_dir" 2>/dev/null \
+        | tar -x -C "$output/evidence" --strip-components=3 || continue
+      [ -f "$output/evidence/runtime.log" ] || continue
+      reused="$tag"
+      break
+    done
+    if [ -z "$reused" ]; then
+      rm -rf "$output"
+      fail "no accepted evidence matches this candidate ($sha); run the suite"
+    fi
+    python3 "$ROOT/Scripts/check_single_mac_evidence.py" "$output/evidence" "$sha" "$commit" \
+      || { rm -rf "$output"; fail "reused evidence does not validate against this candidate"; }
+    echo "reused evidence from $reused for candidate $sha"
+    ;;
+
   report)
     EVIDENCE_DIR=""; TAG=""; COMMIT=""; SHA=""; NAME=""; RUN=""; OPERATOR=""; OUT=""
     while [ $# -gt 0 ]; do
