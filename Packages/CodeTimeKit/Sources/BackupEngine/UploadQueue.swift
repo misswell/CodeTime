@@ -1059,7 +1059,15 @@ public actor UploadQueue: CloudObjectSink, DeferredCloudPublishSink {
             )
             return .alreadyPresent
         case .uploading:
-            try await deferTask(task, delay: configuration.retryBaseDelay)
+            // Already handed to iCloud and not confirmed yet. Polling this every
+            // `retryBaseDelay` (2s) burns CPU on a 2k-object backlog without
+            // making progress: the provider needs tens of seconds. Back off
+            // from the task's own retry count so a large queue settles into
+            // occasional checks instead of a spin loop.
+            try await deferTask(
+                task,
+                delay: providerConfirmationDelay(attempt: task.retryCount)
+            )
             return .waiting
         case .absent, .staged, .localDurable, .failed, .inaccessible:
             break
@@ -1093,8 +1101,23 @@ public actor UploadQueue: CloudObjectSink, DeferredCloudPublishSink {
         default:
             throw UploadQueueError.invalidTask(task.taskID)
         }
-        try await deferTask(task, delay: configuration.retryBaseDelay)
+        // Submitted, not yet confirmed. Same reasoning as `.uploading`: the
+        // provider needs time, so a 2s re-check is pure overhead.
+        try await deferTask(
+            task,
+            delay: providerConfirmationDelay(attempt: task.retryCount)
+        )
         return .submitted
+    }
+
+    /// How long to wait before re-checking a task the provider has not confirmed.
+    /// Starts at `retryBaseDelay` and doubles, capped by `retryMaxDelay`. The
+    /// delay is per-check, not a failure: a task that keeps being unconfirmed
+    /// just gets checked less often.
+    private func providerConfirmationDelay(attempt: Int) -> TimeInterval {
+        let base = max(1, configuration.retryBaseDelay)
+        let exponent = pow(2.0, Double(max(0, attempt)))
+        return min(configuration.retryMaxDelay, base * exponent)
     }
 
     private func deferTask(_ task: PendingUploadV3, delay: TimeInterval) async throws {
