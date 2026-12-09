@@ -9,6 +9,9 @@ public enum CloudFirstEngineError: Error, Sendable, Equatable {
     case fileReadFailed(path: String, detail: String)
     case uploadFailed(path: String, detail: String)
     case spoolFull(pendingBytes: Int64, limitBytes: Int64)
+    /// The startup disk has no room left after the reserve. Separate from
+    /// `spoolFull` because the fix is "free up space", not "wait for iCloud".
+    case diskSpaceExhausted(freeBytes: Int64, reserveBytes: Int64)
     case referenceNotDurable(objectID: String, detail: String)
     case directoryMetadataLimit(path: String, entries: Int, bytes: Int64)
     case cancelled
@@ -19,6 +22,7 @@ public enum CloudFirstEngineError: Error, Sendable, Equatable {
         case .unstableFile, .fileReadFailed: return "ICLOUD_RESTORE_FAILED"
         case .uploadFailed: return "ICLOUD_UPLOAD_FAILED"
         case .spoolFull: return "ICLOUD_UPLOAD_TIMEOUT"
+        case .diskSpaceExhausted: return "DISK_SPACE_LOW"
         case .referenceNotDurable: return "ICLOUD_UPLOAD_FAILED"
         case .directoryMetadataLimit: return "V3_DIRECTORY_METADATA_LIMIT"
         case .cancelled: return "ICLOUD_UPLOAD_TIMEOUT"
@@ -977,6 +981,8 @@ public struct CloudFirstBackupEngine: Sendable {
         switch error {
         case .spoolFull(let pending, let limit):
             return .spoolFull(pendingBytes: pending, limitBytes: limit)
+        case .diskSpaceExhausted(let free, let reserve):
+            return .diskSpaceExhausted(freeBytes: free, reserveBytes: reserve)
         default:
             return .uploadFailed(path: "spool", detail: "\(error)")
         }

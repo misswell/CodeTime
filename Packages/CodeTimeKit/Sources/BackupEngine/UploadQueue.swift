@@ -5,6 +5,10 @@ public enum UploadQueueError: Error, Sendable, Equatable {
     /// The spool soft limit would be exceeded. New chunks must not be generated;
     /// everything already spooled stays exactly where it is.
     case spoolFull(pendingBytes: Int64, limitBytes: Int64)
+    /// The disk itself has no room left after the reserve. Distinct from
+    /// `spoolFull` so the UI can say "free up disk space" instead of the
+    /// misleading "wait for iCloud".
+    case diskSpaceExhausted(freeBytes: Int64, reserveBytes: Int64)
     case spoolWriteFailed(String)
     case spoolReadFailed(String)
     case invalidTask(String)
@@ -13,6 +17,7 @@ public enum UploadQueueError: Error, Sendable, Equatable {
     public var diagnosticCode: String {
         switch self {
         case .spoolFull: return "ICLOUD_UPLOAD_TIMEOUT"
+        case .diskSpaceExhausted: return "DISK_SPACE_LOW"
         case .spoolWriteFailed, .spoolReadFailed, .invalidTask: return "ICLOUD_UPLOAD_FAILED"
         case .leaseUnavailable: return "ICLOUD_UPLOAD_TIMEOUT"
         }
@@ -622,11 +627,16 @@ public actor UploadQueue: CloudObjectSink, DeferredCloudPublishSink {
     /// let the spool claim 2 GB of it and wedge every other app.
     private func effectiveLimitBytes() -> Int64 {
         guard configuration.respectFreeDiskSpace else { return configuration.softLimitBytes }
-        let free = (try? fileManager.attributesOfFileSystem(
+        let usable = max(0, currentFreeBytes() - configuration.freeSpaceReserveBytes)
+        return min(configuration.softLimitBytes, usable)
+    }
+
+    /// Free bytes on the spool's volume, or `Int64.max` when the filesystem
+    /// cannot report it (so an unreadable stat never blocks backups).
+    private func currentFreeBytes() -> Int64 {
+        (try? fileManager.attributesOfFileSystem(
             forPath: configuration.spoolRoot.path
         )[.systemFreeSize] as? NSNumber)?.int64Value ?? Int64.max
-        let usable = max(0, free - configuration.freeSpaceReserveBytes)
-        return min(configuration.softLimitBytes, usable)
     }
 
     /// Runs at most one drain at a time. Callers that arrive while a drain is in
@@ -646,6 +656,15 @@ public actor UploadQueue: CloudObjectSink, DeferredCloudPublishSink {
     private func stage(taskID: String, kind: String, id: String, payload: Data) async throws {
         try ensureDirectories()
         let url = spoolURL(kind: kind, id: id)
+        // A disk with no room left is not a "backlog" problem: draining the
+        // spool cannot help if the volume itself is full. Say so plainly instead
+        // of retrying a write that can never succeed.
+        if configuration.respectFreeDiskSpace, effectiveLimitBytes() <= 0 {
+            throw UploadQueueError.diskSpaceExhausted(
+                freeBytes: currentFreeBytes(),
+                reserveBytes: configuration.freeSpaceReserveBytes
+            )
+        }
         let limit = effectiveLimitBytes()
         // One retry after a drain: a backlog that uploads are actively clearing
         // must not fail the snapshot outright. Only a spool that is still full

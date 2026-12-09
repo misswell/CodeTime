@@ -1595,9 +1595,15 @@ public actor CodeTimeService {
             let content = (try? await database.latestCommittedSnapshotTotals()) ?? (files: 0, bytes: 0)
             var localCloud = LocalCopyUsage.Snapshot()
             if let root = try? await v3StorageRoot(settings: settings) {
+                // A full walk touches every file in the cloud tree, and each
+                // `resourceValues` call on an iCloud item may talk to the
+                // FileProvider daemon. Re-walking 5k+ files every refresh while a
+                // backup is uploading starved the upload of CPU and made it look
+                // stalled. The number only needs to be roughly current.
+                let ttl: TimeInterval = spool.pendingTasks > 0 ? 600 : 120
                 if let cached = localCopyUsageCache,
                    cached.root == root,
-                   Date().timeIntervalSince(cached.at) < 30 {
+                   Date().timeIntervalSince(cached.at) < ttl {
                     localCloud = cached.snapshot
                 } else {
                     let snapshot = await Task.detached(priority: .utility) {

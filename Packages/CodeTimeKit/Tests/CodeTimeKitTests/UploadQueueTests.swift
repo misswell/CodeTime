@@ -185,6 +185,33 @@ final class UploadQueueTests: XCTestCase {
         XCTAssertTrue(pending.isEmpty)
     }
 
+    /// A volume with no room left must say so. Reporting `spoolFull` here would
+    /// tell the user to wait for iCloud, when the real fix is freeing disk space.
+    func testNoDiskSpaceReportsDiskExhaustionNotSpoolFull() async throws {
+        let spool = spoolDirectory()
+        defer { try? FileManager.default.removeItem(at: spool) }
+        try FileManager.default.createDirectory(at: spool, withIntermediateDirectories: true)
+        let queue = UploadQueue(
+            base: InMemoryCloud(),
+            index: InMemoryIndex(),
+            configuration: .init(
+                spoolRoot: spool,
+                softLimitBytes: 2 * 1024 * 1024 * 1024,
+                respectFreeDiskSpace: true,
+                freeSpaceReserveBytes: Int64.max,
+                retryBaseDelay: 0
+            )
+        )
+        do {
+            _ = try await queue.putObject(Data(repeating: 1, count: 100), objectID: objectID)
+            XCTFail("磁盘没有可用空间时必须报错")
+        } catch let error as UploadQueueError {
+            guard case .diskSpaceExhausted = error else {
+                return XCTFail("期望 diskSpaceExhausted，实际 \(error)")
+            }
+        }
+    }
+
     /// The drain-before-refusing path must not loop forever when uploads cannot
     /// make progress. Offline, the second attempt has to surface `spoolFull`
     /// rather than spin.
