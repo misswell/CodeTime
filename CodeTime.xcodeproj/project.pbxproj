@@ -21,6 +21,7 @@
 		5F00F68BB57398A6F43F2298 /* SharedModels in Frameworks */ = {isa = PBXBuildFile; productRef = 8CC7F80578DBCA10307E9F41 /* SharedModels */; };
 		6221E94525612F02A349C095 /* Diagnostics in Frameworks */ = {isa = PBXBuildFile; productRef = DCA52E1B24B8B3FFF3892230 /* Diagnostics */; };
 		62E54309AE3DC441A382FE4C /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4317B253B41DA1C510AE9F31 /* main.swift */; };
+		7297624AD06178F1EC91D530 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BCFB0192E6F999B3E6B446FC /* Assets.xcassets */; };
 		788F168CD87E8EF1EEECF58C /* ICloudSelfTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3730303C8FC66E16FCDA797C /* ICloudSelfTest.swift */; };
 		80BC7B12C1D9E6F2DB5BED93 /* ProjectsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3BFA15193D6B5284A97C7E9 /* ProjectsView.swift */; };
 		9A141E03E60A9D27E83BFA8F /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E382B9BD58BBA805236E863 /* SettingsView.swift */; };
@@ -29,7 +30,6 @@
 		C2D978CC07AA0F91D528E445 /* ProjectEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC338252E04354F9D8F7F262 /* ProjectEditorView.swift */; };
 		D22C670BEFC8C2EBFD60A0B5 /* SoftwareUpdate.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9E595B328237CCD533CF3D0 /* SoftwareUpdate.swift */; };
 		D39F141C3F9AEFFF3A226577 /* AgentRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8FCB9BCCA0B5B0D38CE735F3 /* AgentRunner.swift */; };
-		52CAF99AC01268B075E8DE6B /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BCFB0192E6F999B3E6B446FC /* Assets.xcassets */; };
 		EC6471A932F3F599AE352F7F /* DiffViewerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 201D4855E5D218F44128F44D /* DiffViewerView.swift */; };
 		F0629FB119826273D14BE79F /* ActivityView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49B66F0026ECDDBF0F2216E8 /* ActivityView.swift */; };
 		F84EC725ED6E0322AD219EA2 /* OnboardingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95BFDDD7C50EC99FEC217DE3 /* OnboardingView.swift */; };
@@ -369,8 +369,8 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				7297624AD06178F1EC91D530 /* Assets.xcassets in Resources */,
 				100F1BC0923D39461F267415 /* Kopia in Resources */,
-				52CAF99AC01268B075E8DE6B /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -510,7 +510,7 @@
 				ONLY_ACTIVE_ARCH = NO;
 				PRODUCT_BUNDLE_IDENTIFIER = com.codetime.app;
 				PRODUCT_NAME = Temvra;
-				PROVISIONING_PROFILE_SPECIFIER = "";
+				PROVISIONING_PROFILE_SPECIFIER = "$(CODETIME_PROVISIONING_PROFILE)";
 				SDKROOT = macosx;
 			};
 			name = Release;

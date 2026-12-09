@@ -432,7 +432,7 @@ private struct CloudSettingsView: View {
                                 .monospacedDigit()
                             }
                             if storage.isSpoolOversized {
-                                Text("待上传数据已达到软上限，新备份会暂停。请等待 iCloud 恢复；Temvra 不会删除这些数据。")
+                                Text("待上传数据已达到上限，Temvra 会先上传并释放已有批次，再继续写入；只有连不上 iCloud 时才会暂停。这些数据不会被删除。")
                                     .font(.caption)
                                     .foregroundStyle(.orange)
                             }

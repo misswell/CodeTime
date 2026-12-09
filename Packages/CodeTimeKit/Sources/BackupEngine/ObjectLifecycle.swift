@@ -253,6 +253,12 @@ actor PackBuffer {
                 throw error
             }
         }
+        // Backpressure: a pack batch must not grow without bound while an upload
+        // is slow. Waiting here applies the pressure to the file reader instead
+        // of letting `pending` (and therefore the spool) grow.
+        if pendingBytes >= builder.options.targetBytes, inFlightTask != nil {
+            try await flush()
+        }
         pending.append((objectID, payload))
         pendingBytes += payload.count
         peakPayloadBytes = max(peakPayloadBytes, pendingBytes + inFlightBytes)
@@ -266,26 +272,40 @@ actor PackBuffer {
     /// Starts (or joins) a flush. Multiple callers share one in-flight batch; a
     /// new append during the upload lands in the next batch, not in a discarded
     /// one.
+    ///
+    /// Joining a batch is not enough on its own: while that upload runs, other
+    /// files keep appending, so `pending` can grow without bound and every byte
+    /// of it eventually lands in the spool. After the joined batch finishes this
+    /// loops back and flushes whatever accumulated, which is what makes the
+    /// buffer a bounded batch rather than an ever-growing queue.
     func flush() async throws {
-        if let inFlightTask {
-            _ = try await inFlightTask.value
-            return
-        }
-        // Retry failed batches before accepting a newer one, so a transient
-        // failure cannot be starved by a continuous stream of small objects.
-        if !failedBatches.isEmpty {
-            let batch = failedBatches.removeFirst()
-            // `start` records the failed batch itself; do not insert it twice.
+        while true {
+            if let inFlightTask {
+                _ = try await inFlightTask.value
+                // The batch we waited on is done; fall through and flush what
+                // arrived meanwhile instead of returning with pending non-empty.
+                if pending.isEmpty && failedBatches.isEmpty { return }
+                continue
+            }
+            // Retry failed batches before accepting a newer one, so a transient
+            // failure cannot be starved by a continuous stream of small objects.
+            if !failedBatches.isEmpty {
+                let batch = failedBatches.removeFirst()
+                // `start` records the failed batch itself; do not insert it twice.
+                _ = try await start(batch)
+                continue
+            }
+            guard !pending.isEmpty else { return }
+            let batch = FlushBatch(id: UUID(), entries: pending, createdAt: Date())
+            pending.removeAll(keepingCapacity: true)
+            pendingBytes = 0
+            // `start` records the failed batch itself; do not append it twice.
             _ = try await start(batch)
-            if !pending.isEmpty { try await flush() }
-            return
+            // Only keep going when more work actually piled up during the upload.
+            guard pendingBytes >= builder.options.targetBytes || !failedBatches.isEmpty else {
+                return
+            }
         }
-        guard !pending.isEmpty else { return }
-        let batch = FlushBatch(id: UUID(), entries: pending, createdAt: Date())
-        pending.removeAll(keepingCapacity: true)
-        pendingBytes = 0
-        // `start` records the failed batch itself; do not append it twice.
-        _ = try await start(batch)
     }
 
     private func start(_ batch: FlushBatch) async throws -> [String: PackLocation] {

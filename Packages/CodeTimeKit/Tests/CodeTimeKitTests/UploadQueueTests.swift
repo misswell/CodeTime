@@ -147,6 +147,95 @@ final class UploadQueueTests: XCTestCase {
         XCTAssertEqual(spoolFiles(spool).first.flatMap { try? Data(contentsOf: $0) }, first)
     }
 
+    /// A project bigger than the spool ceiling must still upload: the queue
+    /// drains what is staged before refusing to grow, so the snapshot becomes a
+    /// series of bounded batches instead of failing on the first chunk past the
+    /// limit.
+    ///
+    /// The backlog has to be REAL for this to mean anything. `putObject` uploads
+    /// synchronously, so a healthy cloud never lets the spool reach the ceiling;
+    /// the state that strands a large project is "spool already full from an
+    /// earlier failure, cloud now reachable". That is what this sets up: fill the
+    /// spool while offline, then restore the network and add one more object.
+    func testSpoolCeilingDrainsBacklogInsteadOfFailingTheSnapshot() async throws {
+        let spool = spoolDirectory()
+        defer { try? FileManager.default.removeItem(at: spool) }
+        let cloud = GatedCloud(base: InMemoryCloud())
+        let index = InMemoryIndex()
+        let queue = UploadQueue(
+            base: cloud,
+            index: index,
+            configuration: .init(spoolRoot: spool, softLimitBytes: 5000, retryBaseDelay: 0)
+        )
+
+        // Offline: the first object stays in the spool and fills most of it.
+        cloud.offline = true
+        _ = try? await queue.putObject(Data(repeating: 1, count: 4000), objectID: objectID)
+        XCTAssertEqual(spoolFiles(spool).count, 1, "离线时数据必须留在待上传目录")
+
+        // Network returns. The next object does not fit under the ceiling, so the
+        // queue has to upload the backlog first instead of refusing.
+        cloud.offline = false
+        let secondID = String(repeating: "b", count: 64)
+        _ = try await queue.putObject(Data(repeating: 2, count: 3000), objectID: secondID)
+
+        XCTAssertEqual(cloud.base.objects.count, 2, "必须先清积压再写入，两个对象都要上传")
+        XCTAssertTrue(spoolFiles(spool).isEmpty, "每批确认上传后必须释放待上传副本")
+        let pending = try await index.pendingUploads(state: nil, limit: 10)
+        XCTAssertTrue(pending.isEmpty)
+    }
+
+    /// The drain-before-refusing path must not loop forever when uploads cannot
+    /// make progress. Offline, the second attempt has to surface `spoolFull`
+    /// rather than spin.
+    func testSpoolCeilingStillFailsWhenNothingCanBeUploaded() async throws {
+        let spool = spoolDirectory()
+        defer { try? FileManager.default.removeItem(at: spool) }
+        let cloud = GatedCloud(base: InMemoryCloud())
+        cloud.offline = true
+        let index = InMemoryIndex()
+        let queue = UploadQueue(
+            base: cloud,
+            index: index,
+            configuration: .init(spoolRoot: spool, softLimitBytes: 5000, retryBaseDelay: 0)
+        )
+
+        _ = try? await queue.putObject(Data(repeating: 1, count: 4000), objectID: objectID)
+        do {
+            _ = try await queue.putObject(
+                Data(repeating: 2, count: 2000), objectID: String(repeating: "b", count: 64)
+            )
+            XCTFail("离线时无法腾出空间，必须报 spoolFull 而不是无限重试")
+        } catch let error as UploadQueueError {
+            guard case .spoolFull = error else {
+                return XCTFail("期望 spoolFull，实际 \(error)")
+            }
+        }
+        XCTAssertEqual(spoolFiles(spool).count, 1, "失败时不得删除已暂存的数据")
+    }
+
+    /// Free disk space is the stricter ceiling when it is lower than the
+    /// configured limit, so a nearly full Mac never lets the spool take the
+    /// whole configured budget and wedge the system.
+    func testFreeDiskSpaceReserveBecomesTheStricterCeiling() async throws {
+        let spool = spoolDirectory()
+        defer { try? FileManager.default.removeItem(at: spool) }
+        try FileManager.default.createDirectory(at: spool, withIntermediateDirectories: true)
+        let queue = UploadQueue(
+            base: InMemoryCloud(),
+            index: InMemoryIndex(),
+            configuration: .init(
+                spoolRoot: spool,
+                softLimitBytes: 8 * 1024 * 1024 * 1024,
+                respectFreeDiskSpace: true,
+                freeSpaceReserveBytes: Int64.max,
+                retryBaseDelay: 0
+            )
+        )
+        let limit = await queue.effectiveLimitForTesting
+        XCTAssertEqual(limit, 0, "预留空间超过可用空间时，有效上限必须为 0 而不是退回配置值")
+    }
+
     func testCT159_ResumeCleansOrphanWhoseUploadActuallySucceeded() async throws {
         let spool = spoolDirectory()
         defer { try? FileManager.default.removeItem(at: spool) }

@@ -26,6 +26,12 @@ public struct UploadQueueConfiguration: Sendable, Equatable {
     public var softLimitBytes: Int64
     /// Uploads in flight during a drain (2 default, 4 for balanced).
     public var uploadConcurrency: Int
+    /// When true the effective ceiling also respects free disk space: the spool
+    /// never claims more than `freeBytes - reserveBytes`. Off in tests, where
+    /// the spool lives in a temp dir whose free space is irrelevant.
+    public var respectFreeDiskSpace: Bool
+    /// Headroom left on the volume so a nearly full Mac does not wedge itself.
+    public var freeSpaceReserveBytes: Int64
     /// A task that keeps failing is kept (never deleted) but no longer retried
     /// automatically after this many attempts. The UI still lists it.
     public var maxRetries: Int
@@ -52,6 +58,8 @@ public struct UploadQueueConfiguration: Sendable, Equatable {
         spoolRoot: URL,
         softLimitBytes: Int64 = 2 * 1024 * 1024 * 1024,
         uploadConcurrency: Int = 2,
+        respectFreeDiskSpace: Bool = false,
+        freeSpaceReserveBytes: Int64 = 512 * 1024 * 1024,
         maxRetries: Int = 5,
         leaseTimeout: TimeInterval = 120,
         retryBaseDelay: TimeInterval = 2,
@@ -64,6 +72,8 @@ public struct UploadQueueConfiguration: Sendable, Equatable {
         self.spoolRoot = spoolRoot
         self.softLimitBytes = max(0, softLimitBytes)
         self.uploadConcurrency = max(1, uploadConcurrency)
+        self.respectFreeDiskSpace = respectFreeDiskSpace
+        self.freeSpaceReserveBytes = max(0, freeSpaceReserveBytes)
         self.maxRetries = max(0, maxRetries)
         self.leaseTimeout = max(0, leaseTimeout)
         self.retryBaseDelay = max(0, retryBaseDelay)
@@ -180,6 +190,11 @@ public actor UploadQueue: CloudObjectSink, DeferredCloudPublishSink {
     private var verificationHits = 0
     private var spoolBytes: Int64?
     public private(set) var peakSpoolPayloadBytes: Int64 = 0
+    /// Serializes the "spool is full, drain before retrying" path. Concurrent
+    /// `stage()` calls all hit the same ceiling; without this they would each
+    /// start a drain, and a drain resets stale `.uploading` rows, so parallel
+    /// drains would re-upload the same objects and fight over the same leases.
+    private var drainTask: Task<UploadDrainReport, Never>?
 
     public init(
         base: CloudObjectSink,
@@ -256,6 +271,11 @@ public actor UploadQueue: CloudObjectSink, DeferredCloudPublishSink {
 
     public var spoolRoot: URL { configuration.spoolRoot }
     public var softLimitBytes: Int64 { configuration.softLimitBytes }
+
+    /// The ceiling actually applied to the next write, after free-space
+    /// accounting. Exposed so a test can pin the "free space is stricter" rule
+    /// without having to fill a real disk.
+    public var effectiveLimitForTesting: Int64 { effectiveLimitBytes() }
 
     // MARK: - Deferred publication
 
@@ -595,40 +615,102 @@ public actor UploadQueue: CloudObjectSink, DeferredCloudPublishSink {
         configuration.spoolRoot.appendingPathComponent("\(kind)-\(id)")
     }
 
+    /// Bytes of not-yet-uploaded data this queue may hold right now.
+    ///
+    /// The configured limit is a hard ceiling. When `respectFreeDiskSpace` is
+    /// on, free space is the stricter of the two: a Mac with 3 GB left must not
+    /// let the spool claim 2 GB of it and wedge every other app.
+    private func effectiveLimitBytes() -> Int64 {
+        guard configuration.respectFreeDiskSpace else { return configuration.softLimitBytes }
+        let free = (try? fileManager.attributesOfFileSystem(
+            forPath: configuration.spoolRoot.path
+        )[.systemFreeSize] as? NSNumber)?.int64Value ?? Int64.max
+        let usable = max(0, free - configuration.freeSpaceReserveBytes)
+        return min(configuration.softLimitBytes, usable)
+    }
+
+    /// Runs at most one drain at a time. Callers that arrive while a drain is in
+    /// flight join it instead of starting a second one; otherwise N concurrent
+    /// `stage()` calls would reset each other's `.uploading` rows.
+    private func drainOnceForSpace() async -> UploadDrainReport {
+        if let existing = drainTask {
+            return await existing.value
+        }
+        let task = Task { [self] in await resumePending() }
+        drainTask = task
+        let report = await task.value
+        drainTask = nil
+        return report
+    }
+
     private func stage(taskID: String, kind: String, id: String, payload: Data) async throws {
         try ensureDirectories()
         let url = spoolURL(kind: kind, id: id)
-        // Quota check + write must be one cross-process critical section. Keep
-        // the flock strictly synchronous: releasing it before the journal await
-        // avoids actor reentrancy deadlock (Task B blocks on flock while Task A
-        // waits for the actor after SQLite). A crash before the journal write is
-        // repaired by UploadJournalReconciler, which adopts the orphan file.
-        do {
-            let quotaFD = try openSpoolQuotaLock()
-            defer { close(quotaFD) }
-            let current = try currentSpoolBytes(refresh: true)
-            // Re-staging the same object replaces its own bytes; do not count
-            // them twice (otherwise a retry could spuriously hit the limit).
-            let existing = (try? fileManager.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
-            let projected = current - existing + Int64(payload.count)
-            if projected > configuration.softLimitBytes {
-                throw UploadQueueError.spoolFull(
-                    pendingBytes: current,
-                    limitBytes: configuration.softLimitBytes
-                )
+        let limit = effectiveLimitBytes()
+        // One retry after a drain: a backlog that uploads are actively clearing
+        // must not fail the snapshot outright. Only a spool that is still full
+        // AFTER the queue had a chance to shrink is a real refusal.
+        var drained = false
+        while true {
+            let outcome = try writeWithinQuota(url: url, payload: payload, limit: limit)
+            switch outcome {
+            case .written(let projected):
+                spoolBytes = projected
+                peakSpoolPayloadBytes = max(peakSpoolPayloadBytes, projected)
+                try await enqueueStaged(taskID: taskID, kind: kind, id: id, url: url, payload: payload)
+                return
+            case .full(let current):
+                // Upload what is already staged, then try once more. This is the
+                // "one batch up, one batch freed" cycle: a project larger than
+                // the ceiling becomes a series of bounded batches instead of an
+                // immediate, permanent failure.
+                guard !drained else {
+                    throw UploadQueueError.spoolFull(pendingBytes: current, limitBytes: limit)
+                }
+                drained = true
+                let report = await drainOnceForSpace()
+                // Nothing moved: the queue is offline or every task failed. A
+                // second attempt would fail identically, so surface the refusal.
+                if report.uploaded == 0 && report.alreadyPresent == 0 && report.submitted == 0 {
+                    throw UploadQueueError.spoolFull(pendingBytes: current, limitBytes: limit)
+                }
             }
-            do {
-                try fileManager.createDirectory(
-                    at: url.deletingLastPathComponent(),
-                    withIntermediateDirectories: true
-                )
-                try autoreleasepool { try payload.write(to: url, options: .atomic) }
-            } catch {
-                throw UploadQueueError.spoolWriteFailed(error.localizedDescription)
-            }
-            spoolBytes = projected
-            peakSpoolPayloadBytes = max(peakSpoolPayloadBytes, projected)
         }
+    }
+
+    private enum QuotaOutcome {
+        case written(Int64)
+        /// Nothing was written; `current` is the spool size that blocked it.
+        case full(Int64)
+    }
+
+    /// Quota check + write as one cross-process critical section. The flock stays
+    /// strictly synchronous: it is released before any `await`, because holding
+    /// it across an actor hop deadlocks Task B against Task A's SQLite wait.
+    private func writeWithinQuota(url: URL, payload: Data, limit: Int64) throws -> QuotaOutcome {
+        let quotaFD = try openSpoolQuotaLock()
+        defer { close(quotaFD) }
+        let current = try currentSpoolBytes(refresh: true)
+        // Re-staging the same object replaces its own bytes; do not count them
+        // twice (otherwise a retry could spuriously hit the limit).
+        let existing = (try? fileManager.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+        let projected = current - existing + Int64(payload.count)
+        guard projected <= limit else { return .full(current) }
+        do {
+            try fileManager.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try autoreleasepool { try payload.write(to: url, options: .atomic) }
+        } catch {
+            throw UploadQueueError.spoolWriteFailed(error.localizedDescription)
+        }
+        return .written(projected)
+    }
+
+    private func enqueueStaged(
+        taskID: String, kind: String, id: String, url: URL, payload: Data
+    ) async throws {
         try await index.enqueueUploads([
             PendingUploadV3(
                 taskID: taskID,

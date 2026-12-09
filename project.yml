@@ -121,7 +121,10 @@ targets:
           # The team is a fallback for local builds; CI passes DEVELOPMENT_TEAM /
           # TEAM_ID from secrets and imports the certificate first.
           DEVELOPMENT_TEAM: U8U443D7ZL
-          PROVISIONING_PROFILE_SPECIFIER: ""
+          # iCloud entitlements need a profile even with Developer ID. The value
+          # is passed as CODETIME_PROVISIONING_PROFILE so it stays scoped to this
+          # target; a command-line PROVISIONING_PROFILE would hit SwiftPM targets.
+          PROVISIONING_PROFILE_SPECIFIER: "$(CODETIME_PROVISIONING_PROFILE)"
           CODE_SIGN_ENTITLEMENTS: Apps/CodeTime/CodeTime.entitlements
           ENABLE_HARDENED_RUNTIME: YES
           ONLY_ACTIVE_ARCH: NO

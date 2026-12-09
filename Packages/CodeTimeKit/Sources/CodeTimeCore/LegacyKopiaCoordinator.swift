@@ -108,6 +108,10 @@ public struct LegacyKopiaCoordinator: Sendable, MigrationProbing {
     private let legacyRoot: URL
     private let snapshotIDs: @Sendable () async -> [String]
     private let activeProjects: @Sendable () async -> [Project]
+    /// Every configured project, enabled or not. Used only to tell "this Mac has
+    /// no projects" (a legitimate empty baseline) apart from "the user disabled
+    /// every project", which must block instead of reporting a silent success.
+    private let allProjects: @Sendable () async -> [Project]
     /// Creates (or resumes) a v3 baseline for one project; the snapshot ID is
     /// recorded so verification later proves the exact same versions.
     private let makeNativeBaseline: @Sendable (Project) async throws -> String?
@@ -125,6 +129,7 @@ public struct LegacyKopiaCoordinator: Sendable, MigrationProbing {
         legacyRoot: URL,
         snapshotIDs: @escaping @Sendable () async -> [String],
         activeProjects: @escaping @Sendable () async -> [Project],
+        allProjects: (@Sendable () async -> [Project])? = nil,
         makeNativeBaseline: @escaping @Sendable (Project) async throws -> String?,
         verifyNativeSnapshot: @escaping @Sendable (String) async throws -> Bool,
         makeEngineAtRoot: @escaping @Sendable (URL) async throws -> KopiaBackupEngine,
@@ -139,6 +144,7 @@ public struct LegacyKopiaCoordinator: Sendable, MigrationProbing {
         self.legacyRoot = legacyRoot
         self.snapshotIDs = snapshotIDs
         self.activeProjects = activeProjects
+        self.allProjects = allProjects ?? activeProjects
         self.makeNativeBaseline = makeNativeBaseline
         self.verifyNativeSnapshot = verifyNativeSnapshot
         self.baselines = baselines
@@ -283,7 +289,19 @@ public struct LegacyKopiaCoordinator: Sendable, MigrationProbing {
     /// produce a verified baseline blocks the migration as a whole.
     public func createNativeBaseline() async throws -> Bool {
         let projects = await activeProjects()
-        guard !projects.isEmpty else { return true }
+        guard !projects.isEmpty else {
+            // No enabled project means no baseline will ever be written. If the
+            // Mac does have projects, this is a user decision to fix (enable
+            // one), not a completed migration: reporting success here is what
+            // let a migration finish with zero nodes and zero commits.
+            let all = await allProjects()
+            guard all.isEmpty else {
+                throw CodeTimeError.repositoryUnavailable(
+                    "有 \(all.count) 个项目未启用，无法建立新格式基线。请先在「项目」里启用要备份的项目，再重新开始迁移。"
+                )
+            }
+            return true
+        }
         let sourceRepositoryID = repositoryID.uuidString
         for project in projects {
             // Journal before work: a crash between these lines leaves a durable
@@ -319,7 +337,12 @@ public struct LegacyKopiaCoordinator: Sendable, MigrationProbing {
         let records = await baselines.allRecords()
         let ids = Set(records.compactMap(\.baselineSnapshotID))
         let projects = await activeProjects()
-        guard !ids.isEmpty || projects.isEmpty else { return false }
+        if projects.isEmpty {
+            // Same rule as `createNativeBaseline`: an empty project set is only
+            // a valid empty baseline when the Mac really has no projects.
+            return (await allProjects()).isEmpty && ids.isEmpty
+        }
+        guard !ids.isEmpty else { return false }
         for record in records {
             guard let snapshotID = record.baselineSnapshotID,
                   try await verifyNativeSnapshot(snapshotID) else { return false }

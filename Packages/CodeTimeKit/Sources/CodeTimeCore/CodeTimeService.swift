@@ -958,6 +958,12 @@ public actor CodeTimeService {
                 spoolRoot: paths.spoolPending,
                 softLimitBytes: settings.spoolSoftLimitBytes,
                 uploadConcurrency: max(1, settings.performance.backupParallelism),
+                // The spool lives on the user's startup disk. Claiming the full
+                // configured ceiling while the disk is nearly full is how a large
+                // project used to fail with `spoolFull` on a Mac with no room
+                // left. Free space is the stricter bound; the reserve keeps the
+                // rest of the system usable.
+                respectFreeDiskSpace: true,
                 maxRetries: 5,
                 deferCloudPublish: settings.iCloudEnabled
             ),
@@ -1762,6 +1768,9 @@ public actor CodeTimeService {
                 ((try? await database.projects()) ?? []).filter {
                     $0.lifecycle == .active && $0.enabled
                 }
+            },
+            allProjects: { [database] in
+                (try? await database.projects()) ?? []
             },
             makeNativeBaseline: { [self] project in
                 try await self.withProject(project) { resolved in
