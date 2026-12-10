@@ -54,23 +54,40 @@ public struct GCSnapshotCandidate: Codable, Hashable, Sendable {
 public struct GCCandidateSet: Codable, Hashable, Sendable {
     public var snapshots: [GCSnapshotCandidate]
     public var nodes: [String]
+    /// Directory nodes published in packs (a separate namespace from object
+    /// packs). Reclaimed once no retained snapshot references any node inside.
+    public var nodePacks: [String]
     public var packs: [String]
     public var objects: [String]
 
     public init(
         snapshots: [GCSnapshotCandidate] = [],
         nodes: [String] = [],
+        nodePacks: [String] = [],
         packs: [String] = [],
         objects: [String] = []
     ) {
         self.snapshots = snapshots
         self.nodes = nodes
+        self.nodePacks = nodePacks
         self.packs = packs
         self.objects = objects
     }
 
+    // An epoch journal written before node packs existed must still decode:
+    // it simply had none.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        snapshots = try container.decode([GCSnapshotCandidate].self, forKey: .snapshots)
+        nodes = try container.decode([String].self, forKey: .nodes)
+        nodePacks = try container.decodeIfPresent([String].self, forKey: .nodePacks) ?? []
+        packs = try container.decode([String].self, forKey: .packs)
+        objects = try container.decode([String].self, forKey: .objects)
+    }
+
     public var isEmpty: Bool {
-        snapshots.isEmpty && nodes.isEmpty && packs.isEmpty && objects.isEmpty
+        snapshots.isEmpty && nodes.isEmpty && nodePacks.isEmpty
+            && packs.isEmpty && objects.isEmpty
     }
 
     public var planDigest: String {
@@ -80,6 +97,7 @@ public struct GCCandidateSet: Codable, Hashable, Sendable {
         let payload: [String: [String]] = [
             "snapshots": snapshots,
             "nodes": nodes.sorted(),
+            "nodePacks": nodePacks.sorted(),
             "packs": packs.sorted(),
             "objects": objects.sorted(),
         ]

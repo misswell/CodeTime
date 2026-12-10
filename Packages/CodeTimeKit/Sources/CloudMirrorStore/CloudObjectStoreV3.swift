@@ -1189,6 +1189,27 @@ extension CloudObjectStoreV3: CloudGarbageCollectible {
         return lastID
     }
 
+    public func readNodePack(_ packID: String) async throws -> Data {
+        try await readStrict(layout.nodePackURL(packID))
+    }
+
+    public func deleteNodePack(_ packID: String) async throws {
+        try await cloudAccess.remove(layout.nodePackURL(packID))
+        await nodePackIndex.forget(packID: packID)
+    }
+
+    /// Every node ID that lives inside a node pack. GC needs the union with the
+    /// per-node files, otherwise a packed snapshot looks like it lost its tree.
+    public func packedNodeIDs() async throws -> [String] {
+        for packID in try await strictNodePackIDs() {
+            if await nodePackIndex.isScanned(packID) { continue }
+            let payload = try await nodePackPayload(packID)
+            let entries = try ObjectPackReader().entries(in: payload)
+            await nodePackIndex.record(packID: packID, entries: entries)
+        }
+        return await nodePackIndex.allNodeIDs()
+    }
+
     public func strictNodePackIDs() async throws -> [String] {
         guard FileManager.default.fileExists(atPath: layout.nodePacksDir.path) else { return [] }
         let names = try await namesStrict(in: layout.nodePacksDir)
@@ -1620,6 +1641,17 @@ actor NodePackIndex {
     }
 
     func payload(for packID: String) -> Data? { payloads[packID] }
+
+    func allNodeIDs() -> [String] { Array(hits.keys) }
+
+    /// Drops every trace of a deleted pack so a later lookup cannot resolve a
+    /// node to a pack that no longer exists.
+    func forget(packID: String) {
+        scannedPacks.remove(packID)
+        payloads.removeValue(forKey: packID)
+        payloadOrder.removeAll { $0 == packID }
+        hits = hits.filter { $0.value.packID != packID }
+    }
 
     func remember(payload: Data, packID: String) {
         payloads[packID] = payload

@@ -73,13 +73,12 @@ public struct UbiquitousUploadTracker: CloudUploadTracking {
                     // while the item is still entering its upload queue. Keep polling
                     // until the deadline and never publish on an unconfirmed result.
                     //
-                    // The second opinion only matters for the contradictory state:
-                    // the provider says the item IS uploaded and also reports an
-                    // error. When it plainly is not uploaded yet there is nothing to
-                    // contradict, and running an NSMetadataQuery every 0.3s poll
-                    // dominated the publish of a project with thousands of nodes.
-                    if isUploaded,
-                       let crossCheck = await metadataObserving?(url),
+                    // The second opinion is required whenever the provider reports an
+                    // error, including when it also says "not uploaded": that flag is
+                    // part of what goes stale. `CloudMirrorRegressionTests.testCT322`
+                    // pins this down, and a gating on `isUploaded` broke it.
+                    //
+                    if let crossCheck = await metadataObserving?(url),
                        case let .ubiquitous(crossCheckedUploaded, crossCheckError) = crossCheck,
                        crossCheckedUploaded,
                        crossCheckError == nil {

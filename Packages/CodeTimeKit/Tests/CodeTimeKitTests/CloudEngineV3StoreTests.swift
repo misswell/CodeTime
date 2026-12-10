@@ -324,6 +324,37 @@ final class CloudEngineV3StoreTests: XCTestCase {
         XCTAssertTrue(stillOnDisk, "原有节点文件必须保留")
     }
 
+    /// GC needs the node IDs that live inside packs, and deleting a pack must
+    /// drop the cached lookup so a later read cannot resolve a stale location.
+    func testNodePackIDsAreEnumerableAndDeleteForgetsLookups() async throws {
+        let keep = DirectoryNode(path: "keep", files: [], directories: []).withComputedID()
+        let drop = DirectoryNode(path: "drop", files: [], directories: []).withComputedID()
+        _ = try await store.putNodesAsPack([keep])
+        let dropPackID = try await store.putNodesAsPack([drop])
+        let dropPack = try XCTUnwrap(dropPackID)
+
+        let packed = try await store.packedNodeIDs()
+        XCTAssertTrue(packed.contains(keep.nodeID), "打包节点必须能被枚举，否则 GC 会以为树丢了")
+        XCTAssertTrue(packed.contains(drop.nodeID))
+
+        try await store.deleteNodePack(dropPack)
+        let packIDs = try await store.strictNodePackIDs()
+        XCTAssertFalse(packIDs.contains(dropPack), "被删除的节点 Pack 不得再列出")
+
+        let gonePacked = try await store.packedNodeIDs()
+        XCTAssertFalse(gonePacked.contains(drop.nodeID), "删除后不得再报告该节点")
+        do {
+            _ = try await store.readNode(drop.nodeID)
+            XCTFail("已删除 Pack 中的节点不应还能读出来")
+        } catch let error as CloudObjectStoreV3Error {
+            guard case .nodeMissing = error else {
+                return XCTFail("期望 nodeMissing，实际 \(error)")
+            }
+        }
+        let survived = try await store.readNode(keep.nodeID)
+        XCTAssertEqual(survived.nodeID, keep.nodeID, "另一个 Pack 必须不受影响")
+    }
+
     /// An existing node is not re-read to prove identity. The path is the
     /// content address, and reading an evicted node forces an iCloud download —
     /// which made every republish pass re-download the whole tree.

@@ -370,6 +370,16 @@ public protocol MigrationJournaling: Sendable {
 
 /// Enumerable, deletable view of Cloud Format v3 used only by garbage
 /// collection. Kept separate from `CloudObjectSource` so a reader cannot delete.
+extension CloudGarbageCollectible {
+    /// Stores without node packs report none: every node is a file.
+    public func strictNodePackIDs() async throws -> [String] { [] }
+    public func packedNodeIDs() async throws -> [String] { [] }
+    public func readNodePack(_ packID: String) async throws -> Data {
+        throw CodeTimeError.repositoryUnavailable("节点 Pack 不可读：\(packID)")
+    }
+    public func deleteNodePack(_ packID: String) async throws {}
+}
+
 public protocol CloudGarbageCollectible: CloudObjectSource {
     // Strict enumeration. A missing directory may be an empty namespace, but an
     // unreadable one must throw; GC never treats an I/O failure as "no data".
@@ -378,11 +388,17 @@ public protocol CloudGarbageCollectible: CloudObjectSource {
     func strictStandaloneObjectIDs() async throws -> [String]
     func strictPackIDs() async throws -> [String]
     func strictNodeIDs() async throws -> [String]
+    /// Directory nodes are also stored in packs. GC must see them, or a packed
+    /// snapshot looks like it is missing its whole tree.
+    func strictNodePackIDs() async throws -> [String]
+    func readNodePack(_ packID: String) async throws -> Data
+    func packedNodeIDs() async throws -> [String]
     func strictTombstonePayloads() async throws -> [Data]
 
     func deleteObject(_ objectID: String) async throws
     func deletePack(_ packID: String) async throws
     func deleteNode(_ nodeID: String) async throws
+    func deleteNodePack(_ packID: String) async throws
     func deleteManifest(projectID: UUID, snapshotID: String) async throws
     func deleteCommit(projectID: UUID, snapshotID: String) async throws
     func putTombstone(_ payload: Data, id: String) async throws

@@ -56,6 +56,7 @@ public struct V3GCReport: Sendable, Equatable {
     public var tombstonesPending: Int
     public var deletedObjects: Int
     public var deletedPacks: Int
+    public var deletedNodePacks: Int
     public var deletedNodes: Int
     public var deletedSnapshots: Int
     public var hiddenSnapshots: Int
@@ -76,6 +77,7 @@ public struct V3GCReport: Sendable, Equatable {
         tombstonesPending: Int = 0,
         deletedObjects: Int = 0,
         deletedPacks: Int = 0,
+        deletedNodePacks: Int = 0,
         deletedNodes: Int = 0,
         deletedSnapshots: Int = 0,
         hiddenSnapshots: Int = 0,
@@ -95,6 +97,7 @@ public struct V3GCReport: Sendable, Equatable {
         self.tombstonesPending = tombstonesPending
         self.deletedObjects = deletedObjects
         self.deletedPacks = deletedPacks
+        self.deletedNodePacks = deletedNodePacks
         self.deletedNodes = deletedNodes
         self.deletedSnapshots = deletedSnapshots
         self.hiddenSnapshots = hiddenSnapshots
@@ -580,6 +583,12 @@ public struct CloudGarbageCollector: Sendable {
             graph.referencedPacks.contains(pack) == false
                 && (graph.packMembers[pack] ?? []).isDisjoint(with: protected)
         }
+        // A node pack that became live again during the grace period is kept.
+        let candidateNodePacks = Self.reclaimableNodePacks(
+            candidates: Set(epoch.candidates.nodePacks),
+            members: graph.nodePackMembers,
+            referencedNodes: graph.referencedNodes
+        )
         let candidateSnapshots = epoch.candidates.snapshots
 
         // 3. Manifests first (versions are already hidden).
@@ -611,6 +620,14 @@ public struct CloudGarbageCollector: Sendable {
         epoch.lastError = report.failures.isEmpty ? nil : report.failures.joined(separator: "; ")
         try await store.writeEpoch(epoch)
 
+        for packID in candidateNodePacks {
+            do {
+                try await deleteIfPresent { try await store.deleteNodePack(packID) }
+                report.deletedNodePacks += 1
+            } catch {
+                report.failures.append("删除节点 Pack 失败：\(packID)：\(error)")
+            }
+        }
         for packID in candidatePacks {
             do {
                 try await deleteIfPresent { try await store.deletePack(packID) }
@@ -640,7 +657,8 @@ public struct CloudGarbageCollector: Sendable {
         let remaining = try await remainingCandidates(
             objects: candidateObjects,
             packs: candidatePacks,
-            nodes: candidateNodes
+            nodes: candidateNodes,
+            nodePacks: candidateNodePacks
         )
         if !remaining.isEmpty {
             epoch.state = .failed
@@ -714,6 +732,10 @@ public struct CloudGarbageCollector: Sendable {
         var allPacks: Set<String>
         var allNodes: Set<String>
         var packMembers: [String: Set<String>]
+        /// Node packs and the nodes they hold. A pack is kept while any of its
+        /// nodes is still referenced by a retained version.
+        var allNodePacks: Set<String>
+        var nodePackMembers: [String: Set<String>]
         /// Panics for GC: a pack whose contents cannot be parsed is never assumed
         /// empty; the whole run aborts.
         var packErrors: [String]
@@ -726,8 +748,12 @@ public struct CloudGarbageCollector: Sendable {
         let projects = try await store.strictProjectIDs()
         let allObjects = Set(try await store.strictStandaloneObjectIDs())
         let allPacks = Set(try await store.strictPackIDs())
-        let allNodes = Set(try await store.strictNodeIDs())
+        let nodeFiles = Set(try await store.strictNodeIDs())
+        let packedNodeIDs = Set(try await store.packedNodeIDs())
+        let allNodes = nodeFiles.union(packedNodeIDs)
         let packMembers = try await loadPackMembers(allPacks)
+        let allNodePacks = Set(try await store.strictNodePackIDs())
+        let nodePackMembers = try await loadNodePackMembers(allNodePacks)
 
         var retained: [GCSnapshotCandidate] = []
         var expired: [GCSnapshotCandidate] = []
@@ -747,7 +773,14 @@ public struct CloudGarbageCollector: Sendable {
             allObjects: allObjects,
             allPacks: allPacks,
             allNodes: allNodes,
-            packMembers: packMembers
+            packMembers: packMembers,
+            allNodePacks: allNodePacks,
+            nodePackMembers: nodePackMembers
+        )
+        let orphanNodePacks = Self.reclaimableNodePacks(
+            candidates: allNodePacks,
+            members: nodePackMembers,
+            referencedNodes: graph.referencedNodes
         )
         let orphanPacks = allPacks.filter { packID in
             if graph.referencedPacks.contains(packID) { return false }
@@ -757,7 +790,8 @@ public struct CloudGarbageCollector: Sendable {
             retained: retained,
             candidates: GCCandidateSet(
                 snapshots: expired,
-                nodes: Array(allNodes.subtracting(graph.referencedNodes)).sorted(),
+                nodes: Array(nodeFiles.subtracting(graph.referencedNodes)).sorted(),
+                nodePacks: Array(orphanNodePacks).sorted(),
                 packs: orphanPacks.sorted(),
                 objects: Array(allObjects.subtracting(graph.referencedObjects)).sorted()
             )
@@ -772,7 +806,9 @@ public struct CloudGarbageCollector: Sendable {
         allObjects: Set<String>? = nil,
         allPacks: Set<String>? = nil,
         allNodes: Set<String>? = nil,
-        packMembers: [String: Set<String>]? = nil
+        packMembers: [String: Set<String>]? = nil,
+        allNodePacks: Set<String>? = nil,
+        nodePackMembers: [String: Set<String>]? = nil
     ) async throws -> Graph {
         let objects: Set<String>
         if let allObjects { objects = allObjects }
@@ -782,7 +818,16 @@ public struct CloudGarbageCollector: Sendable {
         else { packs = Set(try await store.strictPackIDs()) }
         let nodes: Set<String>
         if let allNodes { nodes = allNodes }
-        else { nodes = Set(try await store.strictNodeIDs()) }
+        else {
+            nodes = Set(try await store.strictNodeIDs())
+                .union(try await store.packedNodeIDs())
+        }
+        let nodePacks: Set<String>
+        if let allNodePacks { nodePacks = allNodePacks }
+        else { nodePacks = Set(try await store.strictNodePackIDs()) }
+        let nodeMembers: [String: Set<String>]
+        if let nodePackMembers { nodeMembers = nodePackMembers }
+        else { nodeMembers = try await loadNodePackMembers(nodePacks) }
         let members: [String: Set<String>]
         if let packMembers { members = packMembers }
         else { members = try await loadPackMembers(packs) }
@@ -856,6 +901,8 @@ public struct CloudGarbageCollector: Sendable {
             allPacks: packs,
             allNodes: nodes,
             packMembers: members,
+            allNodePacks: nodePacks,
+            nodePackMembers: nodeMembers,
             packErrors: []
         )
     }
@@ -896,6 +943,53 @@ public struct CloudGarbageCollector: Sendable {
         return members
     }
 
+    /// Same strictness as `loadPackMembers`: an unreadable, tampered or
+    /// unparseable node pack aborts the whole run rather than being assumed empty.
+    /// A node pack may be reclaimed only when none of its nodes is referenced by
+    /// a retained version. The test is per member: a pack that still holds one
+    /// live node is kept whole, because deleting it would destroy that tree.
+    /// An unknown pack (no parsed members) is never reclaimed — an unreadable
+    /// pack aborts the run before this is reached, and a missing entry must not
+    /// be read as "empty".
+    static func reclaimableNodePacks(
+        candidates: Set<String>,
+        members: [String: Set<String>],
+        referencedNodes: Set<String>
+    ) -> Set<String> {
+        candidates.filter { packID in
+            guard let packMembers = members[packID] else { return false }
+            return packMembers.isDisjoint(with: referencedNodes)
+        }
+    }
+
+    private func loadNodePackMembers(_ packIDs: Set<String>) async throws -> [String: Set<String>] {
+        var members: [String: Set<String>] = [:]
+        for packID in packIDs {
+            let payload: Data
+            do { payload = try await store.readNodePack(packID) }
+            catch { throw V3GCError.unsafe("节点 Pack \(packID) 不可读：\(error)") }
+            guard CanonicalHashing.sha256Hex(payload) == packID else {
+                throw V3GCError.unsafe("节点 Pack \(packID) 内容哈希不匹配")
+            }
+            let entries: [ObjectPackFormat.Entry]
+            do { entries = try ObjectPackReader().entries(in: payload) }
+            catch { throw V3GCError.unsafe("节点 Pack \(packID) 索引损坏：\(error)") }
+            var seen = Set<String>()
+            for entry in entries {
+                guard seen.insert(entry.objectID).inserted else {
+                    throw V3GCError.unsafe("节点 Pack \(packID) 含重复节点 \(entry.objectID)")
+                }
+                guard entry.offset >= ObjectPackFormat.headerSize,
+                      entry.length > 0,
+                      entry.offset + entry.length <= payload.count else {
+                    throw V3GCError.unsafe("节点 Pack \(packID) 节点越界：\(entry.objectID)")
+                }
+            }
+            members[packID] = seen
+        }
+        return members
+    }
+
     private func tombstoneCount(in candidates: GCCandidateSet) -> Int {
         candidates.snapshots.count + candidates.nodes.count
             + candidates.packs.count + candidates.objects.count
@@ -904,15 +998,20 @@ public struct CloudGarbageCollector: Sendable {
     private func remainingCandidates(
         objects: Set<String>,
         packs: Set<String>,
-        nodes: Set<String>
+        nodes: Set<String>,
+        nodePacks: Set<String> = []
     ) async throws -> [String] {
         let liveObjects = Set(try await store.strictStandaloneObjectIDs())
         let livePacks = Set(try await store.strictPackIDs())
         let liveNodes = Set(try await store.strictNodeIDs())
+        let liveNodePacks = Set(try await store.strictNodePackIDs())
         var remaining: [String] = []
         remaining.append(contentsOf: objects.intersection(liveObjects).map { "object:\($0)" })
         remaining.append(contentsOf: packs.intersection(livePacks).map { "pack:\($0)" })
         remaining.append(contentsOf: nodes.intersection(liveNodes).map { "node:\($0)" })
+        remaining.append(
+            contentsOf: nodePacks.intersection(liveNodePacks).map { "nodePack:\($0)" }
+        )
         return remaining
     }
 

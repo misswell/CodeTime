@@ -78,6 +78,33 @@ final class CloudGarbageCollectorTests: XCTestCase {
         return result
     }
 
+    /// A node pack is reclaimed only when no retained version references any
+    /// node inside it. A pack holding one live node is kept whole; an unknown
+    /// pack is never reclaimed.
+    func testNodePackReclaimabilityIsPerMember() {
+        let live = "aaaa"
+        let dead = "bbbb"
+        let mixed = "cccc"
+        let members: [String: Set<String>] = [
+            "packLive": [live],
+            "packDead": [dead],
+            "packMixed": [live, dead],
+        ]
+        let reclaimable = CloudGarbageCollector.reclaimableNodePacks(
+            candidates: ["packLive", "packDead", "packMixed", "packUnknown"],
+            members: members,
+            referencedNodes: [live]
+        )
+        XCTAssertEqual(
+            reclaimable, ["packDead"],
+            "只有完全无人引用的包可回收；含活节点的包必须整包保留"
+        )
+        XCTAssertFalse(
+            reclaimable.contains("packUnknown"),
+            "无法解析成员的包不得回收"
+        )
+    }
+
     func testCT163_TombstonesFirstThenSweepsOnlyExpiredUnreferencedData() async throws {
         let cloud = InMemoryCloud()
         let index = InMemoryIndex()
