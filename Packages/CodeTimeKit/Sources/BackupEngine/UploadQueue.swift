@@ -472,20 +472,32 @@ public actor UploadQueue: CloudObjectSink, DeferredCloudPublishSink {
         let isPack = kind == Self.packKind
         let provider = base as? any RemoteReuseRevisionProviding
         let receipts = index as? any RemoteReuseVerificationIndex
-        let revision = configuration.reuseVerificationTTL > 0 ? provider?.reuseRevision(id, isPack: isPack) : nil
+        let providerRevision = configuration.reuseVerificationTTL > 0
+            ? provider?.reuseRevision(id, isPack: isPack)
+            : nil
+        // The provider's revision token disappears when this Mac releases an
+        // object's local copy, so every run used to miss the cache and read the
+        // object again — a full re-download of the repository per backup, which
+        // Time Machine then pinned. Objects and packs are content addressed: an
+        // ID always denotes exactly these bytes, so "verified once" is a fact
+        // that outlives the local copy. The token is still preferred when it is
+        // available, and the scheduled deep verification plus restore keep
+        // checking the actual bytes.
+        let receiptKey = providerRevision
+            ?? (configuration.reuseVerificationTTL > 0 ? "content:\(isPack ? "pack" : "object"):\(id)" : nil)
         let now = Date()
-        if let revision, let receipts,
-           let verifiedAt = try? await receipts.lastReuseVerification(revision),
+        if let receiptKey, let receipts,
+           let verifiedAt = try? await receipts.lastReuseVerification(receiptKey),
            (0..<configuration.reuseVerificationTTL).contains(now.timeIntervalSince(verifiedAt)),
-           provider?.reuseRevision(id, isPack: isPack) == revision {
+           providerRevision == nil || provider?.reuseRevision(id, isPack: isPack) == providerRevision {
             verificationHits += 1
             return
         }
 
         verificationReads += 1
         try await reuseValidator(id, isPack)
-        if let revision, let receipts, provider?.reuseRevision(id, isPack: isPack) == revision {
-            try? await receipts.recordReuseVerification(revision, at: Date())
+        if let receiptKey, let receipts {
+            try? await receipts.recordReuseVerification(receiptKey, at: Date())
         }
     }
 

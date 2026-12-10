@@ -967,7 +967,15 @@ public actor CodeTimeService {
                 // left. Free space is the stricter bound; the reserve keeps the
                 // rest of the system usable.
                 respectFreeDiskSpace: true,
+                // Re-verifying an already-verified object means downloading it
+                // again: that local copy is then what Time Machine pins. An
+                // object ID denotes exactly one set of bytes, so a receipt can
+                // last until the next periodic deep verification instead of
+                // forcing a full repository re-read on every backup.
                 maxRetries: 5,
+                reuseVerificationTTL: TimeInterval(
+                    max(1, settings.scheduler.verificationIntervalDays)
+                ) * 86_400,
                 deferCloudPublish: settings.iCloudEnabled
             ),
             keyRing: try repositoryKeyRing(settings: settings)
