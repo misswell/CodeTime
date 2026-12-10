@@ -71,6 +71,28 @@ public struct AppPaths: Sendable {
         return AppPaths(root: base.appendingPathComponent("CodeTime", isDirectory: true))
     }
 
+    /// Marks the app's own data as excluded from system backups.
+    ///
+    /// Temvra already keeps its encrypted backup in iCloud. Letting Time Machine
+    /// also copy the local (often dataless) iCloud items pins the blocks iCloud
+    /// just released, so the disk fills even though the product evicted everything
+    /// it could. Excluding the app's data breaks that loop.
+    ///
+    /// Idempotent: re-stamping an already excluded URL is a no-op.
+    public func excludeFromSystemBackup() {
+        Self.markExcludedFromSystemBackup(root)
+        Self.markExcludedFromSystemBackup(lifecycleDir)
+    }
+
+    /// Stamps `isExcludedFromBackup` on a directory. Failures are ignored on
+    /// purpose: an exclusion is an optimisation, never a reason to fail a backup.
+    public static func markExcludedFromSystemBackup(_ url: URL) {
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        var mutable = url
+        try? mutable.setResourceValues(values)
+    }
+
     public func createDirectories() throws {
         let fileManager = FileManager.default
         for directory in [
@@ -92,5 +114,6 @@ public struct AppPaths: Sendable {
         ] {
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
         }
+        excludeFromSystemBackup()
     }
 }

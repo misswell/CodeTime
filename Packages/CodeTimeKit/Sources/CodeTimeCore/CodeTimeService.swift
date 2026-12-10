@@ -675,6 +675,9 @@ public actor CodeTimeService {
         }
         let root = location.root.appendingPathComponent(CloudFormatV3.folderName, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        // The repository lives in iCloud; a second local copy from Time Machine
+        // would pin exactly the blocks the provider just released.
+        AppPaths.markExcludedFromSystemBackup(root)
         return root
     }
 
