@@ -269,6 +269,61 @@ final class CloudEngineV3StoreTests: XCTestCase {
         XCTAssertTrue(exists)
     }
 
+    /// Directory nodes can be published as one pack instead of one file each.
+    /// This is what keeps a project with thousands of directories from
+    /// creating thousands of iCloud items.
+    func testNodesPublishAsOnePackAndReadBackByIdentity() async throws {
+        let leaves = (0..<8).map { index in
+            DirectoryNode(
+                path: "dir-\(index)",
+                files: [
+                    FileNode(path: "f.txt", kind: .file, size: index, contentHash: "h\(index)", chunks: [])
+                        .withComputedID()
+                ],
+                directories: []
+            ).withComputedID()
+        }
+        let root = DirectoryNode(
+            path: "",
+            files: [],
+            directories: leaves.map {
+                DirectoryEntry(
+                    name: $0.path, nodeID: $0.nodeID,
+                    fileCount: $0.fileCount, totalBytes: $0.totalBytes
+                )
+            }
+        ).withComputedID()
+
+        let packID = try await store.putNodesAsPack(leaves + [root])
+        XCTAssertNotNil(packID, "节点必须打成 pack")
+
+        for node in leaves + [root] {
+            let read = try await store.readNode(node.nodeID)
+            XCTAssertEqual(read.nodeID, node.nodeID, "pack 中的节点必须能按 ID 读回")
+            XCTAssertEqual(read.path, node.path)
+            let fileExists = try await store.hasNode(node.nodeID)
+            XCTAssertFalse(fileExists, "打包后不得再生成一目录一文件")
+        }
+
+        let packIDs = try await store.strictNodePackIDs()
+        XCTAssertEqual(packIDs.count, 1, "八个节点应合成一个 pack")
+        XCTAssertEqual(packIDs.first, packID)
+    }
+
+    /// A per-node file still wins when both representations exist, so an older
+    /// snapshot keeps reading exactly what it wrote.
+    func testPerNodeFileWinsOverPack() async throws {
+        let node = DirectoryNode(path: "both", files: [], directories: []).withComputedID()
+        let original = try await store.putNode(node)
+        XCTAssertTrue(original)
+        _ = try await store.putNodesAsPack([node])
+
+        let read = try await store.readNode(node.nodeID)
+        XCTAssertEqual(read.nodeID, node.nodeID)
+        let stillOnDisk = try await store.hasNode(node.nodeID)
+        XCTAssertTrue(stillOnDisk, "原有节点文件必须保留")
+    }
+
     /// An existing node is not re-read to prove identity. The path is the
     /// content address, and reading an evicted node forces an iCloud download —
     /// which made every republish pass re-download the whole tree.

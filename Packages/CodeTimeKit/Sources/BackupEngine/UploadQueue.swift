@@ -295,6 +295,17 @@ public actor UploadQueue: CloudObjectSink, DeferredCloudPublishSink {
         configuration.deferCloudPublish
     }
 
+    public func nodePackingAvailable() async -> Bool {
+        await base.nodePackingAvailable()
+    }
+
+    /// Node packs are few and large, so they go straight to the store instead of
+    /// the per-object spool: staging them there would recreate the very item
+    /// count packing exists to avoid.
+    public func putNodesAsPack(_ nodes: [DirectoryNode]) async throws -> String? {
+        try await base.putNodesAsPack(nodes)
+    }
+
     /// Captures the exact encrypted bytes in the durable upload journal without
     /// waiting for the iCloud Provider. The local build can finish while an
     /// independent publisher drains this queue and publishes a Commit later.

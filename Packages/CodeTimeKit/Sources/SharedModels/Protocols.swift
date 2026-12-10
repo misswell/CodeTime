@@ -124,6 +124,13 @@ public struct VerificationReport: Codable, Hashable, Sendable {
 /// `CloudObjectStoreV3` on the real container and by an in-memory double in tests.
 public protocol CloudObjectSink: Sendable {
     func hasObject(_ objectID: String) async throws -> Bool
+    /// Whether this sink publishes directory nodes in packs. Packs turn
+    /// thousands of tiny iCloud items into a handful of larger ones, which is
+    /// the difference between minutes and days on a project with many
+    /// directories.
+    func nodePackingAvailable() async -> Bool
+    /// Publishes several nodes as one cloud item; nil when unsupported.
+    func putNodesAsPack(_ nodes: [DirectoryNode]) async throws -> String?
     @discardableResult
     func putObject(_ payload: Data, objectID: String) async throws -> Bool
     @discardableResult
@@ -145,6 +152,12 @@ public protocol CloudObjectSink: Sendable {
     func putManifest(_ payload: Data, projectID: UUID, snapshotID: String) async throws -> String
     /// Must only succeed when the manifest exists and still matches its hash.
     func putCommit(_ commit: SnapshotCommit) async throws
+}
+
+extension CloudObjectSink {
+    /// Sinks that do not implement packing fall back to one item per node.
+    public func nodePackingAvailable() async -> Bool { false }
+    public func putNodesAsPack(_ nodes: [DirectoryNode]) async throws -> String? { nil }
 }
 
 /// Production write seam used by the first phase of a backup. The encrypted

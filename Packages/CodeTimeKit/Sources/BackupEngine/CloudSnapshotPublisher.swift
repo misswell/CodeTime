@@ -38,6 +38,11 @@ public struct CloudSnapshotPublisher: Sendable {
     /// How many node writes may be awaiting provider confirmation at once.
     /// Enough to hide iCloud latency without flooding its upload queue.
     private static let nodeWriteConcurrency = 8
+    /// Entries per node pack. 512 small nodes keeps a pack near a few MB while
+    /// still cutting the item count by three orders of magnitude.
+    private static let nodePackEntryLimit = 512
+    /// Size guard for unusually large directories in one pack.
+    private static let nodePackByteLimit = 6 * 1024 * 1024
     /// How many reference-state checks may run at once before a commit.
     private static let referenceCheckConcurrency = 8
 
@@ -181,8 +186,20 @@ public struct CloudSnapshotPublisher: Sendable {
         // time. The nodes are content addressed and independent, so a bounded
         // pool runs several confirmations concurrently.
         let sink = self.sink
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            var inFlight = 0
+        // A pack turns several directory nodes into one cloud item. iCloud
+        // confirms a 2 KB node no faster than a 6 MB pack, so a project with
+        // thousands of directories is the difference between minutes and days.
+        // Sinks that cannot pack fall back to one item per node.
+        let canPack = await sink.nodePackingAvailable()
+        if canPack {
+            var buffer: [DirectoryNode] = []
+            var bufferBytes = 0
+            func flush() async throws {
+                guard !buffer.isEmpty else { return }
+                _ = try await sink.putNodesAsPack(buffer)
+                buffer.removeAll(keepingCapacity: true)
+                bufferBytes = 0
+            }
             while let directory = try staging.nextDirectory(after: cursor) {
                 if isCancelled() { throw CancellationError() }
                 cursor = directory
@@ -197,14 +214,40 @@ public struct CloudSnapshotPublisher: Sendable {
                 if directory.path.isEmpty {
                     observedRootNodeID = node.nodeID
                 }
-                group.addTask { _ = try await sink.putNode(node) }
-                inFlight += 1
-                if inFlight >= Self.nodeWriteConcurrency {
-                    try await group.next()
-                    inFlight -= 1
+                buffer.append(node)
+                bufferBytes += node.files.count + node.directories.count + 256
+                if buffer.count >= Self.nodePackEntryLimit
+                    || bufferBytes >= Self.nodePackByteLimit {
+                    try await flush()
                 }
             }
-            try await group.waitForAll()
+            try await flush()
+        } else {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                var inFlight = 0
+                while let directory = try staging.nextDirectory(after: cursor) {
+                    if isCancelled() { throw CancellationError() }
+                    cursor = directory
+                    let node = DirectoryNode(
+                        path: directory.path,
+                        files: try staging.files(in: directory),
+                        directories: try staging.childEntries(in: directory),
+                        mode: directory.metadata?.mode,
+                        modifiedAt: directory.metadata?.modifiedAt
+                    ).withComputedID()
+                    try ProjectScanStaging.checkFinalDirectoryBudget(node)
+                    if directory.path.isEmpty {
+                        observedRootNodeID = node.nodeID
+                    }
+                    group.addTask { _ = try await sink.putNode(node) }
+                    inFlight += 1
+                    if inFlight >= Self.nodeWriteConcurrency {
+                        try await group.next()
+                        inFlight -= 1
+                    }
+                }
+                try await group.waitForAll()
+            }
         }
         guard observedRootNodeID == intent.rootNodeID else {
             throw CloudSnapshotPublisherDeferred(

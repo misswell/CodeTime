@@ -102,6 +102,17 @@ public struct CloudObjectStoreV3: Sendable {
                 .appendingPathComponent(nodeID)
         }
 
+        /// Directory nodes are also published in packs. One iCloud item per
+        /// directory does not scale: a large project has thousands of them and
+        /// iCloud confirms a tiny file no faster than a large one.
+        public var nodePacksDir: URL {
+            deviceRoot.appendingPathComponent("node-packs", isDirectory: true)
+        }
+
+        public func nodePackURL(_ packID: String) -> URL {
+            nodePacksDir.appendingPathComponent(packID)
+        }
+
         public func projectDir(_ projectID: UUID) -> URL {
             deviceRoot.appendingPathComponent("projects", isDirectory: true)
                 .appendingPathComponent(projectID.uuidString, isDirectory: true)
@@ -234,6 +245,10 @@ public struct CloudObjectStoreV3: Sendable {
     /// well, so an unencrypted repository is readable end to end.
     public var keyMode: RepositoryKeyMode { keyRing.mode }
     private let cloudAccess: CloudAccessCoordinator
+    /// Remembers which node pack holds a node, and the most recently read pack
+    /// bytes. A verification walk touches thousands of nodes; without this every
+    /// lookup would re-read every pack.
+    private let nodePackIndex = NodePackIndex()
     /// Optional plaintext validation for existing objects. Production passes
     /// `ObjectEncoder.decode`; without it, an existing upload-confirmed object is
     /// reused by identity (never by comparing two random AEAD ciphertexts).
@@ -573,10 +588,18 @@ public struct CloudObjectStoreV3: Sendable {
 
     public func readNode(_ nodeID: String) async throws -> DirectoryNode {
         let url = layout.nodeURL(nodeID)
-        guard try existsStrict(url) else {
-            throw CloudObjectStoreV3Error.nodeMissing(nodeID)
+        if try existsStrict(url) {
+            let data = try await readStrict(url)
+            return try decodeNode(data, nodeID: nodeID)
         }
-        let data = try await readStrict(url)
+        // Nodes published in packs (the scalable path) are resolved from there.
+        if let packed = try await readPackedNode(nodeID) {
+            return packed
+        }
+        throw CloudObjectStoreV3Error.nodeMissing(nodeID)
+    }
+
+    private func decodeNode(_ data: Data, nodeID: String) throws -> DirectoryNode {
         let plaintext: Data
         do {
             plaintext = try Self.openNode(data, nodeID: nodeID, ring: keyRing)
@@ -1103,6 +1126,122 @@ extension CloudObjectStoreV3: CloudGarbageCollectible {
         return names
     }
 
+    /// One iCloud item per directory node does not scale. Nodes are published in
+    /// packs (the same immutable pack format as small objects) so a project with
+    /// thousands of directories costs a handful of items instead of thousands.
+    @discardableResult
+    public func putNodePack(_ payload: Data, packID: String) async throws -> Bool {
+        let destination = layout.nodePackURL(packID)
+        let stored: Int64? = try existingSizeStrict(destination)
+        if let stored {
+            guard stored == Int64(payload.count) else {
+                throw CloudObjectStoreV3Error.nodeMissing(packID)
+            }
+            do {
+                try await cloudAccess.waitForUpload(destination)
+                return false
+            } catch {
+                try await rewriteAndConfirm(payload, to: destination, objectID: packID)
+                return true
+            }
+        }
+        try await cloudAccess.ensureDirectory(layout.nodePacksDir)
+        try await rewriteAndConfirm(payload, to: destination, objectID: packID)
+        return true
+    }
+
+    /// Publishes several directory nodes as one immutable pack and returns its
+    /// ID. Sealing stays here so the pack never contains plaintext, and the
+    /// in-memory index is updated so a walk can resolve these nodes immediately.
+    public func nodePackingAvailable() async -> Bool { true }
+
+    @discardableResult
+    public func putNodesAsPack(_ nodes: [DirectoryNode]) async throws -> String? {
+        try await putNodePack(nodes: nodes)
+    }
+
+    @discardableResult
+    public func putNodePack(nodes: [DirectoryNode]) async throws -> String? {
+        guard !nodes.isEmpty else { return nil }
+        var objects: [(objectID: String, payload: Data)] = []
+        objects.reserveCapacity(nodes.count)
+        for node in nodes {
+            let plaintext = try node.v3Payload()
+            let sealed: Data
+            if keyMode.isEncrypted {
+                sealed = try CryptoBox.seal(
+                    plaintext,
+                    masterKey: masterKey,
+                    context: Self.nodeContext(node.nodeID)
+                )
+            } else {
+                sealed = plaintext
+            }
+            objects.append((objectID: node.nodeID, payload: sealed))
+        }
+        let built = try ObjectPackBuilder().build(objects)
+        var lastID: String?
+        for pack in built {
+            _ = try await putNodePack(pack.payload, packID: pack.packID)
+            await nodePackIndex.record(packID: pack.packID, entries: pack.entries)
+            lastID = pack.packID
+        }
+        return lastID
+    }
+
+    public func strictNodePackIDs() async throws -> [String] {
+        guard FileManager.default.fileExists(atPath: layout.nodePacksDir.path) else { return [] }
+        let names = try await namesStrict(in: layout.nodePacksDir)
+        for name in names where !(name.count == 64 && name.allSatisfy({ $0.isHexDigit })) {
+            throw CloudObjectStoreV3Error.notConfirmed("无法识别的节点 Pack 名：\(name)")
+        }
+        return names
+    }
+
+    /// Which node pack holds this node, if any. The garbage collector needs it to
+ /// keep a pack alive while any version still references a node inside it.
+    public func nodePackID(for nodeID: String) async throws -> String? {
+        _ = try await readPackedNode(nodeID)
+        return await nodePackIndex.packID(for: nodeID)
+    }
+
+    private func readPackedNode(_ nodeID: String) async throws -> DirectoryNode? {
+        guard let location = try await nodePackLocation(for: nodeID) else { return nil }
+        let payload = try await nodePackPayload(location.packID)
+        let entry = location.entry
+        guard entry.offset >= 0,
+              entry.length >= 0,
+              entry.offset + entry.length <= payload.count else {
+            throw CloudObjectStoreV3Error.notConfirmed("节点 Pack 范围无效：\(nodeID)")
+        }
+        let slice = payload.subdata(in: entry.offset..<(entry.offset + entry.length))
+        return try decodeNode(slice, nodeID: nodeID)
+    }
+
+    private func nodePackLocation(
+        for nodeID: String
+    ) async throws -> (packID: String, entry: ObjectPackFormat.Entry)? {
+        if let hit = await nodePackIndex.entry(for: nodeID) { return hit }
+        let packIDs = try await strictNodePackIDs()
+        for packID in packIDs {
+            if await nodePackIndex.isScanned(packID) { continue }
+            let payload = try await nodePackPayload(packID)
+            let entries = try ObjectPackReader().entries(in: payload)
+            await nodePackIndex.record(packID: packID, entries: entries)
+        }
+        return await nodePackIndex.entry(for: nodeID)
+    }
+
+    /// Reads a node pack, keeping the most recent ones in memory: a verification
+    /// walk touches many nodes from the same pack and must not re-read the file
+    /// per node.
+    private func nodePackPayload(_ packID: String) async throws -> Data {
+        if let cached = await nodePackIndex.payload(for: packID) { return cached }
+        let payload = try await readStrict(layout.nodePackURL(packID))
+        await nodePackIndex.remember(payload: payload, packID: packID)
+        return payload
+    }
+
     public func strictTombstonePayloads() async throws -> [Data] {
         let names = try await namesStrict(in: layout.tombstonesDir)
         var payloads: [Data] = []
@@ -1443,6 +1582,52 @@ extension CloudObjectStoreV3: RemoteReuseRevisionProviding {
         case let number as NSNumber: return "number:\(number.stringValue)"
         case let string as String: return "string:\(string)"
         default: return nil
+        }
+    }
+}
+
+/// Lookup state for packed directory nodes. Shared by every copy of
+/// `CloudObjectStoreV3` (a struct) so one walk pays for the pack scan once.
+actor NodePackIndex {
+    private struct Hit {
+        let packID: String
+        let entry: ObjectPackFormat.Entry
+    }
+
+    private var hits: [String: Hit] = [:]
+    private var scannedPacks: Set<String> = []
+    private var payloads: [String: Data] = [:]
+    private var payloadOrder: [String] = []
+    private let payloadLimit = 4
+
+    func entry(for nodeID: String) -> (packID: String, entry: ObjectPackFormat.Entry)? {
+        guard let hit = hits[nodeID] else { return nil }
+        return (hit.packID, hit.entry)
+    }
+
+    func packID(for nodeID: String) -> String? { hits[nodeID]?.packID }
+
+    func isScanned(_ packID: String) -> Bool { scannedPacks.contains(packID) }
+
+    func record(packID: String, entries: [ObjectPackFormat.Entry]) {
+        scannedPacks.insert(packID)
+        for entry in entries {
+            // Later packs never redefine an existing node: nodes are immutable.
+            if hits[entry.objectID] == nil {
+                hits[entry.objectID] = Hit(packID: packID, entry: entry)
+            }
+        }
+    }
+
+    func payload(for packID: String) -> Data? { payloads[packID] }
+
+    func remember(payload: Data, packID: String) {
+        payloads[packID] = payload
+        payloadOrder.removeAll { $0 == packID }
+        payloadOrder.append(packID)
+        while payloadOrder.count > payloadLimit {
+            let evicted = payloadOrder.removeFirst()
+            payloads.removeValue(forKey: evicted)
         }
     }
 }
