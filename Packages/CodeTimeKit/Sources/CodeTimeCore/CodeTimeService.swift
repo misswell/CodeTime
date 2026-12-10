@@ -1593,18 +1593,25 @@ public actor CodeTimeService {
             let cacheBytes = (try? await database.cacheBytes()) ?? 0
             let chunkBytes = (try? await database.chunkBytes()) ?? 0
             let content = (try? await database.latestCommittedSnapshotTotals()) ?? (files: 0, bytes: 0)
+            let pendingPublishCount = (try? await database.pendingCloudPublishCount()) ?? 0
             var localCloud = LocalCopyUsage.Snapshot()
             if let root = try? await v3StorageRoot(settings: settings) {
                 // A full walk touches every file in the cloud tree, and each
-                // `resourceValues` call on an iCloud item may talk to the
-                // FileProvider daemon. Re-walking 5k+ files every refresh while a
-                // backup is uploading starved the upload of CPU and made it look
-                // stalled. The number only needs to be roughly current.
-                let ttl: TimeInterval = spool.pendingTasks > 0 ? 600 : 120
+                // `resourceValues` call on an iCloud item goes through the
+                // FileProvider daemon. Walking 16k files while a publish is
+                // uploading competes with it for the same provider connection and
+                // stalls the upload. During a publish only a cached figure is
+                // served; the panel can show "unavailable" rather than slow the
+                // backup down.
+                let isPublishing = spool.pendingTasks > 0 || pendingPublishCount > 0
+                let ttl: TimeInterval = isPublishing ? .infinity : 120
                 if let cached = localCopyUsageCache,
                    cached.root == root,
                    Date().timeIntervalSince(cached.at) < ttl {
                     localCloud = cached.snapshot
+                } else if isPublishing {
+                    // No cached figure yet: report nothing rather than walk.
+                    localCloud = LocalCopyUsage.Snapshot()
                 } else {
                     let snapshot = await Task.detached(priority: .utility) {
                         LocalCopyUsage.snapshot(of: root)
@@ -1616,7 +1623,7 @@ public actor CodeTimeService {
             return V3StorageStatus(
                 pendingTasks: spool.pendingTasks,
                 pendingBytes: spool.pendingBytes,
-                pendingSnapshotPublishes: (try? await database.pendingCloudPublishCount()) ?? 0,
+                pendingSnapshotPublishes: pendingPublishCount,
                 spoolFileBytes: spool.spoolFileBytes,
                 spoolSoftLimitBytes: spool.softLimitBytes,
                 oldestPendingAt: spool.oldestPendingAt,

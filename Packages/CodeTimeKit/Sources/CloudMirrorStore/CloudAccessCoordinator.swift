@@ -133,9 +133,15 @@ public struct CloudAccessCoordinator: Sendable {
     ///   are always checked; a nil value is used only for large encrypted data
     ///   whose content is independently verified by `RemoteIntegrityVerifier`
     ///   before a restore reads it.
+    /// - Parameter releaseLocalCopy: pass false for tiny metadata files (nodes).
+    ///   Eviction runs several FileProvider metadata queries and an eviction
+    ///   request per file, which costs far more than the few kilobytes it saves;
+    ///   on a project with thousands of directory nodes that overhead dominated
+    ///   the whole publish.
     public func confirmAndRelease(
         url: URL,
-        expectedHash: String? = nil
+        expectedHash: String? = nil,
+        releaseLocalCopy: Bool = true
     ) async throws {
         await leaseManager.acquireWrite(url)
         do {
@@ -148,7 +154,7 @@ public struct CloudAccessCoordinator: Sendable {
                     )
                 }
             }
-            if let eviction {
+            if releaseLocalCopy, let eviction {
                 let outcome = await eviction.evictLocalCopies(of: [url])
                 observer?(outcome)
             }

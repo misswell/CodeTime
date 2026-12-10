@@ -329,8 +329,16 @@ public struct CloudObjectStoreV3: Sendable {
     /// Confirms the upload and, when configured, releases the local iCloud copy.
     /// A failed eviction is reported to the observer — never silently treated as
     /// released space.
-    private func confirmAndRelease(_ url: URL, expectedHash: String? = nil) async throws {
-        try await cloudAccess.confirmAndRelease(url: url, expectedHash: expectedHash)
+    private func confirmAndRelease(
+        _ url: URL,
+        expectedHash: String? = nil,
+        releaseLocalCopy: Bool = true
+    ) async throws {
+        try await cloudAccess.confirmAndRelease(
+            url: url,
+            expectedHash: expectedHash,
+            releaseLocalCopy: releaseLocalCopy
+        )
     }
 
     // MARK: - Format / device
