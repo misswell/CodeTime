@@ -38,6 +38,8 @@ public struct CloudSnapshotPublisher: Sendable {
     /// How many node writes may be awaiting provider confirmation at once.
     /// Enough to hide iCloud latency without flooding its upload queue.
     private static let nodeWriteConcurrency = 8
+    /// How many reference-state checks may run at once before a commit.
+    private static let referenceCheckConcurrency = 8
 
     private let queue: UploadQueue
     private let sink: any CloudObjectSink
@@ -304,40 +306,70 @@ public struct CloudSnapshotPublisher: Sendable {
         _ staging: ProjectScanStaging,
         isCancelled: @Sendable () -> Bool
     ) async throws {
+        // Every reference is a provider round trip. A 12 GB project has thousands
+        // of them, and checking one at a time put hours between the last node
+        // write and the commit. The checks are independent reads with no ordering
+        // requirement, so a bounded pool runs them concurrently. The barrier is
+        // unchanged: the commit is still written only after every reference
+        // reports a durable state.
+        let sink = self.sink
         var cursor = ""
-        while true {
-            if isCancelled() { throw CancellationError() }
-            let locations = try staging.locationPage(after: cursor, limit: 512)
-            guard let last = locations.last else { return }
-            cursor = last.key
-            for location in locations {
-                let state: CloudObjectState
-                if location.kind == UploadQueue.packKind {
-                    state = try await sink.packState(location.id)
-                } else {
-                    state = try await sink.objectState(location.id)
-                }
-                switch state {
-                case .uploaded, .verified, .packed:
-                    continue
-                case .uploading, .staged, .localDurable:
-                    throw CloudSnapshotPublisherDeferred(
-                        detail: "iCloud 仍在后台处理数据（\(location.kind):\(location.id.prefix(8))）"
-                    )
-                case .absent:
-                    throw CloudSnapshotPublisherDeferred(
-                        detail: "Provider 尚未确认 \(location.kind) 对象，本地 spool 已保留"
-                    )
-                case .failed(let detail):
-                    throw CloudSnapshotPublisherDeferred(
-                        detail: "Provider 暂未完成上传，稍后重试：\(detail)"
-                    )
-                case .inaccessible(let detail):
-                    throw CloudSnapshotPublisherDeferred(
-                        detail: "暂时无法读取 Provider 状态，稍后重试：\(detail)"
-                    )
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            var inFlight = 0
+            while true {
+                if isCancelled() { throw CancellationError() }
+                let locations = try staging.locationPage(after: cursor, limit: 512)
+                guard let last = locations.last else { break }
+                cursor = last.key
+                for location in locations {
+                    let kind = location.kind
+                    let id = location.id
+                    group.addTask {
+                        try await Self.requireDurable(kind: kind, id: id, sink: sink)
+                    }
+                    inFlight += 1
+                    if inFlight >= Self.referenceCheckConcurrency {
+                        try await group.next()
+                        inFlight -= 1
+                    }
                 }
             }
+            try await group.waitForAll()
+        }
+    }
+
+    /// Throws `CloudSnapshotPublisherDeferred` unless the provider holds the
+    /// referenced object or pack.
+    private static func requireDurable(
+        kind: String,
+        id: String,
+        sink: any CloudObjectSink
+    ) async throws {
+        let state: CloudObjectState
+        if kind == UploadQueue.packKind {
+            state = try await sink.packState(id)
+        } else {
+            state = try await sink.objectState(id)
+        }
+        switch state {
+        case .uploaded, .verified, .packed:
+            return
+        case .uploading, .staged, .localDurable:
+            throw CloudSnapshotPublisherDeferred(
+                detail: "iCloud 仍在后台处理数据（\(kind):\(id.prefix(8))）"
+            )
+        case .absent:
+            throw CloudSnapshotPublisherDeferred(
+                detail: "Provider 尚未确认 \(kind) 对象，本地 spool 已保留"
+            )
+        case .failed(let detail):
+            throw CloudSnapshotPublisherDeferred(
+                detail: "Provider 暂未完成上传，稍后重试：\(detail)"
+            )
+        case .inaccessible(let detail):
+            throw CloudSnapshotPublisherDeferred(
+                detail: "暂时无法读取 Provider 状态，稍后重试：\(detail)"
+            )
         }
     }
 }
