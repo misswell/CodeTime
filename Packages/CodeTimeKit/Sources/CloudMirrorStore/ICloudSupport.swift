@@ -68,7 +68,14 @@ public struct UbiquitousUploadTracker: CloudUploadTracking {
                     // cloudd may report 4355 immediately after a coordinated write
                     // while the item is still entering its upload queue. Keep polling
                     // until the deadline and never publish on an unconfirmed result.
-                    if let crossCheck = await metadataObserving?(url),
+                    //
+                    // The second opinion only matters for the contradictory state:
+                    // the provider says the item IS uploaded and also reports an
+                    // error. When it plainly is not uploaded yet there is nothing to
+                    // contradict, and running an NSMetadataQuery every 0.3s poll
+                    // dominated the publish of a project with thousands of nodes.
+                    if isUploaded,
+                       let crossCheck = await metadataObserving?(url),
                        case let .ubiquitous(crossCheckedUploaded, crossCheckError) = crossCheck,
                        crossCheckedUploaded,
                        crossCheckError == nil {
