@@ -31,8 +31,12 @@ public struct UbiquitousUploadTracker: CloudUploadTracking {
     public func waitForUpload(_ url: URL, timeout: TimeInterval) async throws {
         let metadataQuery = await UbiquitousMetadataQueryFallback()
         do {
+            // A fresh URL per poll: resource values on the same instance can be
+            // served from cache, which kept reporting an uploading error for a
+            // pack that had already reached `uploaded`.
+            let path = url.path
             try await waitForUpload(url, timeout: timeout) {
-                try observation(of: url, stage: "provider-poll")
+                try observation(of: URL(fileURLWithPath: path), stage: "provider-poll")
             } metadataObserving: {
                 await metadataQuery.observation(of: $0, diagnostics: diagnostics)
             }
