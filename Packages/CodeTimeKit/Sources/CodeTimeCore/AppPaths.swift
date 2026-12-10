@@ -91,6 +91,37 @@ public struct AppPaths: Sendable {
         values.isExcludedFromBackup = true
         var mutable = url
         try? mutable.setResourceValues(values)
+        if (try? url.resourceValues(forKeys: [.isExcludedFromBackupKey]))?
+            .isExcludedFromBackup == true { return }
+        // A FileProvider-backed directory (the iCloud documents folder) ignores
+        // the resource value, but Time Machine reads the extended attribute
+        // directly, which is what `tmutil addexclusion` writes.
+        setBackupExclusionAttribute(url)
+    }
+
+    private static let backupExclusionAttribute = "com.apple.metadata:com_apple_backup_excludeItem"
+
+    private static func setBackupExclusionAttribute(_ url: URL) {
+        let name = backupExclusionAttribute
+        let bytes = Array(name.utf8)
+        _ = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return bytes.withUnsafeBytes { buffer in
+                setxattr(path, name, buffer.baseAddress, buffer.count, 0, 0)
+            }
+        }
+    }
+
+    /// True when either mechanism reports the path as excluded. Used by tests and
+    /// by the app's diagnostics.
+    public static func isExcludedFromSystemBackup(_ url: URL) -> Bool {
+        if (try? url.resourceValues(forKeys: [.isExcludedFromBackupKey]))?
+            .isExcludedFromBackup == true { return true }
+        let name = backupExclusionAttribute
+        return url.withUnsafeFileSystemRepresentation { path -> Bool in
+            guard let path else { return false }
+            return getxattr(path, name, nil, 0, 0, 0) > 0
+        }
     }
 
     public func createDirectories() throws {

@@ -8,8 +8,8 @@ import Foundation
 /// could.
 final class AppPathsBackupExclusionTests: XCTestCase {
 
-    private func isExcluded(_ url: URL) throws -> Bool {
-        try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup ?? false
+    private func isExcluded(_ url: URL) -> Bool {
+        AppPaths.isExcludedFromSystemBackup(url)
     }
 
     func testAppDataDirectoryIsExcludedFromSystemBackup() throws {
@@ -21,11 +21,11 @@ final class AppPathsBackupExclusionTests: XCTestCase {
         try paths.createDirectories()
 
         XCTAssertTrue(
-            try isExcluded(paths.root),
+            isExcluded(paths.root),
             "应用数据目录必须排除在系统备份之外，否则快照会钉住 iCloud 已释放的空间"
         )
         XCTAssertTrue(
-            try isExcluded(paths.lifecycleDir),
+            isExcluded(paths.lifecycleDir),
             "生命周期锁目录同样不得进入系统备份"
         )
     }
@@ -41,6 +41,6 @@ final class AppPathsBackupExclusionTests: XCTestCase {
         try paths.createDirectories()
         paths.excludeFromSystemBackup()
 
-        XCTAssertTrue(try isExcluded(paths.root), "重复打标记不得清除排除")
+        XCTAssertTrue(isExcluded(paths.root), "重复打标记不得清除排除")
     }
 }
