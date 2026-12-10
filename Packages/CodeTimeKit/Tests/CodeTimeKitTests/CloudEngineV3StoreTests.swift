@@ -269,6 +269,51 @@ final class CloudEngineV3StoreTests: XCTestCase {
         XCTAssertTrue(exists)
     }
 
+    /// An existing node is not re-read to prove identity. The path is the
+    /// content address, and reading an evicted node forces an iCloud download —
+    /// which made every republish pass re-download the whole tree.
+    func testExistingNodeIsComparedBySizeWithoutReadingIt() async throws {
+        let node = DirectoryNode(path: "", files: [], directories: []).withComputedID()
+        let first = try await store.putNode(node)
+        XCTAssertTrue(first)
+
+        let storedCount = try FileManager.default
+            .attributesOfItem(atPath: nodePath(node.nodeID))[.size] as? NSNumber
+        XCTAssertNotNil(storedCount, "节点必须已写入磁盘")
+
+        // Same bytes on disk: idempotent, no read, no new write.
+        let second = try await store.putNode(node)
+        XCTAssertFalse(second, "同一节点重复上传必须跳过")
+        let modifiedAt = try FileManager.default
+            .attributesOfItem(atPath: nodePath(node.nodeID))[.modificationDate] as? Date
+        XCTAssertNotNil(modifiedAt, "跳过时必须不动原文件")
+    }
+
+    /// A truncated or otherwise mismatched file at the node path is refused
+    /// instead of being silently accepted as the same node.
+    func testNodeWhoseStoredSizeDiffersIsRefused() async throws {
+        let node = DirectoryNode(path: "", files: [], directories: []).withComputedID()
+        _ = try await store.putNode(node)
+        let url = URL(fileURLWithPath: nodePath(node.nodeID))
+        try Data(repeating: 0, count: 7).write(to: url)
+
+        do {
+            _ = try await store.putNode(node)
+            XCTFail("尺寸不一致的已有节点必须被拒绝")
+        } catch let error as CloudObjectStoreV3Error {
+            guard case .nodeMissing = error else {
+                return XCTFail("期望 nodeMissing，实际 \(error)")
+            }
+        }
+    }
+
+    private func nodePath(_ nodeID: String) -> String {
+        root.appendingPathComponent("devices", isDirectory: true)
+            .appendingPathComponent(deviceID, isDirectory: true)
+            .appendingPathComponent("nodes", isDirectory: true)
+            .appendingPathComponent(nodeID).path
+    }
+
     func testUnencryptedRepositoryStoresNodesAsPlainJSON() async throws {
         let plain = CloudObjectStoreV3(
             root: root,

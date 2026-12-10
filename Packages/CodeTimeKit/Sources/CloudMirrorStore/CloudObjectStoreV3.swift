@@ -509,19 +509,6 @@ public struct CloudObjectStoreV3: Sendable {
     @discardableResult
     public func putNode(_ node: DirectoryNode) async throws -> Bool {
         let destination = layout.nodeURL(node.nodeID)
-        if let data = try await readExistingStrict(destination) {
-            // Same identity must mean same bytes; otherwise the tree is not
-            // content addressed and we refuse to continue silently. Sealed bytes
-            // are randomized per nonce, so compare the decrypted node.
-            let existing = (try? Self.openNode(data, nodeID: node.nodeID, ring: keyRing))
-                .flatMap { try? JSONDecoder().decode(DirectoryNode.self, from: $0) }
-            if existing == node {
-                // An existing node may still be in the provider's upload queue.
-                try await cloudAccess.waitForUpload(destination)
-                return false
-            }
-            throw CloudObjectStoreV3Error.nodeMissing(node.nodeID)
-        }
         let plaintext = try node.v3Payload()
         let stored: Data
         if keyMode.isEncrypted {
@@ -532,6 +519,25 @@ public struct CloudObjectStoreV3: Sendable {
             )
         } else {
             stored = plaintext
+        }
+        if let existingSize = try existingSizeStrict(destination) {
+            // The path is the content address, so the name already states which
+            // node belongs there. Compare the stored size instead of decrypting a
+            // copy: a node this Mac has already released is a dataless iCloud
+            // placeholder, and reading it forces a download. Re-publishing after
+            // any interruption therefore downloaded the entire tree again and
+            // stalled on thousands of tiny files. Sealing adds a fixed-size
+            // nonce, so equal nodes always produce equal stored sizes.
+            //
+            // Content corruption that preserves the size is caught by
+            // `verify(snapshotID:)`, which walks every node and hashes every
+            // chunk it references.
+            guard existingSize == Int64(stored.count) else {
+                throw CloudObjectStoreV3Error.nodeMissing(node.nodeID)
+            }
+            // An existing node may still be in the provider's upload queue.
+            try await cloudAccess.waitForUpload(destination)
+            return false
         }
         try await cloudAccess.ensureDirectory(destination.deletingLastPathComponent())
         try await cloudAccess.writeAtomically(stored, to: destination)
@@ -782,6 +788,26 @@ extension CloudObjectStoreV3: CloudGarbageCollectible {
 
     /// Distinguishes a genuinely missing path from an unreadable one. `stat`
     /// errors other than ENOENT are surfaced, never treated as absence.
+    /// Size of an existing file without reading it. Metadata is available even
+    /// for a dataless iCloud placeholder, so this never triggers a download.
+    private func existingSizeStrict(_ url: URL) throws -> Int64? {
+        do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            return (attributes[.size] as? NSNumber)?.int64Value
+        } catch let error as NSError {
+            if error.domain == NSCocoaErrorDomain,
+               error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError {
+                return nil
+            }
+            if error.domain == NSPOSIXErrorDomain, error.code == Int(ENOENT) {
+                return nil
+            }
+            throw CloudObjectStoreV3Error.notConfirmed(
+                "无法读取 \(url.lastPathComponent)：\(error.localizedDescription)"
+            )
+        }
+    }
+
     private func existsStrict(_ url: URL) throws -> Bool {
         do {
             _ = try FileManager.default.attributesOfItem(atPath: url.path)
