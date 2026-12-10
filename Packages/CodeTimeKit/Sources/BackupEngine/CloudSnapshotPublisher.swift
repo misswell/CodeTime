@@ -35,6 +35,10 @@ public struct CloudSnapshotPublishReport: Sendable, Equatable {
 /// drains them, uploads the retained directory tree, verifies every reference and
 /// only then writes Manifest and Commit.
 public struct CloudSnapshotPublisher: Sendable {
+    /// How many node writes may be awaiting provider confirmation at once.
+    /// Enough to hide iCloud latency without flooding its upload queue.
+    private static let nodeWriteConcurrency = 64
+
     private let queue: UploadQueue
     private let sink: any CloudObjectSink
     private let source: any CloudObjectSource
@@ -167,21 +171,38 @@ public struct CloudSnapshotPublisher: Sendable {
         // pending node would still be unsafe.
         var cursor: ProjectScanStaging.Directory?
         var observedRootNodeID: String?
-        while let directory = try staging.nextDirectory(after: cursor) {
-            if isCancelled() { throw CancellationError() }
-            cursor = directory
-            let node = DirectoryNode(
-                path: directory.path,
-                files: try staging.files(in: directory),
-                directories: try staging.childEntries(in: directory),
-                mode: directory.metadata?.mode,
-                modifiedAt: directory.metadata?.modifiedAt
-            ).withComputedID()
-            try ProjectScanStaging.checkFinalDirectoryBudget(node)
-            _ = try await sink.putNode(node)
-            if directory.path.isEmpty {
-                observedRootNodeID = node.nodeID
+        // A node write is not a local file write: `putNode` waits for the
+        // provider to confirm the upload (two consecutive observations, 0.3s
+        // polls), then re-reads it to check the hash and releases the local copy.
+        // That is ~10s of provider latency per directory, so a project with
+        // thousands of directories took most of a day when written one at a
+        // time. The nodes are content addressed and independent, so a bounded
+        // pool runs several confirmations concurrently.
+        let sink = self.sink
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            var inFlight = 0
+            while let directory = try staging.nextDirectory(after: cursor) {
+                if isCancelled() { throw CancellationError() }
+                cursor = directory
+                let node = DirectoryNode(
+                    path: directory.path,
+                    files: try staging.files(in: directory),
+                    directories: try staging.childEntries(in: directory),
+                    mode: directory.metadata?.mode,
+                    modifiedAt: directory.metadata?.modifiedAt
+                ).withComputedID()
+                try ProjectScanStaging.checkFinalDirectoryBudget(node)
+                if directory.path.isEmpty {
+                    observedRootNodeID = node.nodeID
+                }
+                group.addTask { _ = try await sink.putNode(node) }
+                inFlight += 1
+                if inFlight >= Self.nodeWriteConcurrency {
+                    try await group.next()
+                    inFlight -= 1
+                }
             }
+            try await group.waitForAll()
         }
         guard observedRootNodeID == intent.rootNodeID else {
             throw CloudSnapshotPublisherDeferred(
