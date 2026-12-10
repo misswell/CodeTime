@@ -535,9 +535,24 @@ public struct CloudObjectStoreV3: Sendable {
             guard existingSize == Int64(stored.count) else {
                 throw CloudObjectStoreV3Error.nodeMissing(node.nodeID)
             }
-            // An existing node may still be in the provider's upload queue.
-            try await cloudAccess.waitForUpload(destination)
-            return false
+            do {
+                // An existing node may still be in the provider's upload queue.
+                try await cloudAccess.waitForUpload(destination)
+                return false
+            } catch {
+                // The provider marked this item failed and will not retry it
+                // (`ubiquitousItemUploadingError` stays set, `isUploading` goes
+                // false). Rewriting the same bytes hands cloudd a fresh version
+                // to queue; without this a stuck item blocks the publish forever,
+                // because every later pass skips it as already present.
+                try await cloudAccess.ensureDirectory(destination.deletingLastPathComponent())
+                try await cloudAccess.writeAtomically(stored, to: destination)
+                try await confirmAndRelease(
+                    destination,
+                    expectedHash: CanonicalHashing.sha256Hex(stored)
+                )
+                return true
+            }
         }
         try await cloudAccess.ensureDirectory(destination.deletingLastPathComponent())
         try await cloudAccess.writeAtomically(stored, to: destination)

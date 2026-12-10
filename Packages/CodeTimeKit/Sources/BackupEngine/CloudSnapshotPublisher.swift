@@ -37,7 +37,7 @@ public struct CloudSnapshotPublishReport: Sendable, Equatable {
 public struct CloudSnapshotPublisher: Sendable {
     /// How many node writes may be awaiting provider confirmation at once.
     /// Enough to hide iCloud latency without flooding its upload queue.
-    private static let nodeWriteConcurrency = 64
+    private static let nodeWriteConcurrency = 8
 
     private let queue: UploadQueue
     private let sink: any CloudObjectSink
