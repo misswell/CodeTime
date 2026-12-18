@@ -322,6 +322,40 @@ public struct CloudRestoreEngine: Sendable {
         destination: URL,
         isCancelled: @Sendable () -> Bool = { false }
     ) async throws -> CloudRestoreReport {
+        try await restoreSelection(projectID: projectID, snapshotID: snapshotID, selection: .explicit(target),
+                                   destination: destination, isCancelled: isCancelled)
+    }
+
+    enum Selection {
+        case explicit(RestoreTarget)
+        case item(String)
+    }
+
+    func restoreSelection(
+        projectID: UUID, snapshotID: String, selection: Selection, destination: URL,
+        isCancelled: @Sendable () -> Bool = { false }
+    ) async throws -> CloudRestoreReport {
+        let report: CloudRestoreReport
+        do {
+            report = try await restoreTree(
+                projectID: projectID, snapshotID: snapshotID, selection: selection,
+                destination: destination, isCancelled: isCancelled
+            )
+        } catch {
+            await options.cache?.finishRestore()
+            throw error
+        }
+        await options.cache?.finishRestore()
+        return report
+    }
+
+    private func restoreTree(
+        projectID: UUID,
+        snapshotID: String,
+        selection: Selection,
+        destination: URL,
+        isCancelled: @Sendable () -> Bool = { false }
+    ) async throws -> CloudRestoreReport {
         // A normal restore must name the source boundary. Without it the engine
         // cannot prove the destination is independent, so it fails closed. Only
         // an explicit disaster-recovery export (no local source) may omit it.
@@ -349,6 +383,34 @@ public struct CloudRestoreEngine: Sendable {
             throw CloudRestoreError.destinationExists(destination.path)
         }
 
+        // Resolve a browser selection once using the authenticated tree. Reuse the
+        // parent for file lookup and retain the exact target in the resume key.
+        let target: RestoreTarget
+        let startNode: DirectoryNode
+        var singleFile: FileNode?
+        switch selection {
+        case .explicit(.project):
+            target = .project
+            startNode = try await source.readNode(manifest.rootNodeID)
+        case .explicit(.directory(let path)):
+            target = .directory(path: path)
+            startNode = try await node(at: path, rootNodeID: manifest.rootNodeID)
+        case .explicit(.file(let path)), .item(let path):
+            let parent = try await node(at: MerkleTreeBuilder.parentPath(of: path), rootNodeID: manifest.rootNodeID)
+            let name = MerkleTreeBuilder.lastComponent(of: path)
+            if let file = parent.files.first(where: { $0.path == path }) {
+                target = .file(path: path)
+                singleFile = file
+                startNode = parent
+            } else if case .item = selection, let entry = parent.directories.first(where: { $0.name == name }) {
+                target = .directory(path: path)
+                startNode = try await source.readNode(entry.nodeID)
+                guard startNode.path == path else { throw CloudRestoreError.invalidPath(path) }
+            } else {
+                throw CloudRestoreError.pathNotFound(path)
+            }
+        }
+
         let packCache = ValidatedPackCache(limit: 2)
         // Staging identity includes the full snapshot ID, the restore target and
         // the destination hash. Reusing staging from a different target would
@@ -374,26 +436,6 @@ public struct CloudRestoreEngine: Sendable {
         defer { journal.close() }
 
         // Resolve target → the directory node to walk and an optional single file.
-        let startNode: DirectoryNode
-        var singleFile: FileNode?
-        switch target {
-        case .project:
-            startNode = try await source.readNode(manifest.rootNodeID)
-        case .directory(let path):
-            startNode = try await node(at: path, rootNodeID: manifest.rootNodeID)
-        case .file(let path):
-            let parentPath = MerkleTreeBuilder.parentPath(of: path)
-            let parent = parentPath.isEmpty
-                ? try await source.readNode(manifest.rootNodeID)
-                : try await node(at: parentPath, rootNodeID: manifest.rootNodeID)
-            let name = MerkleTreeBuilder.lastComponent(of: path)
-            guard let node = parent.files.first(where: { $0.path == path || $0.path.hasSuffix("/" + name) }) else {
-                throw CloudRestoreError.pathNotFound(path)
-            }
-            singleFile = node
-            startNode = parent
-        }
-
         if let singleFile {
             // A single-file restore lands as `<destination>/<name>` rather than
             // reproducing the whole relative path the user did not ask for.
@@ -682,33 +724,7 @@ public struct CloudRestoreEngine: Sendable {
     ) async throws -> [FileEntry] {
         let manifest = try await loadManifest(projectID: projectID, snapshotID: snapshotID)
         let node = try await directoryNode(at: path, rootNodeID: manifest.rootNodeID)
-        var entries: [FileEntry] = []
-        for directory in node.directories {
-            let childPath = node.path.isEmpty
-                ? directory.name
-                : node.path + "/" + directory.name
-            entries.append(FileEntry(
-                path: childPath,
-                name: directory.name,
-                isDirectory: true,
-                size: directory.totalBytes
-            ))
-        }
-        for file in node.files {
-            entries.append(FileEntry(
-                path: file.path,
-                name: MerkleTreeBuilder.lastComponent(of: file.path),
-                isDirectory: file.kind == .directory,
-                isSymlink: file.kind == .symlink,
-                size: file.size,
-                modifiedAt: file.modifiedAt,
-                objectID: file.contentHash
-            ))
-        }
-        return entries.sorted {
-            if $0.isDirectory != $1.isDirectory { return $0.isDirectory && !$1.isDirectory }
-            return $0.path < $1.path
-        }
+        return TimelineDirectory(node).entries
     }
 
     /// Reads exactly one file, downloading only the chunks it references.
@@ -723,11 +739,33 @@ public struct CloudRestoreEngine: Sendable {
         guard let file = try await fileNode(path: path, rootNodeID: manifest.rootNodeID) else {
             throw CloudRestoreError.pathNotFound(path)
         }
+        return try await readFileData(
+            projectID: projectID,
+            snapshotID: snapshotID,
+            file: file,
+            maxBytes: maxBytes,
+            isCancelled: isCancelled
+        )
+    }
+
+    /// Reads one already-authenticated file node. Used by the local timeline
+    /// cache so preview does not re-read the commit, manifest and every
+    /// directory node on the preview path.
+    public func readFileData(
+        projectID: UUID,
+        snapshotID: String,
+        file: FileNode,
+        maxBytes: Int,
+        isCancelled: @Sendable () -> Bool = { false }
+    ) async throws -> Data {
+        guard !file.nodeID.isEmpty, file.computedNodeID == file.nodeID else {
+            throw CloudRestoreError.invalidPath(file.path)
+        }
         guard file.kind == .file else {
-            throw CloudRestoreError.pathNotFound(path)
+            throw CloudRestoreError.pathNotFound(file.path)
         }
         if file.size > Int64(maxBytes) {
-            throw CloudRestoreError.fileTooLarge(path: path, size: file.size, limit: maxBytes)
+            throw CloudRestoreError.fileTooLarge(path: file.path, size: file.size, limit: maxBytes)
         }
 
         let packCache = ValidatedPackCache(limit: 2)
@@ -738,12 +776,12 @@ public struct CloudRestoreEngine: Sendable {
             let decoded = try await decodedChunk(chunk, packCache: packCache)
             data.append(decoded)
             if data.count > maxBytes {
-                throw CloudRestoreError.fileTooLarge(path: path, size: file.size, limit: maxBytes)
+                throw CloudRestoreError.fileTooLarge(path: file.path, size: file.size, limit: maxBytes)
             }
         }
         if let expected = file.contentHash {
             guard CanonicalHashing.sha256Hex(data) == expected else {
-                throw CloudRestoreError.fileHashMismatch(path: path)
+                throw CloudRestoreError.fileHashMismatch(path: file.path)
             }
         }
         return data
@@ -784,9 +822,12 @@ public struct CloudRestoreEngine: Sendable {
     /// Cache → pack → standalone; AEAD, object identity and plaintext size are
     /// always checked, and only a verified plaintext is written to the cache.
     func readVerifiedChunk(_ chunk: ChunkRef, packCache: ValidatedPackCache) async throws -> VerifiedChunk {
+        try Task.checkCancellation()
+        let encoder = ObjectEncoder(keyRing: keyRing)
         if options.readPolicy == .cachePreferred,
            let cache = options.cache,
-           let cached = try await cache.cachedChunk(objectID: chunk.objectID) {
+           let cached = try? await cache.cachedChunk(objectID: chunk.objectID),
+           encoder.matchesPlaintext(cached, objectID: chunk.objectID, size: Int64(chunk.plaintextSize)) {
             return VerifiedChunk(data: cached, fromCache: true, packsDownloaded: 0)
         }
         var packsDownloaded = 0
@@ -806,13 +847,15 @@ public struct CloudRestoreEngine: Sendable {
         } else {
             payload = try await source.readObject(chunk.objectID)
         }
-        let data = try ObjectEncoder(keyRing: keyRing).decode(
+        let data = try encoder.decode(
             payload,
             objectID: chunk.objectID,
             expectingSize: Int(chunk.plaintextSize)
         )
         if options.readPolicy != .verifyRemote, let cache = options.cache {
-            try await cache.storeChunk(objectID: chunk.objectID, data: data)
+            // A rebuildable cache (including ENOSPC or a failed eviction)
+            // must not prevent restoring already verified cloud bytes.
+            try? await cache.storeChunk(objectID: chunk.objectID, data: data)
         }
         return VerifiedChunk(data: data, fromCache: false, packsDownloaded: packsDownloaded)
     }

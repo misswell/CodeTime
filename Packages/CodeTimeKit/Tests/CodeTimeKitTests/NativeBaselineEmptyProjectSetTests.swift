@@ -35,21 +35,27 @@ final class NativeBaselineEmptyProjectSetTests: XCTestCase {
     private func coordinator(
         active: [Project],
         all: [Project],
+        store: NoopCloudStore = NoopCloudStore(),
+        indexed: @escaping @Sendable () async throws -> [String] = { [] },
+        actual: @escaping @Sendable () async throws -> Set<String> = { [] },
+        rebuilt: @escaping @Sendable (UUID) async throws -> Set<String> = { _ in [] },
+        projects: (@Sendable () async throws -> [Project])? = nil,
         made: @escaping @Sendable (Project) async throws -> String? = { _ in "snapshot" }
     ) -> LegacyKopiaCoordinator {
         LegacyKopiaCoordinator(
             engine: unusedEngine(),
-            store: NoopCloudStore(),
+            store: store,
             repositoryID: UUID(),
             deviceID: UUID(),
-            repositoriesRoot: URL(fileURLWithPath: "/nonexistent/repositories"),
             legacyRoot: URL(fileURLWithPath: "/nonexistent/legacy"),
-            snapshotIDs: { [] },
+            snapshotIDs: indexed,
             activeProjects: { active },
-            allProjects: { all },
+            allProjects: projects ?? { all },
             makeNativeBaseline: made,
             verifyNativeSnapshot: { _ in true },
-            makeEngineAtRoot: { _ in self.unusedEngine() }
+            makeEngineAtRoot: { _ in self.unusedEngine() },
+            repositorySnapshotIDs: actual,
+            cloudSnapshotIDs: rebuilt
         )
     }
 
@@ -89,6 +95,72 @@ final class NativeBaselineEmptyProjectSetTests: XCTestCase {
         }
     }
 
+    func testMigrationSnapshotIndexReadFailurePropagates() async throws {
+        let subject = coordinator(active: [], all: [], indexed: { throw CocoaError(.fileReadCorruptFile) })
+        do {
+            _ = try await subject.verifyLegacyCloud()
+            XCTFail("快照索引读取错误必须阻断迁移")
+        } catch let error as CocoaError {
+            XCTAssertEqual(error.code, .fileReadCorruptFile)
+        }
+    }
+
+    func testMigrationProjectIndexReadFailurePropagates() async throws {
+        let subject = coordinator(
+            active: [], all: [], projects: { throw CocoaError(.fileReadCorruptFile) }
+        )
+        do {
+            _ = try await subject.createNativeBaseline()
+            XCTFail("项目索引读取错误必须阻断迁移")
+        } catch let error as CocoaError {
+            XCTAssertEqual(error.code, .fileReadCorruptFile)
+        }
+    }
+
+    func testCloudCoverageChecksUnindexedKopiaSnapshotsAndRebuiltContents() async throws {
+        for (declared, restored, expected) in [
+            ([], [], false),
+            (["indexed"], ["indexed"], false),
+            (["indexed", "unindexed"], ["indexed"], false),
+            (["indexed", "unindexed"], ["indexed", "unindexed"], true),
+        ] {
+            let generation = CloudGeneration(
+                repositoryID: UUID(), deviceID: UUID(), state: .published, snapshotIDs: declared
+            )
+            let subject = coordinator(
+                active: [], all: [],
+                store: NoopCloudStore(generations: [generation]),
+                indexed: { ["indexed"] },
+                actual: { ["indexed", "unindexed"] },
+                rebuilt: { _ in Set(restored) }
+            )
+            let verified = try await subject.verifyLegacyCloud()
+            XCTAssertEqual(verified, expected, "声明 \(declared)，实际 \(restored)")
+        }
+    }
+
+    func testCleanupRechecksPreviouslyVerifiedGeneration() async throws {
+        let coverage = CloudCoverageFixture()
+        let generation = CloudGeneration(
+            repositoryID: UUID(), deviceID: UUID(), state: .published, snapshotIDs: ["old"]
+        )
+        let subject = coordinator(
+            active: [], all: [], store: NoopCloudStore(generations: [generation]),
+            actual: { ["old"] }, rebuilt: { _ in await coverage.snapshotIDs }
+        )
+        let initiallyVerified = try await subject.verifyLegacyCloud()
+        XCTAssertTrue(initiallyVerified)
+        await coverage.loseCloudObject()
+        do {
+            try await subject.cleanupLegacyLocal()
+            XCTFail("旧云端副本变化后必须阻止清理")
+        } catch let error as CodeTimeError {
+            guard case .restoreVerificationFailed = error else {
+                return XCTFail("应在检查文件系统之前识别云端校验失败，实际：\(error)")
+            }
+        }
+    }
+
     /// Verification must not pass just because the work list was empty.
     func testVerificationFailsWhenProjectsExistButNoneEnabled() async throws {
         let disabled = project(enabled: false)
@@ -98,10 +170,19 @@ final class NativeBaselineEmptyProjectSetTests: XCTestCase {
     }
 }
 
+private actor CloudCoverageFixture {
+    private(set) var snapshotIDs: Set<String> = ["old"]
+
+    func loseCloudObject() {
+        snapshotIDs = []
+    }
+}
+
 /// Minimal `CloudStore` — the baseline path never publishes.
 private struct NoopCloudStore: CloudStore {
     func publish(repositoryId: UUID, generation: CloudGeneration) async throws {}
-    func listGenerations(repositoryId: UUID) async throws -> [CloudGeneration] { [] }
+    var generations: [CloudGeneration] = []
+    func listGenerations(repositoryId: UUID) async throws -> [CloudGeneration] { generations }
     func restoreRepository(generationId: UUID, destination: URL) async throws {}
     func verifyGeneration(_ generationId: UUID) async throws -> VerificationResult {
         VerificationResult(

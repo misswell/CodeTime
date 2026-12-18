@@ -199,7 +199,8 @@ public struct MigrationRecordV3: Codable, Hashable, Sendable {
     }
 }
 
-public enum SnapshotFormatError: Error, Sendable, Equatable {    /// A local v3 publication row exists but the cloud has no commit marker.
+public enum SnapshotFormatError: Error, LocalizedError, Sendable, Equatable {
+    /// A local v3 publication row exists but the cloud has no commit marker.
     /// This must never be downgraded to a legacy snapshot.
     case commitMissing(snapshotID: String)
     case unsupportedFormat(snapshotID: String, version: Int)
@@ -216,4 +217,27 @@ public enum SnapshotFormatError: Error, Sendable, Equatable {    /// A local v3 
         case .snapshotNotFound: return "commit_missing"
         }
     }
+
+    public var errorDescription: String? {
+        switch self {
+        case .commitMissing:
+            return "这个版本尚未完成云端确认，正在后台同步，完成后即可浏览。"
+        case .unsupportedFormat(_, let version):
+            return "不支持这个快照的格式版本 \(version)。"
+        case .manifestInvalid(_, let reason):
+            return "快照清单校验失败：\(reason)"
+        case .remoteNamespaceInaccessible(_, let reason):
+            return "iCloud 暂时无法读取：\(reason)"
+        case .snapshotNotFound:
+            return "找不到这个快照。"
+        }
+    }
+}
+
+/// A provider read failed before the bytes could be verified. Never substitute
+/// a local object or record a successful/failed integrity verdict for this.
+public struct CloudReadUnavailable: LocalizedError, Sendable {
+    public let detail: String
+    public init(_ detail: String) { self.detail = detail }
+    public var errorDescription: String? { "iCloud 暂时无法读取，请稍后重试（" + detail + "）" }
 }

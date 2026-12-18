@@ -35,11 +35,24 @@ public struct StoredObjectLocation: Sendable, Equatable {
     }
 }
 
-public enum CloudObjectLifecycleError: Error, Sendable, Equatable {
+public enum CloudObjectLifecycleError: LocalizedError, Sendable, Equatable {
     case uploadNotConfirmed(objectID: String, detail: String)
     case corruptExistingObject(objectID: String, detail: String)
     case stateUnavailable(objectID: String, detail: String)
     case writerFailed(objectID: String, detail: String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .uploadNotConfirmed(let id, let detail):
+            return "iCloud 尚未确认对象 \(id) 已上传：\(detail)"
+        case .corruptExistingObject(let id, let detail):
+            return "iCloud 对象 \(id) 完整性校验失败：\(detail)"
+        case .stateUnavailable(let id, let detail):
+            return "无法确认 iCloud 对象 \(id) 的状态：\(detail)"
+        case .writerFailed(let id, let detail):
+            return "iCloud 对象 \(id) 写入失败：\(detail)"
+        }
+    }
 }
 
 /// Extension of the write seam with an explicit object lifecycle. Default

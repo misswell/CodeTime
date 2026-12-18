@@ -106,7 +106,7 @@ public enum ProjectStatus: String, Codable, Sendable, CaseIterable {
         switch self {
         case .idle: return "等待备份"
         case .backingUp: return "正在备份"
-        case .publishing: return "正在上传"
+        case .publishing: return "正在同步"
         case .verifying: return "正在校验"
         case .synced: return "云端已同步"
         case .localOnly: return "仅本地备份"
@@ -279,7 +279,7 @@ public struct ProjectSyncDisplay: Sendable, Equatable {
             case .pending, .uploading:
                 return .init(kind: .awaitingRetry, title: "云端同步等待重试", isCloudConfirmed: false)
             default:
-                return .init(kind: .localOnly, title: "本地备份完成，部分文件读取失败", isCloudConfirmed: false)
+                return .init(kind: .localOnly, title: "备份需要关注", isCloudConfirmed: false)
             }
         case .verifying:
             return .init(kind: .verifying, title: "正在校验云端备份", isCloudConfirmed: true)

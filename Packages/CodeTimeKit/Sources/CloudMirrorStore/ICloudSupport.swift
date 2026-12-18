@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import SharedModels
 import CodeTimeSecurity
 
@@ -13,6 +14,23 @@ enum UbiquitousUploadObservation: @unchecked Sendable {
     case missing
     case notICloudItem
     case ubiquitous(isUploaded: Bool, uploadingError: NSError?)
+}
+
+private enum CloudMetadataIO {
+    static func run<Value: Sendable>(
+        timeout: TimeInterval = CloudProviderIO.defaultMetadataTimeout,
+        _ work: @escaping @Sendable () throws -> Value
+    ) async throws -> Value {
+        do {
+            return try await CloudProviderIO.run(
+                lane: .providerMetadata,
+                timeout: timeout,
+                work
+            )
+        } catch let error as CloudProviderIOError {
+            throw CloudReadUnavailable(error.localizedDescription)
+        }
+    }
 }
 
 /// Strict iCloud upload tracker.
@@ -56,9 +74,24 @@ public struct UbiquitousUploadTracker: CloudUploadTracking {
         let deadline = Date().addingTimeInterval(timeout)
         var firstUploadedAt: Date?
         var lastUploadingError: NSError?
+        var lastProbeError: CloudReadUnavailable?
         while Date() < deadline {
             try Task.checkCancellation()
-            switch try observing() {
+            let observation: UbiquitousUploadObservation
+            do {
+                let remaining = max(0.05, deadline.timeIntervalSinceNow)
+                observation = try await CloudMetadataIO.run(
+                    timeout: min(CloudProviderIO.defaultMetadataTimeout, remaining)
+                ) {
+                    try observing()
+                }
+            } catch let error as CloudReadUnavailable {
+                lastProbeError = error
+                if Date() >= deadline { break }
+                try await Task.sleep(nanoseconds: 300_000_000)
+                continue
+            }
+            switch observation {
             case .missing:
                 throw CloudStoreError.metadataUnavailable("\(url.lastPathComponent)：文件不存在，无法确认上传")
             case .notICloudItem:
@@ -112,6 +145,9 @@ public struct UbiquitousUploadTracker: CloudUploadTracking {
             throw CloudStoreError.uploadIncomplete(
                 "\(url.lastPathComponent)：\(providerErrorDetail(lastUploadingError))"
             )
+        }
+        if let lastProbeError {
+            throw CloudStoreError.metadataUnavailable(lastProbeError.localizedDescription)
         }
         throw CloudStoreError.uploadNotConfirmed(url.lastPathComponent)
     }
@@ -319,7 +355,11 @@ public enum UbiquitousFiles {
     }
 
     public static func ensureDownloaded(_ url: URL, timeout: TimeInterval = 300) async throws {
-        let initial = try downloadObservation(of: url)
+        let initial = try await CloudMetadataIO.run(
+            timeout: min(CloudProviderIO.defaultMetadataTimeout, max(0.05, timeout))
+        ) {
+            try downloadObservation(of: url)
+        }
         try await waitForConfirmedDownload(
             url,
             timeout: timeout,
@@ -347,26 +387,51 @@ public enum UbiquitousFiles {
     /// for a download confirmation on such a file stalls until the timeout. Local
     /// reads (hashing an object we just wrote) must not wait on upload state.
     public static func ensureDownloadedIfNeeded(_ url: URL, timeout: TimeInterval = 300) async throws {
-        let initial = try downloadObservation(of: url)
-        guard initial.isUbiquitousItem == true else {
-            guard FileManager.default.fileExists(atPath: url.path) else {
-                throw CloudStoreError.metadataUnavailable("\(url.lastPathComponent)：文件不存在")
-            }
-            return
-        }
-        if initial.status == .current || initial.status == .downloaded {
-            return
-        }
+        let probeTimeout = min(CloudProviderIO.defaultMetadataTimeout, max(0.05, timeout))
         // A dataless placeholder has no local bytes; only then is a download the
-        // right thing to wait for.
-        let localBytes = (try? url.resourceValues(forKeys: [.fileAllocatedSizeKey, .fileSizeKey]))
-        let hasLocalBytes = (localBytes?.fileAllocatedSize ?? 0) > 0
-            || (localBytes?.fileSize ?? 0) > 0
-        if hasLocalBytes { return }
+        // right thing to wait for. `fileSize` is the logical size and is non-zero
+        // even for a placeholder; checking it here skipped the download and sent
+        // a dataless file straight into NSFileCoordinator, which then blocked.
+        // Check the local inode BEFORE querying provider metadata. Materialised
+        // files are already readable and must not queue behind background iCloud
+        // metadata checks.
+        let localState: (exists: Bool, hasLocalBytes: Bool)
+        do {
+            localState = try await CloudProviderIO.run(
+                lane: .localFilesystem,
+                timeout: probeTimeout
+            ) {
+                var info = stat()
+                guard lstat(url.path, &info) == 0 else {
+                    if errno == ENOENT { return (false, false) }
+                    throw CloudStoreError.metadataUnavailable(
+                        "\(url.lastPathComponent)：无法读取本地文件状态"
+                    )
+                }
+                let isDataless = info.st_flags & UInt32(SF_DATALESS) != 0
+                return (true, !isDataless && (info.st_blocks > 0 || info.st_size == 0))
+            }
+        } catch let error as CloudProviderIOError {
+            throw CloudReadUnavailable(error.localizedDescription)
+        }
+        if localState.hasLocalBytes { return }
+        guard localState.exists else {
+            throw CloudStoreError.metadataUnavailable("\(url.lastPathComponent)：文件不存在")
+        }
+        let initial = try await CloudMetadataIO.run(timeout: probeTimeout) {
+            try downloadObservation(of: url)
+        }
+        guard initial.isUbiquitousItem == true else {
+            // It exists locally but was not tagged as an iCloud item. There is
+            // no download to wait for.
+            return
+        }
+        var waitingInitial = initial
+        waitingInitial.status = .notDownloaded
         try await waitForConfirmedDownload(
             url,
             timeout: timeout,
-            initial: initial,
+            initial: waitingInitial,
             refreshURL: { URL(fileURLWithPath: $0.path) },
             observe: downloadObservation,
             startDownload: {
@@ -402,11 +467,26 @@ public enum UbiquitousFiles {
         if let error = initial.error {
             throw CloudStoreError.notDownloaded("\(url.lastPathComponent)：\(error.localizedDescription)")
         }
-        try startDownload(url)
+        let probeTimeout = min(CloudProviderIO.defaultMetadataTimeout, max(0.05, timeout))
+        try await CloudMetadataIO.run(timeout: probeTimeout) {
+            try startDownload(url)
+        }
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             try Task.checkCancellation()
-            let current = try observe(refreshURL(url))
+            let remaining = max(0.05, deadline.timeIntervalSinceNow)
+            let current: UbiquitousDownloadObservation
+            do {
+                current = try await CloudMetadataIO.run(
+                    timeout: min(CloudProviderIO.defaultMetadataTimeout, remaining)
+                ) {
+                    try observe(refreshURL(url))
+                }
+            } catch let error as CloudReadUnavailable {
+                if Date() >= deadline { throw error }
+                try await pause()
+                continue
+            }
             if let error = current.error {
                 throw CloudStoreError.notDownloaded("\(url.lastPathComponent)：\(error.localizedDescription)")
             }
@@ -515,21 +595,25 @@ public struct ICloudCoordinatedFileAccess: CloudFileAccess {
     public init(diagnostics: ICloudUploadDiagnostics? = nil) { self.diagnostics = diagnostics }
 
     public func read(_ url: URL) async throws -> Data {
-        // On a new Mac, format.json and recovery-info.json may still be dataless
-        // iCloud placeholders. Reading without downloading can fail or return an
-        // empty file; make the download explicit.
-        try await download(url, timeout: 300)
-        return try coordinateReading(url) { actual in
+        try await withDownloadedRead(url) { actual in
             try autoreleasepool { try Data(contentsOf: actual) }
         }
+    }
+
+    func withDownloadedRead<T: Sendable>(
+        _ url: URL,
+        _ read: @escaping @Sendable (URL) throws -> T
+    ) async throws -> T {
+        try await UbiquitousFiles.ensureDownloadedIfNeeded(url, timeout: 300)
+        return try await coordinateReading(url, read)
     }
 
     public func writeAtomically(_ data: Data, to url: URL) async throws {
         diagnostics?.file("file-before-write", url: url)
         let started = DispatchTime.now().uptimeNanoseconds
         defer { diagnostics?.file("file-after-write", url: url) }
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try coordinateWriting(url) { actual in
+        try await ensureDirectory(url.deletingLastPathComponent())
+        try await coordinateWriting(url) { actual in
             try autoreleasepool { try data.write(to: actual, options: .atomic) }
         }
         diagnostics?.record("atomic-write-complete", fields: [
@@ -538,49 +622,63 @@ public struct ICloudCoordinatedFileAccess: CloudFileAccess {
     }
 
     public func move(_ source: URL, to destination: URL) async throws {
-        try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-        var coordinatorError: NSError?
-        var innerError: Error?
-        NSFileCoordinator(filePresenter: nil).coordinate(
-            writingItemAt: source,
-            options: .forMoving,
-            writingItemAt: destination,
-            options: .forReplacing,
-            error: &coordinatorError
-        ) { actualSource, actualDestination in
-            do { try FileManager.default.moveItem(at: actualSource, to: actualDestination) }
-            catch { innerError = error }
+        try await ensureDirectory(destination.deletingLastPathComponent())
+        try await CloudProviderIO.run(
+            lane: .fileCoordination,
+            timeout: CloudProviderIO.defaultFileTimeout
+        ) {
+            var coordinatorError: NSError?
+            var innerError: Error?
+            NSFileCoordinator(filePresenter: nil).coordinate(
+                writingItemAt: source,
+                options: .forMoving,
+                writingItemAt: destination,
+                options: .forReplacing,
+                error: &coordinatorError
+            ) { actualSource, actualDestination in
+                do { try FileManager.default.moveItem(at: actualSource, to: actualDestination) }
+                catch { innerError = error }
+            }
+            if let coordinatorError {
+                throw CloudStoreError.coordinationFailed(coordinatorError.localizedDescription)
+            }
+            if let innerError { throw innerError }
         }
-        if let coordinatorError { throw CloudStoreError.coordinationFailed(coordinatorError.localizedDescription) }
-        if let innerError { throw innerError }
     }
 
     public func copy(_ source: URL, to destination: URL) async throws {
-        try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-        var coordinatorError: NSError?
-        var innerError: Error?
-        NSFileCoordinator(filePresenter: nil).coordinate(
-            readingItemAt: source,
-            options: [],
-            writingItemAt: destination,
-            options: .forReplacing,
-            error: &coordinatorError
-        ) { actualSource, actualDestination in
-            do { try FileManager.default.copyItem(at: actualSource, to: actualDestination) }
-            catch { innerError = error }
+        try await ensureDirectory(destination.deletingLastPathComponent())
+        try await CloudProviderIO.run(
+            lane: .fileCoordination,
+            timeout: CloudProviderIO.defaultFileTimeout
+        ) {
+            var coordinatorError: NSError?
+            var innerError: Error?
+            NSFileCoordinator(filePresenter: nil).coordinate(
+                readingItemAt: source,
+                options: [],
+                writingItemAt: destination,
+                options: .forReplacing,
+                error: &coordinatorError
+            ) { actualSource, actualDestination in
+                do { try FileManager.default.copyItem(at: actualSource, to: actualDestination) }
+                catch { innerError = error }
+            }
+            if let coordinatorError {
+                throw CloudStoreError.coordinationFailed(coordinatorError.localizedDescription)
+            }
+            if let innerError { throw innerError }
         }
-        if let coordinatorError { throw CloudStoreError.coordinationFailed(coordinatorError.localizedDescription) }
-        if let innerError { throw innerError }
     }
 
     public func remove(_ url: URL) async throws {
-        try coordinateWriting(url) { actual in
+        try await coordinateWriting(url) { actual in
             try FileManager.default.removeItem(at: actual)
         }
     }
 
     public func list(_ url: URL, keys: [URLResourceKey]) async throws -> [URL] {
-        try coordinateReading(url) { actual in
+        try await coordinateReading(url) { actual in
             try FileManager.default.contentsOfDirectory(
                 at: actual,
                 includingPropertiesForKeys: keys,
@@ -590,7 +688,12 @@ public struct ICloudCoordinatedFileAccess: CloudFileAccess {
     }
 
     public func ensureDirectory(_ url: URL) async throws {
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        try await CloudProviderIO.run(
+            lane: .fileCoordination,
+            timeout: CloudProviderIO.defaultFileTimeout
+        ) {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        }
     }
 
     public func download(_ url: URL, timeout: TimeInterval) async throws {
@@ -604,48 +707,125 @@ public struct ICloudCoordinatedFileAccess: CloudFileAccess {
         // it waits up to the timeout while the item is merely *uploading*.
         // `hash` is a local read: it must not block on iCloud's upload state.
         try await UbiquitousFiles.ensureDownloadedIfNeeded(url, timeout: 300)
-        return try coordinateReading(url) { actual in
+        return try await coordinateReading(url) { actual in
             try Hashing.sha256Hex(fileURL: actual)
         }
     }
 
-    private func coordinateReading<T>(_ url: URL, _ body: (URL) throws -> T) throws -> T {
-        var coordinatorError: NSError?
-        var innerError: Error?
-        var result: T?
-        NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: url, options: [], error: &coordinatorError) { actual in
-            do { result = try body(actual) }
-            catch { innerError = error }
-        }
-        if let coordinatorError {
-            if coordinatorError.domain == NSCocoaErrorDomain,
-               coordinatorError.code == NSFileNoSuchFileError || coordinatorError.code == NSFileReadNoSuchFileError {
-                throw coordinatorError
+    /// Only replay failed read coordination, never a write or an accessor
+    /// that has already run. Preserve the provider code before localization.
+    static func retryReadCoordination<T>(
+        pause: (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        attempt: () async throws -> T
+    ) async throws -> T {
+        let delays: [Duration] = [.milliseconds(400), .seconds(2)]
+        var retries = 0
+        while true {
+            try Task.checkCancellation()
+            do { return try await attempt() }
+            catch let failure as CoordinationFailure {
+                let original = failure.error
+                if original.domain == NSCocoaErrorDomain,
+                   [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(original.code) {
+                    throw original
+                }
+                var current: NSError? = original
+                var reason: String?
+                for _ in 0..<5 {
+                    guard let error = current else { break }
+                    if (error.domain == "NSFileProviderErrorDomain" && error.code == -5009) ||
+                        (error.domain == NSURLErrorDomain && [NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost,
+                            NSURLErrorCannotConnectToHost, NSURLErrorNotConnectedToInternet].contains(error.code)) {
+                        reason = error.domain + "/" + String(error.code)
+                        break
+                    }
+                    current = error.userInfo[NSUnderlyingErrorKey] as? NSError
+                }
+                guard let reason else { throw CloudStoreError.coordinationFailed(original.localizedDescription) }
+                guard retries < delays.count else { throw CloudReadUnavailable(reason) }
+                try await pause(delays[retries])
+                retries += 1
             }
-            throw CloudStoreError.coordinationFailed(coordinatorError.localizedDescription)
         }
-        if let innerError { throw innerError }
-        guard let result else { throw CloudStoreError.coordinationFailed("协调读取未返回结果：\(url.lastPathComponent)") }
-        return result
     }
 
-    private func coordinateWriting<T>(_ url: URL, _ body: (URL) throws -> T) throws -> T {
-        var coordinatorError: NSError?
-        var innerError: Error?
-        var result: T?
-        NSFileCoordinator(filePresenter: nil).coordinate(writingItemAt: url, options: [], error: &coordinatorError) { actual in
-            do { result = try body(actual) }
-            catch { innerError = error }
+    struct CoordinationFailure: Error { let error: NSError }
+
+    private func coordinateReading<T: Sendable>(
+        _ url: URL,
+        _ body: @escaping @Sendable (URL) throws -> T
+    ) async throws -> T {
+        try await Self.retryReadCoordination {
+            do {
+                return try await CloudProviderIO.run(
+                    lane: .fileCoordination,
+                    timeout: CloudProviderIO.defaultFileTimeout
+                ) {
+                    var coordinatorError: NSError?
+                    var innerError: Error?
+                    var result: T?
+                    var entered = false
+                    NSFileCoordinator(filePresenter: nil).coordinate(
+                        readingItemAt: url, options: [], error: &coordinatorError
+                    ) { actual in
+                        entered = true
+                        do { result = try body(actual) }
+                        catch { innerError = error }
+                    }
+                    if let coordinatorError {
+                        if !entered { throw CoordinationFailure(error: coordinatorError) }
+                        throw CloudStoreError.coordinationFailed(
+                            coordinatorError.localizedDescription
+                        )
+                    }
+                    if let innerError { throw innerError }
+                    guard let result else {
+                        throw CloudStoreError.coordinationFailed(
+                            "协调读取未返回结果：" + url.lastPathComponent
+                        )
+                    }
+                    return result
+                }
+            } catch let error as CloudProviderIOError {
+                throw CloudReadUnavailable(error.localizedDescription)
+            }
         }
-        diagnostics?.record("file-coordination", fields: [
-            "accessorCalled": result != nil || innerError != nil, "coordinateSucceeded": coordinatorError == nil,
-        ], error: coordinatorError)
-        if let coordinatorError { throw CloudStoreError.coordinationFailed(coordinatorError.localizedDescription) }
-        if let innerError {
-            diagnostics?.record("coordinated-write-error", error: innerError)
-            throw innerError
+    }
+
+    private func coordinateWriting<T: Sendable>(
+        _ url: URL,
+        _ body: @escaping @Sendable (URL) throws -> T
+    ) async throws -> T {
+        try await CloudProviderIO.run(
+            lane: .fileCoordination,
+            timeout: CloudProviderIO.defaultFileTimeout
+        ) {
+            var coordinatorError: NSError?
+            var innerError: Error?
+            var result: T?
+            NSFileCoordinator(filePresenter: nil).coordinate(
+                writingItemAt: url, options: [], error: &coordinatorError
+            ) { actual in
+                do { result = try body(actual) }
+                catch { innerError = error }
+            }
+            diagnostics?.record("file-coordination", fields: [
+                "accessorCalled": result != nil || innerError != nil,
+                "coordinateSucceeded": coordinatorError == nil,
+            ], error: coordinatorError)
+            if let coordinatorError {
+                throw CloudStoreError.coordinationFailed(coordinatorError.localizedDescription)
+            }
+            if let innerError {
+                diagnostics?.record("coordinated-write-error", error: innerError)
+                throw innerError
+            }
+            guard let result else {
+                throw CloudStoreError.coordinationFailed(
+                    "协调写入未返回结果：\(url.lastPathComponent)"
+                )
+            }
+            return result
         }
-        guard let result else { throw CloudStoreError.coordinationFailed("协调写入未返回结果：\(url.lastPathComponent)") }
-        return result
     }
 }

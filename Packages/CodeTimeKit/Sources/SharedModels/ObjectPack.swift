@@ -1,5 +1,4 @@
 import Foundation
-import SharedModels
 
 /// Immutable pack format for Cloud Format v3 (CT-157).
 ///
@@ -36,6 +35,34 @@ public enum ObjectPackFormat {
             self.length = length
         }
     }
+}
+
+/// A rebuildable hint that locates an immutable directory node inside a pack.
+public struct CloudNodePackLocation: Codable, Sendable, Equatable {
+    public var packID: String
+    public var offset: Int64
+    public var length: Int
+
+    public init(packID: String, offset: Int64, length: Int) {
+        self.packID = packID
+        self.offset = offset
+        self.length = length
+    }
+}
+
+/// Optional persisted lookup for packed directory nodes. The mapping is only a
+/// cache: every pack payload is still checked against its content-addressed ID.
+public protocol CloudNodePackInventory: Sendable {
+    func cachedNodePackLocation(
+        for nodeID: String,
+        deviceID: String
+    ) async throws -> CloudNodePackLocation?
+    func cacheNodePackLocations(
+        deviceID: String,
+        packID: String,
+        entries: [ObjectPackFormat.Entry]
+    ) async throws
+    func removeNodePackLocations(deviceID: String, packID: String) async throws
 }
 
 public enum ObjectPackError: Error, Sendable, Equatable {

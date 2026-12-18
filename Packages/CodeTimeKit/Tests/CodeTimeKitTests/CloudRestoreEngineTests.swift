@@ -97,6 +97,30 @@ final class CloudRestoreEngineTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: target.appendingPathComponent("link.md/..").path))
     }
 
+    func testRestoreKeepsDownloadCacheWithinBudgetAndRepairsTamperedEntry() async throws {
+        let cacheRoot = destination("cache")
+        let cache = DiskChunkCache(
+            root: cacheRoot, index: index, budget: CacheBudget(bytes: 32)
+        )
+        let original = Data("readme-content".utf8)
+        let key = ObjectEncoder(masterKey: masterKey).objectID(for: original)
+        try await cache.storeChunk(objectID: key, data: Data(repeating: 0, count: original.count))
+        let engine = CloudRestoreEngine(
+            masterKey: masterKey, source: cloud,
+            options: RestoreOptions(cache: cache, sourceRoots: [source])
+        )
+        let target = destination("budget-restore")
+        let report = try await engine.restore(
+            projectID: projectID, snapshotID: snapshotID, target: .project, destination: target
+        )
+        XCTAssertTrue(report.commited)
+        XCTAssertEqual(try Data(contentsOf: target.appendingPathComponent("README.md")), original)
+        let total = try await cache.totalBytes()
+        XCTAssertLessThanOrEqual(total, 32)
+        let permissions = try FileManager.default.attributesOfItem(atPath: cacheRoot.path)[.posixPermissions] as? Int
+        XCTAssertEqual(permissions, 0o700)
+    }
+
     func testCT155_SingleFileRestoreDownloadsOnlyItsChunks() async throws {
         let engine = CloudRestoreEngine(masterKey: masterKey, source: cloud, options: RestoreOptions(sourceRoots: [source]))
         let target = destination("one-file")

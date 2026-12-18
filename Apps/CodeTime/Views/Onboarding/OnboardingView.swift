@@ -814,82 +814,159 @@ struct FirstBackupBackgroundBanner: View {
 
     var body: some View {
         let progress = model.firstBackup
-        let waitingForCloud = progress.phase == .localDoneCloudPending
-            || (model.v3Storage?.pendingTasks ?? 0) > 0
-            || (model.v3Storage?.pendingSnapshotPublishes ?? 0) > 0
+        let cloudPhase = model.cloudSyncPhase
+        let cloudFailed: Bool = {
+            if case .failed = cloudPhase { return true }
+            return progress.phase == .localDoneCloudFailed
+        }()
+        let cloudSyncing: Bool = {
+            if case .syncing = cloudPhase { return true }
+            return progress.phase == .localDoneCloudPending
+        }()
+        let showCloudState = !progress.isRunning && (cloudSyncing || cloudFailed)
         let pendingTasks = model.v3Storage?.pendingTasks ?? 0
         let pendingBytes = model.v3Storage?.pendingBytes ?? 0
+        let pendingSnapshots = model.v3Storage?.pendingSnapshotPublishes ?? 0
         let queuedTasks = progress.cloudQueuedTasks
         let cloudFraction = queuedTasks > 0
             ? max(0, min(1, 1 - Double(pendingTasks) / Double(queuedTasks)))
             : 0
-        HStack(spacing: 12) {
-            Image(systemName: waitingForCloud
-                  ? "icloud.and.arrow.up.fill"
-                  : progress.phase == .cancelling
+        let statusText: String = {
+            if showCloudState && cloudFailed { return "同步未完成" }
+            if showCloudState {
+                if queuedTasks > 0 && pendingTasks > 0 {
+                    return "\(Int((cloudFraction * 100).rounded()))% · 同步中"
+                }
+                if pendingTasks > 0 {
+                    return "\(pendingTasks) 个对象同步中"
+                }
+                if pendingSnapshots > 0 {
+                    return "\(pendingSnapshots) 个版本同步中"
+                }
+                return "正在同步"
+            }
+            return "\(progress.progressPercent)%"
+        }()
+        let title: String = {
+            if showCloudState && cloudFailed { return "iCloud 同步未完成" }
+            if showCloudState {
+                return progress.phase == .localDoneCloudPending
+                    ? "首次本地备份已完成，iCloud 正在后台同步"
+                    : "iCloud 正在后台同步"
+            }
+            if progress.phase == .cancelling { return "正在安全停止首次备份" }
+            return "首次备份正在后台运行"
+        }()
+        let detail: String = {
+            if showCloudState && cloudFailed {
+                if progress.phase == .localDoneCloudFailed, !progress.detail.isEmpty {
+                    return progress.detail
+                }
+                return "本地备份已安全保存，iCloud 同步尚未完成，可以重新同步。"
+            }
+            if showCloudState {
+                if pendingBytes > 0 {
+                    return "已安全暂存 \(CodeTimeFormat.bytes(pendingBytes))，"
+                        + "iCloud 正在后台上传并确认云端版本，完成后会自动更新，你可以继续使用 Temvra。"
+                }
+                if pendingSnapshots > 0 || pendingTasks > 0 {
+                    return "本地快照已安全保存，iCloud 正在后台上传并确认云端版本，"
+                        + "完成后会自动更新，你可以继续使用 Temvra。"
+                }
+                return "正在与 iCloud 确认上传状态，完成后会自动更新，你可以继续使用 Temvra。"
+            }
+            return "\(progress.stageTitle)。\(progress.detail)"
+        }()
+        let accentColor: Color = showCloudState && cloudFailed ? CT.warning : CT.accent
+        let iconName: String = showCloudState && cloudFailed
+            ? "exclamationmark.icloud.fill"
+            : (showCloudState
+               ? "icloud.and.arrow.up.fill"
+               : (progress.phase == .cancelling
                   ? "stop.circle.fill"
-                  : "arrow.triangle.2.circlepath.circle.fill")
-                .font(.system(size: 20, weight: .semibold))
-                .foregroundStyle(progress.phase == .cancelling ? CT.warning : CT.accent)
+                  : "arrow.triangle.2.circlepath.circle.fill"))
 
-            VStack(alignment: .leading, spacing: 5) {
-                HStack {
-                    Text(waitingForCloud
-                         ? "本地备份已完成，iCloud 正在后台发布"
-                         : progress.phase == .cancelling
-                         ? "正在安全停止首次备份"
-                         : "首次备份正在后台运行")
+        let effectiveAccent = showCloudState
+            ? accentColor
+            : (progress.phase == .cancelling ? CT.warning : CT.accent)
+
+        HStack(spacing: 11) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(effectiveAccent.opacity(0.13))
+                    .frame(width: 30, height: 30)
+                Image(systemName: iconName)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(effectiveAccent)
+            }
+            .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text(title)
                         .font(.callout.weight(.semibold))
-                    Spacer()
-                    Text(waitingForCloud
-                         ? (queuedTasks > 0
-                            ? "\(Int((cloudFraction * 100).rounded()))% · \(pendingTasks) 个待确认"
-                            : (pendingTasks > 0 ? "\(pendingTasks) 个对象待确认" : "等待发布"))
-                         : "\(progress.progressPercent)%")
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Text(statusText)
                         .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                if waitingForCloud {
-                    ProgressView(value: cloudFraction)
-                        .progressViewStyle(.linear)
-                        .tint(CT.accent)
-                        .accessibilityLabel("iCloud 后台发布进度")
-                        .accessibilityValue(
-                            queuedTasks > 0
-                                ? "\(Int((cloudFraction * 100).rounded()))%，"
-                                    + "\(pendingTasks) 个加密对象待确认"
-                                : "\(pendingTasks) 个加密对象待确认"
-                        )
-                } else {
-                    ProgressView(value: progress.fractionCompleted)
-                        .progressViewStyle(.linear)
-                        .tint(progress.phase == .cancelling ? CT.warning : CT.accent)
-                        .accessibilityLabel("首次备份进度")
-                        .accessibilityValue("\(progress.progressPercent)%")
-                }
-                Text(waitingForCloud
-                     ? "已安全暂存 \(CodeTimeFormat.bytes(pendingBytes))；"
-                        + "确认完成后自动发布云端版本，你可以继续使用 Temvra。"
-                     : "\(progress.stageTitle)。\(progress.detail)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
+                        .foregroundStyle(showCloudState && cloudFailed ? CT.warning : .secondary)
+                        .lineLimit(1)
 
-            Button(waitingForCloud ? "立即重试" : "停止") {
-                if waitingForCloud {
-                    Task { await model.retryCloudSyncNow() }
-                } else {
-                    model.cancelFirstBackup()
+                    if showCloudState && cloudFailed {
+                        Button("重新同步") {
+                            Task { await model.retryCloudSyncNow() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    } else if !showCloudState {
+                        Button("停止") {
+                            model.cancelFirstBackup()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(progress.phase == .cancelling)
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    if showCloudState && !cloudFailed {
+                        if queuedTasks > 0 && pendingTasks > 0 {
+                            ProgressView(value: cloudFraction)
+                                .progressViewStyle(.linear)
+                                .tint(CT.accent)
+                                .frame(width: 150)
+                                .accessibilityLabel("iCloud 后台同步进度")
+                                .accessibilityValue(
+                                    "\(Int((cloudFraction * 100).rounded()))%，"
+                                        + "\(pendingTasks) 个加密对象待确认"
+                                )
+                        } else {
+                            ProgressView()
+                                .progressViewStyle(.linear)
+                                .tint(CT.accent)
+                                .frame(width: 150)
+                                .accessibilityLabel("iCloud 后台同步进度")
+                        }
+                    } else if !showCloudState {
+                        ProgressView(value: progress.fractionCompleted)
+                            .progressViewStyle(.linear)
+                            .tint(effectiveAccent)
+                            .frame(width: 150)
+                            .accessibilityLabel("首次备份进度")
+                            .accessibilityValue("\(progress.progressPercent)%")
+                    }
+
+                    Text(detail)
+                        .font(.caption)
+                        .foregroundStyle(showCloudState && cloudFailed ? CT.warning : .secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(detail)
                 }
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(!waitingForCloud && progress.phase == .cancelling)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
         .background(.thinMaterial)
     }
 }

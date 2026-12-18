@@ -190,7 +190,11 @@ public actor UploadQueue: CloudObjectSink, DeferredCloudPublishSink {
     /// never become a published object; it stays failed for the next backup run
     /// (which re-reads the source file) instead.
     private let validate: (@Sendable (Data, String, Bool) -> Bool)?
-    private let reuseValidator: (@Sendable (String, Bool) async throws -> Void)?
+    private enum ReuseValidation {
+        case standardRead
+        case observedRevision(String?)
+    }
+    private let reuseValidator: (@Sendable (String, Bool) async throws -> ReuseValidation)?
     private var verificationReads = 0
     private var verificationHits = 0
     private var spoolBytes: Int64?
@@ -209,12 +213,35 @@ public actor UploadQueue: CloudObjectSink, DeferredCloudPublishSink {
         validate: (@Sendable (Data, String, Bool) -> Bool)? = nil,
         reuseValidator: (@Sendable (String, Bool) async throws -> Void)? = nil
     ) {
+        let verification: (@Sendable (String, Bool) async throws -> ReuseValidation)?
+        if let reuseValidator {
+            verification = { id, isPack in
+                try await reuseValidator(id, isPack)
+                return .standardRead
+            }
+        } else {
+            verification = nil
+        }
+        self.init(
+            base: base, index: index, configuration: configuration, fileManager: fileManager,
+            validate: validate, verifyReuse: verification
+        )
+    }
+
+    private init(
+        base: CloudObjectSink,
+        index: CloudSnapshotIndex,
+        configuration: UploadQueueConfiguration,
+        fileManager: FileManager = .default,
+        validate: (@Sendable (Data, String, Bool) -> Bool)?,
+        verifyReuse: (@Sendable (String, Bool) async throws -> ReuseValidation)?
+    ) {
         self.base = base
         self.index = index
         self.configuration = configuration
         self.fileManager = fileManager
         self.validate = validate
-        self.reuseValidator = reuseValidator
+        self.reuseValidator = verifyReuse
     }
 
     /// Uses the same content verification for the app and the acceptance harness.
@@ -245,13 +272,21 @@ public actor UploadQueue: CloudObjectSink, DeferredCloudPublishSink {
             validate: { payload, id, isPack in
                 (try? Self.verifyPayload(payload, id: id, isPack: isPack, encoder: encoder)) != nil
             },
-            reuseValidator: { id, isPack in
-                let payload = try await (isPack ? store.readPack(id) : store.readObject(id))
+            verifyReuse: { id, isPack in
+                let versioned = try await (store as? any RemoteReuseRevisionProviding)?
+                    .readWithReuseRevision(id, isPack: isPack)
+                let payload: Data
+                if let versioned {
+                    payload = versioned.payload
+                } else {
+                    payload = try await (isPack ? store.readPack(id) : store.readObject(id))
+                }
                 do {
                     try Self.verifyPayload(payload, id: id, isPack: isPack, encoder: encoder)
                 } catch {
                     throw CloudObjectLifecycleError.corruptExistingObject(objectID: id, detail: "\(error)")
                 }
+                return versioned.map { .observedRevision($0.revision) } ?? .standardRead
             }
         )
     }
@@ -472,32 +507,46 @@ public actor UploadQueue: CloudObjectSink, DeferredCloudPublishSink {
         let isPack = kind == Self.packKind
         let provider = base as? any RemoteReuseRevisionProviding
         let receipts = index as? any RemoteReuseVerificationIndex
-        let providerRevision = configuration.reuseVerificationTTL > 0
-            ? provider?.reuseRevision(id, isPack: isPack)
-            : nil
-        // The provider's revision token disappears when this Mac releases an
-        // object's local copy, so every run used to miss the cache and read the
-        // object again — a full re-download of the repository per backup, which
-        // Time Machine then pinned. Objects and packs are content addressed: an
-        // ID always denotes exactly these bytes, so "verified once" is a fact
-        // that outlives the local copy. The token is still preferred when it is
-        // available, and the scheduled deep verification plus restore keep
-        // checking the actual bytes.
-        let receiptKey = providerRevision
-            ?? (configuration.reuseVerificationTTL > 0 ? "content:\(isPack ? "pack" : "object"):\(id)" : nil)
+        let usesReceipts = configuration.reuseVerificationTTL > 0
+        let revision = usesReceipts ? provider?.reuseRevision(id, isPack: isPack) : nil
+        let contentKey = usesReceipts ? provider?.reuseContentReceiptKey(id, isPack: isPack) : nil
+        let receiptKey = revision ?? contentKey
         let now = Date()
         if let receiptKey, let receipts,
            let verifiedAt = try? await receipts.lastReuseVerification(receiptKey),
            (0..<configuration.reuseVerificationTTL).contains(now.timeIntervalSince(verifiedAt)),
-           providerRevision == nil || provider?.reuseRevision(id, isPack: isPack) == providerRevision {
+           revision == nil || provider?.reuseRevision(id, isPack: isPack) == revision {
+            // Preserve the original verification date when upgrading an existing
+            // revision-only receipt. Reuse alone must not extend its lifetime.
+            if revision != nil, let contentKey {
+                try? await receipts.recordReuseVerification(contentKey, at: verifiedAt)
+            }
             verificationHits += 1
             return
         }
 
+        // When there is a different or expired revision, an old content-only
+        // receipt must not survive a failed verification followed by eviction.
+        if revision != nil, let contentKey {
+            try await receipts?.removeReuseVerification(contentKey)
+        }
         verificationReads += 1
-        try await reuseValidator(id, isPack)
-        if let receiptKey, let receipts {
-            try? await receipts.recordReuseVerification(receiptKey, at: Date())
+        let verifiedRevision: String?
+        switch try await reuseValidator(id, isPack) {
+        case .observedRevision(let observed):
+            verifiedRevision = usesReceipts ? observed : nil
+        case .standardRead:
+            let current = usesReceipts ? provider?.reuseRevision(id, isPack: isPack) : nil
+            if let revision, let current, current != revision {
+                throw CloudObjectLifecycleError.stateUnavailable(objectID: id, detail: "校验期间云端对象版本发生变化")
+            }
+            verifiedRevision = current == revision ? revision : nil
+        }
+        if let verifiedRevision {
+            try? await receipts?.recordReuseVerification(verifiedRevision, at: now)
+        }
+        if let contentKey {
+            try? await receipts?.recordReuseVerification(contentKey, at: now)
         }
     }
 
@@ -1138,7 +1187,7 @@ public actor UploadQueue: CloudObjectSink, DeferredCloudPublishSink {
     /// delay is per-check, not a failure: a task that keeps being unconfirmed
     /// just gets checked less often.
     private func providerConfirmationDelay(attempt: Int) -> TimeInterval {
-        let base = max(1, configuration.retryBaseDelay)
+        let base = configuration.retryBaseDelay
         let exponent = pow(2.0, Double(max(0, attempt)))
         return min(configuration.retryMaxDelay, base * exponent)
     }

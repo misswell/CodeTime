@@ -197,7 +197,11 @@ public struct CloudFirstEngineAdapter: BackupEngine {
 
     public func listSnapshots(project: Project) async throws -> [Snapshot] {
         let commits = try await source.commits(projectID: project.id)
-        return commits.map { commit in
+        return Self.history(commits)
+    }
+
+    public static func history(_ commits: [SnapshotCommit]) -> [Snapshot] {
+        commits.map { commit in
             Snapshot(
                 id: commit.snapshotID,
                 projectID: commit.projectID,
@@ -234,6 +238,18 @@ public struct CloudFirstEngineAdapter: BackupEngine {
         )
     }
 
+    /// Fast path for the local timeline cache: the file node came from an
+    /// authenticated snapshot directory, so only its referenced chunks are read.
+    public func readFile(snapshotID: String, file: FileNode, maxBytes: Int) async throws -> Data {
+        let projectID = try await projectID(for: snapshotID)
+        return try await restorer().readFileData(
+            projectID: projectID,
+            snapshotID: snapshotID,
+            file: file,
+            maxBytes: maxBytes
+        )
+    }
+
     public func restore(
         snapshotID: String,
         path: String?,
@@ -255,21 +271,16 @@ public struct CloudFirstEngineAdapter: BackupEngine {
                 conflictsWith: "恢复目标与原始项目重叠；恢复只能写入独立目录"
             )
         }
-        let target: RestoreTarget
+        let selection: CloudRestoreEngine.Selection
         if let path, !path.isEmpty {
-            let isDirectory = try await restorer().directoryNodeForTarget(
-                projectID: projectID,
-                snapshotID: snapshotID,
-                path: path
-            )
-            target = isDirectory ? .directory(path: path) : .file(path: path)
+            selection = .item(path)
         } else {
-            target = .project
+            selection = .explicit(.project)
         }
-        _ = try await restorer(sourceRoots: sourceRoots).restore(
+        _ = try await restorer(sourceRoots: sourceRoots).restoreSelection(
             projectID: projectID,
             snapshotID: snapshotID,
-            target: target,
+            selection: selection,
             destination: destination
         )
     }
@@ -291,14 +302,41 @@ public struct CloudFirstEngineAdapter: BackupEngine {
         var visited = 0
         var truncated = false
         var reason: String?
-        try await reader.forEachFile(rootNodeID: manifest.rootNodeID) { path, file in
+        var directories = 0
+        func withinTimeLimit() -> Bool {
+            guard clock().timeIntervalSince(started) < limits.maxDuration else {
+                truncated = true
+                reason = "已达到搜索时间上限"
+                return false
+            }
+            return true
+        }
+        try await reader.forEachFile(rootNodeID: manifest.rootNodeID, beforeDirectory: { depth in
+            guard withinTimeLimit() else { return false }
+            guard directories < limits.maxDirectories, depth <= limits.maxDepth else {
+                truncated = true
+                reason = "已达到目录数量或深度上限"
+                return false
+            }
+            directories += 1
+            return true
+        }) { path, file in
+            if visited.isMultiple(of: 64) {
+                try Task.checkCancellation()
+                guard withinTimeLimit() else { return false }
+            }
             visited += 1
             if visited > limits.maxFiles {
                 truncated = true
                 reason = "已达到文件上限 \(limits.maxFiles)"
                 return false
             }
-            guard path.lowercased().contains(needle) else { return true }
+            guard needle.isEmpty || path.lowercased().contains(needle) else { return true }
+            guard limits.maxResults > 0 else {
+                truncated = true
+                reason = "已达到搜索结果上限"
+                return false
+            }
             entries.append(FileEntry(
                 path: file.path,
                 name: MerkleTreeBuilder.lastComponent(of: file.path),
@@ -320,7 +358,7 @@ public struct CloudFirstEngineAdapter: BackupEngine {
             entries: entries,
             truncated: truncated,
             truncationReason: reason,
-            visitedDirectories: 0,
+            visitedDirectories: directories,
             visitedFiles: visited,
             duration: clock().timeIntervalSince(started)
         )
@@ -387,6 +425,13 @@ public struct CloudFirstEngineAdapter: BackupEngine {
     /// version's data, which is what "云端完整性" means — an existence check would
     /// not catch corruption.
     public func verify(snapshotID: String) async throws -> VerificationResult {
+        try await verify(snapshotID: snapshotID, beforeRemoteRead: { try Task.checkCancellation() })
+    }
+
+    public func verify(
+        snapshotID: String, beforeRemoteRead: @Sendable () async throws -> Void
+    ) async throws -> VerificationResult {
+        try await beforeRemoteRead()
         let projectID = try await projectID(for: snapshotID)
         let reader = restorer()
         let manifest = try await reader.manifest(projectID: projectID, snapshotID: snapshotID)
@@ -401,6 +446,7 @@ public struct CloudFirstEngineAdapter: BackupEngine {
 
         func walk(_ node: DirectoryNode) async throws {
             for file in node.files {
+                try Task.checkCancellation()
                 switch file.kind {
                 case .directory, .symlink:
                     continue
@@ -408,6 +454,7 @@ public struct CloudFirstEngineAdapter: BackupEngine {
                     do {
                         var hasher = SHA256()
                         for chunk in file.chunks {
+                            try await beforeRemoteRead()
                             let data = try await verifier.verifiedChunk(chunk)
                             try await index.markChunkVerified(chunk.objectID, at: clock())
                             hasher.update(data: data)
@@ -415,22 +462,37 @@ public struct CloudFirstEngineAdapter: BackupEngine {
                             chunks += 1
                         }
                         let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-                        if let expected = file.contentHash, expected != digest {
+                        if let expected = file.contentHash, expected != digest, errors.count < 10 {
                             errors.append("\(file.path)：内容哈希不一致")
                         }
                         files += 1
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch RemoteIntegrityError.inaccessible(_, let detail) {
+                        try Task.checkCancellation()
+                        // A provider outage must not turn every remaining file into a failure.
+                        throw CloudReadUnavailable(detail)
                     } catch {
-                        errors.append("\(file.path)：\(error)")
+                        try Task.checkCancellation()
+                        if errors.count < 10 { errors.append("\(file.path)：\(error)") }
                     }
                 }
             }
             for directory in node.directories {
+                try await beforeRemoteRead()
                 let child = try await source.readNode(directory.nodeID)
                 try await walk(child)
             }
         }
-        try await walk(try await source.readNode(manifest.rootNodeID))
+        try await beforeRemoteRead()
+        do {
+            try await walk(try await source.readNode(manifest.rootNodeID))
+        } catch let unavailable as CloudReadUnavailable {
+            // Preserve a proven failure from earlier in the walk.
+            if errors.isEmpty { throw unavailable }
+        }
 
+        try Task.checkCancellation()
         return VerificationResult(
             snapshotID: snapshotID,
             projectID: projectID,
@@ -487,10 +549,12 @@ extension CloudRestoreEngine {
     /// visitor can stop early so search/diff limits never load the whole tree.
     public func forEachFile(
         rootNodeID: String,
+        beforeDirectory: (Int) -> Bool = { _ in true },
         visit: (String, FileNode) async throws -> Bool
     ) async throws {
         var keepGoing = true
-        func walk(_ node: DirectoryNode) async throws {
+        func walk(_ node: DirectoryNode, depth: Int) async throws {
+            try Task.checkCancellation()
             guard keepGoing else { return }
             for file in node.files.sorted(by: { $0.path < $1.path }) {
                 guard try await visit(file.path, file) else {
@@ -500,20 +564,13 @@ extension CloudRestoreEngine {
             }
             for directory in node.directories.sorted(by: { $0.name < $1.name }) {
                 guard keepGoing else { return }
-                try await walk(try await source.readNode(directory.nodeID))
+                try Task.checkCancellation()
+                guard beforeDirectory(depth + 1) else { keepGoing = false; return }
+                try await walk(try await source.readNode(directory.nodeID), depth: depth + 1)
             }
         }
-        try await walk(try await source.readNode(rootNodeID))
-    }
-
-    /// True when the path names a directory in this snapshot.
-    func directoryNodeForTarget(projectID: UUID, snapshotID: String, path: String) async throws -> Bool {
-        let manifest = try await loadManifest(projectID: projectID, snapshotID: snapshotID)
-        do {
-            _ = try await directoryNode(at: path, rootNodeID: manifest.rootNodeID)
-            return true
-        } catch CloudRestoreError.pathNotFound {
-            return false
-        }
+        try Task.checkCancellation()
+        guard beforeDirectory(0) else { return }
+        try await walk(try await source.readNode(rootNodeID), depth: 0)
     }
 }

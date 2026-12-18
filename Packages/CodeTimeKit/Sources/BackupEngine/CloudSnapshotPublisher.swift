@@ -43,13 +43,18 @@ public struct CloudSnapshotPublisher: Sendable {
     private static let nodePackEntryLimit = 512
     /// Size guard for unusually large directories in one pack.
     private static let nodePackByteLimit = 6 * 1024 * 1024
-    /// How many reference-state checks may run at once before a commit.
-    private static let referenceCheckConcurrency = 8
+    /// FileProvider metadata reads are synchronous XPC calls. A small window
+    /// is enough to amortize latency without overwhelming the provider.
+    private static let referenceCheckConcurrency = 2
+    /// Reuse a provider confirmation from the companion scan for this window.
+    /// GC has a minimum one-day grace period; older receipts force a recheck.
+    private static let durableReceiptMaxAge: TimeInterval = 15 * 60
 
     private let queue: UploadQueue
     private let sink: any CloudObjectSink
     private let source: any CloudObjectSource
     private let index: any CloudSnapshotIndex & CloudPublishIntentIndex
+    private let clock: @Sendable () -> Date
     private let onPublished:
         @Sendable (CloudPublishIntentV3) async -> Void
 
@@ -58,12 +63,14 @@ public struct CloudSnapshotPublisher: Sendable {
         sink: any CloudObjectSink,
         source: any CloudObjectSource,
         index: any CloudSnapshotIndex & CloudPublishIntentIndex,
-        onPublished: @escaping @Sendable (CloudPublishIntentV3) async -> Void
+        onPublished: @escaping @Sendable (CloudPublishIntentV3) async -> Void,
+        clock: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.queue = queue
         self.sink = sink
         self.source = source
         self.index = index
+        self.clock = clock
         self.onPublished = onPublished
     }
 
@@ -349,35 +356,46 @@ public struct CloudSnapshotPublisher: Sendable {
         _ staging: ProjectScanStaging,
         isCancelled: @Sendable () -> Bool
     ) async throws {
-        // Every reference is a provider round trip. A 12 GB project has thousands
-        // of them, and checking one at a time put hours between the last node
-        // write and the commit. The checks are independent reads with no ordering
-        // requirement, so a bounded pool runs them concurrently. The barrier is
-        // unchanged: the commit is still written only after every reference
-        // reports a durable state.
+        let checkedAt = clock()
+        let cutoff = checkedAt.addingTimeInterval(-Self.durableReceiptMaxAge)
         let sink = self.sink
         var cursor = ""
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            var inFlight = 0
-            while true {
-                if isCancelled() { throw CancellationError() }
-                let locations = try staging.locationPage(after: cursor, limit: 512)
-                guard let last = locations.last else { break }
-                cursor = last.key
-                for location in locations {
+        while true {
+            if isCancelled() { throw CancellationError() }
+            let locations = try staging.locationPage(after: cursor, limit: 512)
+            guard let last = locations.last else { return }
+            cursor = last.key
+            let pending = try locations.filter { location in
+                let isFresh = try staging.isDurablyVerified(location.key, notBefore: cutoff)
+                return !isFresh
+            }
+            guard !pending.isEmpty else { continue }
+
+            // Every reference is a provider round trip. References freshly
+            // confirmed by the reuse preflight skip this second sweep; newly
+            // staged objects still must be confirmed here before Commit.
+            try await withThrowingTaskGroup(of: String.self) { group in
+                var next = 0
+                func enqueue() {
+                    guard !isCancelled(), next < pending.count else { return }
+                    let location = pending[next]
+                    next += 1
                     let kind = location.kind
                     let id = location.id
+                    let key = location.key
                     group.addTask {
                         try await Self.requireDurable(kind: kind, id: id, sink: sink)
-                    }
-                    inFlight += 1
-                    if inFlight >= Self.referenceCheckConcurrency {
-                        try await group.next()
-                        inFlight -= 1
+                        return key
                     }
                 }
+                for _ in 0..<min(Self.referenceCheckConcurrency, pending.count) {
+                    enqueue()
+                }
+                while let key = try await group.next() {
+                    try staging.markDurableLocations([key], at: checkedAt)
+                    enqueue()
+                }
             }
-            try await group.waitForAll()
         }
     }
 

@@ -272,6 +272,34 @@ extension SQLiteStore {
         return (files, bytes)
     }
 
+    public func latestPublishedSnapshotAt() throws -> Date? {
+        let rows = try query(
+            """
+            SELECT MAX(created_at) FROM v3_snapshot_index
+            WHERE commit_state = 'committed';
+            """, []
+        )
+        guard case .double(let timestamp)? = rows.first?.first else { return nil }
+        return Date(timeIntervalSince1970: timestamp)
+    }
+
+    public func committedSnapshotCount() throws -> Int {
+        try scalarInt(
+            "SELECT COUNT(*) FROM v3_snapshot_index WHERE commit_state = 'committed';"
+        )
+    }
+
+    public func latestVerifiedSnapshotAt() throws -> Date? {
+        let rows = try query(
+            """
+            SELECT MAX(last_verified_at) FROM v3_remote_snapshot_index
+            WHERE last_verified_at IS NOT NULL;
+            """, []
+        )
+        guard case .double(let timestamp)? = rows.first?.first else { return nil }
+        return Date(timeIntervalSince1970: timestamp)
+    }
+
     public func latestSnapshotRecord(projectID: UUID) throws -> SnapshotRecordV3? {
         try snapshotRecords(projectID: projectID, limit: 1).first
     }
@@ -482,21 +510,35 @@ extension SQLiteStore {
         return try decode(CacheEntryV3.self, from: data)
     }
 
-    public func cacheEntries(pinned: Bool? = nil, limit: Int = 1000) throws -> [CacheEntryV3] {
-        let sql: String
-        let params: [SQLValue]
+    public func cacheEntries(
+        pinned: Bool? = nil, after cursor: CacheEntryV3? = nil, limit: Int = 1000
+    ) throws -> [CacheEntryV3] {
+        var clauses: [String] = []
+        var params: [SQLValue] = []
         if let pinned {
-            sql = "SELECT payload FROM v3_cache_index WHERE pinned = ? ORDER BY last_accessed_at ASC LIMIT ?"
-            params = [.int(pinned ? 1 : 0), .int(Int64(limit))]
-        } else {
-            sql = "SELECT payload FROM v3_cache_index ORDER BY last_accessed_at ASC LIMIT ?"
-            params = [.int(Int64(limit))]
+            clauses.append("pinned = ?")
+            params.append(.int(pinned ? 1 : 0))
         }
-        let rows = try query(sql, params)
-        return try rows.compactMap { row in
-            guard case .blob(let data) = row[0] else { return nil }
+        if let cursor {
+            clauses.append("(last_accessed_at, cache_key) > (?, ?)")
+            params += [.double(cursor.lastAccessedAt.timeIntervalSince1970), .text(cursor.key)]
+        }
+        let predicate = clauses.isEmpty ? "" : "WHERE " + clauses.joined(separator: " AND ")
+        params.append(.int(Int64(limit)))
+        let rows = try query(
+            "SELECT payload FROM v3_cache_index \(predicate) ORDER BY last_accessed_at, cache_key LIMIT ?",
+            params
+        )
+        return try rows.map { row in
+            guard case .blob(let data) = row[0] else {
+                throw CodeTimeError.repositoryUnavailable("下载缓存索引记录无效")
+            }
             return try decode(CacheEntryV3.self, from: data)
         }
+    }
+
+    public func pinnedCacheEntryCount() throws -> Int {
+        try scalarInt("SELECT COUNT(*) FROM v3_cache_index WHERE pinned = 1")
     }
 
     public func removeCacheEntry(_ key: String) throws {
@@ -504,10 +546,11 @@ extension SQLiteStore {
     }
 
     public func cacheBytes() throws -> Int64 {
-        let rows = try query("SELECT COALESCE(SUM(cache_size),0) FROM v3_cache_index;", [])
-        if case .int(let value)? = rows.first?.first { return value }
-        if case .double(let value)? = rows.first?.first { return Int64(value) }
-        return 0
+        let rows = try query("SELECT bytes FROM v3_cache_usage WHERE id = 1", [])
+        guard case .int(let value)? = rows.first?.first else {
+            throw CodeTimeError.repositoryUnavailable("无法读取下载缓存空间统计")
+        }
+        return value
     }
 
     // MARK: - Migration journal
@@ -821,6 +864,12 @@ extension SQLiteStore: StagedSnapshotIndex, CloudPublishIntentIndex {
         }
     }
 
+    public func hasPendingCloudPublish(snapshotID: String) throws -> Bool {
+        try !query(
+            "SELECT 1 FROM v3_pending_snapshot_publish WHERE snapshot_id = ?", [.text(snapshotID)]
+        ).isEmpty
+    }
+
     public func pendingCloudPublishCount() throws -> Int {
         try scalarInt("SELECT COUNT(*) FROM v3_pending_snapshot_publish;")
     }
@@ -998,10 +1047,15 @@ extension SQLiteStore: RemoteReuseVerificationIndex {
         try upsert(
             """
             INSERT INTO v3_reuse_verifications (revision, verified_at) VALUES (?,?)
-            ON CONFLICT(revision) DO UPDATE SET verified_at = MAX(verified_at, excluded.verified_at)
+            ON CONFLICT(revision) DO UPDATE SET verified_at = excluded.verified_at
+            WHERE excluded.verified_at > verified_at
             """,
             [.text(revision), .double(date.timeIntervalSince1970)]
         )
+    }
+
+    public func removeReuseVerification(_ revision: String) throws {
+        try upsert("DELETE FROM v3_reuse_verifications WHERE revision = ?", [.text(revision)])
     }
 
     public func pruneReuseVerifications(before date: Date) throws {

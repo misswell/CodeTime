@@ -284,6 +284,18 @@ struct StorageSummaryCard: View {
                 }
 
                 if let storage = model.v3Storage {
+                    let pendingValue = storage.pendingBytes > 0
+                        ? CodeTimeFormat.bytes(storage.pendingBytes)
+                        : (storage.pendingSnapshotPublishes > 0 ? "确认中" : CodeTimeFormat.bytes(0))
+                    let pendingCaption: String = {
+                        if storage.pendingTasks > 0 {
+                            return "\(storage.pendingTasks) 个任务 · 不可删除"
+                        }
+                        if storage.pendingSnapshotPublishes > 0 {
+                            return "\(storage.pendingSnapshotPublishes) 个版本同步中"
+                        }
+                        return "没有待上传任务"
+                    }()
                     HStack(spacing: 18) {
                         storageItem(
                             "元数据索引",
@@ -297,8 +309,8 @@ struct StorageSummaryCard: View {
                         )
                         storageItem(
                             "待上传数据",
-                            CodeTimeFormat.bytes(storage.pendingBytes),
-                            storage.pendingTasks == 0 ? "没有待上传任务" : "\(storage.pendingTasks) 个任务 · 不可删除"
+                            pendingValue,
+                            pendingCaption
                         )
                         storageItem(
                             "iCloud 本地副本",
@@ -319,8 +331,20 @@ struct StorageSummaryCard: View {
                             }
                             .controlSize(.small)
                         }
-                        if storage.pendingTasks > 0 {
-                            Button("立即上传") {
+                        if model.hasCloudSyncFailure {
+                            Button("重新同步") {
+                                Task { await model.retryCloudSyncNow() }
+                            }
+                            .controlSize(.small)
+                        } else if model.hasActiveCloudSync {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.small)
+                                Text("iCloud 同步中")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else if storage.pendingTasks > 0 || storage.pendingSnapshotPublishes > 0 {
+                            Button("继续同步") {
                                 Task { await model.resumePendingUploads() }
                             }
                             .controlSize(.small)
@@ -390,31 +414,70 @@ struct StorageSummaryCard: View {
 private struct BackupSafetyOverview: View {
     @EnvironmentObject var model: AppModel
 
-    private var localLine: (text: String, ok: Bool) {
-        let enabled = model.projects.filter(\.enabled)
-        guard !enabled.isEmpty else { return ("尚未添加项目", false) }
-        if let latest = enabled.compactMap(\.lastBackupAt).max() {
-            return ("正常 · 最近 \(CodeTimeFormat.relative(latest))", true)
+    private enum RowTone {
+        case success
+        case progress
+        case warning
+        case danger
+        case secondary
+
+        var color: Color {
+            switch self {
+            case .success: return CT.success
+            case .progress: return CT.accent
+            case .warning: return CT.warning
+            case .danger: return CT.danger
+            case .secondary: return .secondary
+            }
         }
-        return ("等待首次备份", false)
     }
 
-    private var cloudLine: (text: String, ok: Bool) {
+    private var localLine: (text: String, tone: RowTone) {
+        let enabled = model.projects.filter(\.enabled)
+        guard !enabled.isEmpty else { return ("尚未添加项目", .secondary) }
+        if enabled.contains(where: { $0.status == .failed }) { return ("有项目备份失败", .danger) }
+        if model.hasRunningBackup { return ("正在备份", .progress) }
+        if enabled.contains(where: { $0.status == .warning && $0.lastError != nil }) {
+            return ("有项目需要关注", .warning)
+        }
+        if let latest = enabled.compactMap(\.lastBackupAt).max() {
+            return ("正常 · 最近 \(CodeTimeFormat.relative(latest))", .success)
+        }
+        return ("等待首次备份", .secondary)
+    }
+
+    private var cloudLine: (text: String, tone: RowTone) {
         guard model.settings.iCloudEnabled else {
-            return ("未启用（本地备份不受影响）", false)
+            return ("未启用（本地备份不受影响）", .secondary)
         }
         if !model.cloudSetup.isReady {
-            return ("\(model.cloudSetup.title) · \(model.cloudSetup.detail)", false)
+            return ("\(model.cloudSetup.title) · \(model.cloudSetup.detail)", .secondary)
         }
         let total = model.projects.filter(\.enabled).count
+        guard total > 0 else { return ("尚未添加项目", .secondary) }
         let synced = model.projects.filter { $0.enabled && $0.lastCloudState == .synced }.count
-        if total > 0 && synced == total { return ("已上传 · \(synced)/\(total) 个项目", true) }
-        if synced == 0 { return ("等待上传 · 0/\(total) 个项目", false) }
-        return ("部分同步 · \(synced)/\(total) 个项目", false)
+        switch model.cloudSyncPhase {
+        case .syncing:
+            let active = max(1, min(total, total - synced))
+            return ("正在同步 iCloud · \(active) 个项目", .progress)
+        case .failed(let count):
+            return ("iCloud 同步失败 · \(count) 个项目", .warning)
+        case .inactive:
+            if synced == total { return ("已同步 · \(synced)/\(total) 个项目", .success) }
+            if synced == 0 { return ("尚未同步 · 0/\(total) 个项目", .secondary) }
+            return ("部分同步 · \(synced)/\(total) 个项目", .warning)
+        }
     }
 
-    private var pendingProjects: [Project] {
-        model.projects.filter { $0.enabled && $0.lastCloudState != .synced }
+    private var unsyncedProjects: [Project] {
+        model.projects.filter {
+            $0.enabled && $0.lastCloudState != nil && $0.lastCloudState != .synced
+        }
+    }
+
+    private var failedCloudCount: Int {
+        if case .failed(let count) = model.cloudSyncPhase { return count }
+        return 0
     }
 
     var body: some View {
@@ -425,27 +488,44 @@ private struct BackupSafetyOverview: View {
                 row(symbol: "icloud", title: "iCloud", line: cloudLine)
                 Spacer()
                 VStack(alignment: .trailing, spacing: 6) {
-                    if !pendingProjects.isEmpty && model.cloudSetup.isReady {
-                        Text("\(pendingProjects.count) 个项目待同步")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Button("立即重试") {
-                            Task { await model.retryCloudSyncNow() }
+                    if model.settings.iCloudEnabled, model.cloudSetup.isReady {
+                        if model.hasActiveCloudSync {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.small)
+                                Text("后台自动同步中")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else if model.hasCloudSyncFailure {
+                            Text("\(failedCloudCount) 个项目同步失败")
+                                .font(.caption)
+                                .foregroundStyle(CT.warning)
+                            Button("重新同步") {
+                                Task { await model.retryCloudSyncNow() }
+                            }
+                            .controlSize(.small)
+                        } else if !unsyncedProjects.isEmpty {
+                            Text("\(unsyncedProjects.count) 个项目尚未同步")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Button("同步 iCloud") {
+                                Task { await model.retryCloudSyncNow() }
+                            }
+                            .controlSize(.small)
                         }
-                        .controlSize(.small)
                     }
                 }
             }
         }
     }
 
-    private func row(symbol: String, title: String, line: (text: String, ok: Bool)) -> some View {
+    private func row(symbol: String, title: String, line: (text: String, tone: RowTone)) -> some View {
         HStack(spacing: 10) {
             Image(systemName: symbol)
                 .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(line.ok ? CT.success : .secondary)
+                .foregroundStyle(line.tone.color)
                 .frame(width: 28, height: 28)
-                .background(Circle().fill((line.ok ? CT.success : Color.secondary).opacity(0.12)))
+                .background(Circle().fill(line.tone.color.opacity(0.12)))
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 Text(line.text)

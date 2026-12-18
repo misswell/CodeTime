@@ -3,6 +3,7 @@ import Foundation
 @testable import CloudMirrorStore
 @testable import SharedModels
 @testable import BackupEngine
+@testable import Persistence
 
 /// CT-151: Cloud Object Store v3 — publish order, idempotency and the rule that
 /// only a committed snapshot is visible.
@@ -248,6 +249,30 @@ final class CloudEngineV3StoreTests: XCTestCase {
         }
     }
 
+    func testPlaceholderTimeoutDefersNodeVerificationAndAllowsRetry() async throws {
+        let node = DirectoryNode(path: "", files: [], directories: []).withComputedID()
+        _ = try await store.putNode(node)
+        let access = PackReadCountingAccess()
+        let reader = CloudObjectStoreV3(
+            root: root, deviceID: deviceID, masterKey: Data("store-test-key".utf8), access: access
+        )
+        await access.simulateNextDownloadTimeout()
+        do {
+            _ = try await reader.readNode(node.nodeID)
+            XCTFail("A placeholder is not a verified node")
+        } catch let error as CloudReadUnavailable {
+            XCTAssertEqual(error.detail, node.nodeID)
+        }
+        let recovered = try await reader.readNode(node.nodeID)
+        XCTAssertEqual(recovered.nodeID, node.nodeID)
+
+        try Data("corrupt".utf8).write(to: store.layout.nodeURL(node.nodeID))
+        do {
+            _ = try await reader.readNode(node.nodeID)
+            XCTFail("Corrupt bytes must still fail verification")
+        } catch CloudObjectStoreV3Error.notConfirmed {}
+    }
+
     func testCT151_NodesAreContentAddressedAndIdempotent() async throws {
         let node = DirectoryNode(
             path: "",
@@ -272,6 +297,61 @@ final class CloudEngineV3StoreTests: XCTestCase {
     /// Directory nodes can be published as one pack instead of one file each.
     /// This is what keeps a project with thousands of directories from
     /// creating thousands of iCloud items.
+    func testMultiDeviceTraversalReusesPackButRejectsReplacementAndDeletion() async throws {
+        actor CountingAccess: CloudFileAccess {
+            let base = LocalFileAccess()
+            private(set) var reads = 0
+            private(set) var listings = 0
+            func read(_ url: URL) async throws -> Data {
+                reads += 1
+                return try await base.read(url)
+            }
+            func list(_ url: URL, keys: [URLResourceKey]) async throws -> [URL] {
+                if url.lastPathComponent == "node-packs" { listings += 1 }
+                return try await base.list(url, keys: keys)
+            }
+            func writeAtomically(_ data: Data, to url: URL) async throws { throw CocoaError(.fileWriteNoPermission) }
+            func move(_ source: URL, to destination: URL) async throws { throw CocoaError(.fileWriteNoPermission) }
+            func copy(_ source: URL, to destination: URL) async throws { throw CocoaError(.fileWriteNoPermission) }
+            func remove(_ url: URL) async throws { throw CocoaError(.fileWriteNoPermission) }
+            func ensureDirectory(_ url: URL) async throws { throw CocoaError(.fileWriteNoPermission) }
+            func download(_ url: URL, timeout: TimeInterval) async throws { try await base.download(url, timeout: timeout) }
+            func hash(_ url: URL) async throws -> String { try await base.hash(url) }
+        }
+        let nodes = (0..<64).map { DirectoryNode(path: "node-\($0)", files: [], directories: []).withComputedID() }
+        let written = try await store.putNodesAsPack(nodes)
+        let packID = try XCTUnwrap(written)
+        let access = CountingAccess()
+        let reader = CloudMultiDeviceStoreV3(
+            root: root, localDeviceID: deviceID, masterKey: Data("store-test-key".utf8), access: access
+        )
+        for node in nodes {
+            let read = try await reader.readNode(node.nodeID)
+            XCTAssertEqual(read.path, node.path)
+        }
+        let reads = await access.reads
+        let listings = await access.listings
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(listings, 1)
+        let url = store.layout.nodePackURL(packID)
+        let original = try Data(contentsOf: url)
+        var changed = original
+        changed[changed.count - 1] ^= 1
+        try changed.write(to: url, options: .atomic)
+        do {
+            _ = try await reader.readNode(nodes[0].nodeID)
+            XCTFail("同大小损坏包不能命中旧缓存")
+        } catch {}
+        try original.write(to: url, options: .atomic)
+        let recovered = try await reader.readNode(nodes[0].nodeID)
+        XCTAssertEqual(recovered.path, nodes[0].path)
+        try FileManager.default.removeItem(at: url)
+        do {
+            _ = try await reader.readNode(nodes[0].nodeID)
+            XCTFail("已删除的云端包不能从旧索引读取")
+        } catch {}
+    }
+
     func testNodesPublishAsOnePackAndReadBackByIdentity() async throws {
         let leaves = (0..<8).map { index in
             DirectoryNode(
@@ -308,6 +388,117 @@ final class CloudEngineV3StoreTests: XCTestCase {
         let packIDs = try await store.strictNodePackIDs()
         XCTAssertEqual(packIDs.count, 1, "八个节点应合成一个 pack")
         XCTAssertEqual(packIDs.first, packID)
+    }
+
+    func testPersistedNodePackInventoryAvoidsRescanningPacksAfterRestart() async throws {
+        let databaseURL = root.appendingPathComponent("node-pack-index.sqlite")
+        let writerDatabase = try SQLiteStore(path: databaseURL.path)
+        let writer = CloudObjectStoreV3(
+            root: root,
+            deviceID: deviceID,
+            masterKey: Data("store-test-key".utf8),
+            nodePackInventory: writerDatabase
+        )
+        let older = DirectoryNode(path: "older", files: [], directories: []).withComputedID()
+        let target = DirectoryNode(path: "target", files: [], directories: []).withComputedID()
+        let newer = DirectoryNode(path: "newer", files: [], directories: []).withComputedID()
+        _ = try await writer.putNodesAsPack([older])
+        _ = try await writer.putNodesAsPack([target])
+        _ = try await writer.putNodesAsPack([newer])
+        await writerDatabase.close()
+
+        let readerDatabase = try SQLiteStore(path: databaseURL.path)
+        let access = PackReadCountingAccess()
+        let reader = CloudObjectStoreV3(
+            root: root,
+            deviceID: deviceID,
+            masterKey: Data("store-test-key".utf8),
+            access: access,
+            nodePackInventory: readerDatabase
+        )
+        let restored = try await reader.readNode(target.nodeID)
+        XCTAssertEqual(restored, target)
+        let reads = await access.packReads
+        let listings = await access.packListings
+        XCTAssertEqual(reads, 1, "冷启动后只应读取目标节点所在 Pack")
+        XCTAssertEqual(listings, 0, "持久化索引命中时不应枚举全部 Pack")
+    }
+
+    func testNodePackInventoryKeepsAnotherDevicesMapping() async throws {
+        let databaseURL = root.appendingPathComponent("multi-device-node-pack-index.sqlite")
+        let database = try SQLiteStore(path: databaseURL.path)
+        let remoteDevice = "device-B"
+        let target = DirectoryNode(path: "remote-target", files: [], directories: []).withComputedID()
+        let writer = CloudObjectStoreV3(
+            root: root,
+            deviceID: remoteDevice,
+            masterKey: Data("store-test-key".utf8),
+            nodePackInventory: database
+        )
+        _ = try await writer.putNodesAsPack([target])
+
+        let localReader = CloudObjectStoreV3(
+            root: root,
+            deviceID: deviceID,
+            masterKey: Data("store-test-key".utf8),
+            access: PackReadCountingAccess(),
+            nodePackInventory: database
+        )
+        do {
+            _ = try await localReader.readNode(target.nodeID)
+            XCTFail("本地设备命名空间中不应读到远端设备的节点 Pack")
+        } catch {
+            // Expected: the local lookup must miss without erasing the remote mapping.
+        }
+        await database.close()
+
+        let reopened = try SQLiteStore(path: databaseURL.path)
+        let remoteAccess = PackReadCountingAccess()
+        let remoteReader = CloudObjectStoreV3(
+            root: root,
+            deviceID: remoteDevice,
+            masterKey: Data("store-test-key".utf8),
+            access: remoteAccess,
+            nodePackInventory: reopened
+        )
+        let restored = try await remoteReader.readNode(target.nodeID)
+        XCTAssertEqual(restored, target)
+        let reads = await remoteAccess.packReads
+        let listings = await remoteAccess.packListings
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(listings, 0, "另一设备的缓存未命中不得清除远端设备的索引")
+    }
+
+    func testNodePackLookupUsesSnapshotTimeHintInsteadOfNewestFirst() async throws {
+        let targetTime = Date(timeIntervalSince1970: 1_700_000_000)
+        let target = DirectoryNode(path: "near-target", files: [], directories: []).withComputedID()
+        let newer = DirectoryNode(path: "newer-noise", files: [], directories: []).withComputedID()
+        let targetPackValue = try await store.putNodesAsPack([target])
+        let targetPack = try XCTUnwrap(targetPackValue)
+        let newerPackValue = try await store.putNodesAsPack([newer])
+        let newerPack = try XCTUnwrap(newerPackValue)
+        try FileManager.default.setAttributes(
+            [.modificationDate: targetTime.addingTimeInterval(1)],
+            ofItemAtPath: store.layout.nodePackURL(targetPack).path
+        )
+        try FileManager.default.setAttributes(
+            [.modificationDate: targetTime.addingTimeInterval(100)],
+            ofItemAtPath: store.layout.nodePackURL(newerPack).path
+        )
+
+        let access = PackReadCountingAccess()
+        let reader = CloudObjectStoreV3(
+            root: root,
+            deviceID: deviceID,
+            masterKey: Data("store-test-key".utf8),
+            access: access
+        )
+        let restored = try await reader.readNode(target.nodeID, near: targetTime)
+        XCTAssertEqual(restored, target)
+        let reads = await access.packReads
+        let listings = await access.packListings
+        XCTAssertEqual(reads, 1, "应按快照创建时间优先读取目标 Pack")
+        XCTAssertEqual(listings, 1)
     }
 
     /// A per-node file still wins when both representations exist, so an older
@@ -568,5 +759,60 @@ final class CloudEngineV3StoreTests: XCTestCase {
             XCTAssertEqual(error, .objectCorrupted(objectID))
         }
         XCTAssertEqual(try Data(contentsOf: url), Data("corrupted".utf8), "修复前不得覆盖损坏字节")
+    }
+}
+
+private actor PackReadCountingAccess: CloudFileAccess {
+    private let base = LocalFileAccess()
+    private(set) var packReads = 0
+    private(set) var packListings = 0
+    private var timeoutNextRead = false
+
+    func simulateNextDownloadTimeout() { timeoutNextRead = true }
+
+    func read(_ url: URL) async throws -> Data {
+        if timeoutNextRead {
+            timeoutNextRead = false
+            throw CloudStoreError.notDownloaded(url.lastPathComponent)
+        }
+        if url.path.contains("/node-packs/") {
+            packReads += 1
+        }
+        return try await base.read(url)
+    }
+
+    func list(_ url: URL, keys: [URLResourceKey]) async throws -> [URL] {
+        if url.lastPathComponent == "node-packs" {
+            packListings += 1
+        }
+        return try await base.list(url, keys: keys)
+    }
+
+    func writeAtomically(_ data: Data, to url: URL) async throws {
+        throw CocoaError(.fileWriteNoPermission)
+    }
+
+    func move(_ source: URL, to destination: URL) async throws {
+        throw CocoaError(.fileWriteNoPermission)
+    }
+
+    func copy(_ source: URL, to destination: URL) async throws {
+        throw CocoaError(.fileWriteNoPermission)
+    }
+
+    func remove(_ url: URL) async throws {
+        throw CocoaError(.fileWriteNoPermission)
+    }
+
+    func ensureDirectory(_ url: URL) async throws {
+        throw CocoaError(.fileWriteNoPermission)
+    }
+
+    func download(_ url: URL, timeout: TimeInterval) async throws {
+        try await base.download(url, timeout: timeout)
+    }
+
+    func hash(_ url: URL) async throws -> String {
+        try await base.hash(url)
     }
 }

@@ -169,6 +169,23 @@ final class ConcurrencyPersistenceRegressionTests: XCTestCase {
         XCTAssertTrue(synchronized.scheduler.pauseOnLowPowerMode)
     }
 
+    func testCT025_LocalReclaimIntervalDefaultsAndSurvivesSchedulerSynchronization() throws {
+        let legacy = Data(#"{"enabled":true,"globallyPaused":false,"backupIntervalMinutes":45,"configRevision":3,"updatedAt":0}"#.utf8)
+        let decoded = try JSONDecoder().decode(SchedulerSettings.self, from: legacy)
+        XCTAssertEqual(decoded.localReclaimIntervalHours, 4)
+        XCTAssertEqual(decoded.backupIntervalMinutes, 45)
+        XCTAssertEqual(decoded.configRevision, 3)
+
+        var settings = AppSettings(launchAgentEnabled: true)
+        settings.scheduler.localReclaimIntervalHours = 6
+        let synchronized = settings.synchronizingScheduler()
+        XCTAssertEqual(synchronized.scheduler.localReclaimIntervalHours, 6)
+        let roundTrip = try JSONDecoder().decode(
+            SchedulerSettings.self, from: JSONEncoder().encode(synchronized.scheduler)
+        )
+        XCTAssertEqual(roundTrip.localReclaimIntervalHours, 6)
+    }
+
     // CT-026: 两个 Agent 竞争同一把仓库锁时只能有一个成为 leader。
     func testCT026_TwoAgentsElectSingleLeader() throws {
         let directory = FileManager.default.temporaryDirectory

@@ -4,6 +4,10 @@ import Security
 import SharedModels
 import CloudMirrorStore
 
+private struct CloudSetupFileManager: @unchecked Sendable {
+    let value: FileManager
+}
+
 /// CT-129: one place that answers "can this build actually back up to iCloud, and
 /// why not?". The UI never guesses from a toggle: every state has an actionable
 /// message, and a build without iCloud entitlements (Beta/Debug) reports
@@ -157,53 +161,82 @@ public enum CloudSetupService {
         fileManager: FileManager = .default,
         provision: Bool = true
     ) async -> CloudSetupStatus {
-        await Task.detached(priority: .userInitiated) { () -> CloudSetupStatus in
-            guard probe.buildSupportsICloud() else { return .unsupported }
-            var passed: [String] = ["当前版本支持 iCloud"]
-            guard probe.hasUbiquityIdentity() else {
+        guard probe.buildSupportsICloud() else { return .unsupported }
+        var passed: [String] = ["当前版本支持 iCloud"]
+
+        let environment: (hasIdentity: Bool, container: URL?, fallback: URL?)
+        do {
+            environment = try await CloudProviderIO.run(
+                lane: .providerMetadata,
+                timeout: CloudProviderIO.defaultMetadataTimeout
+            ) {
+                guard probe.hasUbiquityIdentity() else {
+                    return (false, nil, nil)
+                }
+                let container = probe.containerURL(containerIdentifier)
+                let fallback = container == nil ? probe.defaultContainerURL() : nil
+                return (true, container, fallback)
+            }
+        } catch {
+            return CloudSetupStatus(
+                state: .containerUnavailable,
+                title: "iCloud 服务暂时不可用",
+                detail: "检测 iCloud 容器超时：\(error.localizedDescription)。",
+                passedChecks: passed
+            )
+        }
+
+        guard environment.hasIdentity else {
+            return CloudSetupStatus(
+                state: .accountNotSignedIn,
+                title: "请先登录 Apple 账户",
+                detail: "iCloud 备份需要一个已登录的 Apple 账户。登录后回到这里点「重新检测」。",
+                requiresSystemSettings: true,
+                passedChecks: passed
+            )
+        }
+        passed.append("已检测到 Apple 账户")
+        guard let container = environment.container else {
+            // Distinguish "iCloud Drive is off" from "our container is missing".
+            if environment.fallback == nil {
                 return CloudSetupStatus(
-                    state: .accountNotSignedIn,
-                    title: "请先登录 Apple 账户",
-                    detail: "iCloud 备份需要一个已登录的 Apple 账户。登录后回到这里点「重新检测」。",
+                    state: .driveDisabled,
+                    title: "请开启 iCloud Drive",
+                    detail: "系统设置 → Apple 账户 → iCloud → iCloud Drive 打开后重试。",
                     requiresSystemSettings: true,
                     passedChecks: passed
                 )
             }
-            passed.append("已检测到 Apple 账户")
-            guard let container = probe.containerURL(containerIdentifier) else {
-                // Distinguish "iCloud Drive is off" from "our container is missing".
-                if probe.defaultContainerURL() == nil {
-                    return CloudSetupStatus(
-                        state: .driveDisabled,
-                        title: "请开启 iCloud Drive",
-                        detail: "系统设置 → Apple 账户 → iCloud → iCloud Drive 打开后重试。",
-                        requiresSystemSettings: true,
-                        passedChecks: passed
-                    )
-                }
-                return CloudSetupStatus(
-                    state: .containerUnavailable,
-                    title: "iCloud 服务暂时不可用",
-                    detail: "已登录且 iCloud Drive 正常，但 Temvra 的 iCloud 容器无法访问。请稍后重试，或检查是否限制了该 App 的 iCloud 权限。",
-                    passedChecks: passed
-                )
-            }
-            passed.append("iCloud 容器可访问")
-            let documents = container.appendingPathComponent("Documents", isDirectory: true)
-            let storageRoot = documents.appendingPathComponent(storageFolderName, isDirectory: true)
-            guard provision else {
-                return CloudSetupStatus(
-                    state: .ready,
-                    title: "iCloud 容器可访问",
-                    detail: "已找到 iCloud Drive / CodeTime。",
-                    containerURL: container,
-                    storageRoot: storageRoot,
-                    passedChecks: passed
-                )
-            }
-            // Create + write-probe: a container that cannot be written is not
-            // "ready", and enabling it would fail later during the first upload.
-            do {
+            return CloudSetupStatus(
+                state: .containerUnavailable,
+                title: "iCloud 服务暂时不可用",
+                detail: "已登录且 iCloud Drive 正常，但 Temvra 的 iCloud 容器无法访问。请稍后重试，或检查是否限制了该 App 的 iCloud 权限。",
+                passedChecks: passed
+            )
+        }
+        passed.append("iCloud 容器可访问")
+        let documents = container.appendingPathComponent("Documents", isDirectory: true)
+        let storageRoot = documents.appendingPathComponent(storageFolderName, isDirectory: true)
+        guard provision else {
+            return CloudSetupStatus(
+                state: .ready,
+                title: "iCloud 容器可访问",
+                detail: "已找到 iCloud Drive / CodeTime。",
+                containerURL: container,
+                storageRoot: storageRoot,
+                passedChecks: passed
+            )
+        }
+
+        // Create + write-probe: a container that cannot be written is not
+        // "ready", and enabling it would fail later during the first upload.
+        let manager = CloudSetupFileManager(value: fileManager)
+        do {
+            try await CloudProviderIO.run(
+                lane: .fileCoordination,
+                timeout: CloudProviderIO.defaultFileTimeout
+            ) {
+                let fileManager = manager.value
                 try fileManager.createDirectory(at: storageRoot, withIntermediateDirectories: true)
                 let probeURL = storageRoot.appendingPathComponent(
                     ".codetime-setup-\(UUID().uuidString.prefix(8)).txt"
@@ -215,26 +248,26 @@ public enum CloudSetupService {
                 guard readBack == payload else {
                     throw CocoaError(.fileReadCorruptFile)
                 }
-            } catch {
-                return CloudSetupStatus(
-                    state: .notWritable,
-                    title: "iCloud 备份目录不可写",
-                    detail: "无法在 iCloud Drive/CodeTime 创建文件：\(error.localizedDescription)。请检查磁盘空间或 iCloud 权限后重试。",
-                    containerURL: container,
-                    storageRoot: storageRoot,
-                    passedChecks: passed
-                )
             }
-            passed.append("备份目录可读写")
+        } catch {
             return CloudSetupStatus(
-                state: .ready,
-                title: "iCloud 目录可读写",
-                detail: "本地读写检查通过。可用上传检测确认 iCloud 同步。",
+                state: .notWritable,
+                title: "iCloud 备份目录不可写",
+                detail: "无法在 iCloud Drive/CodeTime 创建文件：\(error.localizedDescription)。请检查磁盘空间或 iCloud 权限后重试。",
                 containerURL: container,
                 storageRoot: storageRoot,
                 passedChecks: passed
             )
-        }.value
+        }
+        passed.append("备份目录可读写")
+        return CloudSetupStatus(
+            state: .ready,
+            title: "iCloud 目录可读写",
+            detail: "本地读写检查通过。可用上传检测确认 iCloud 同步。",
+            containerURL: container,
+            storageRoot: storageRoot,
+            passedChecks: passed
+        )
     }
 
     public static func uploadDiagnostics(_ write: @escaping @Sendable (String) -> Void) -> ICloudUploadDiagnostics {

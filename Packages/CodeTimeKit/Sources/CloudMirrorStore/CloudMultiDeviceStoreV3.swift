@@ -15,13 +15,19 @@ public actor CloudMultiDeviceStoreV3: CloudObjectSource {
     private let tracker: CloudUploadTracking
     private let eviction: ICloudEvictionManager?
     private let leaseManager: LocalCopyLeaseManager
+    private let nodePackInventory: (any CloudNodePackInventory)?
     private let cloudAccess: CloudAccessCoordinator
     /// A device list is a cache with a short lifetime, not a session constant:
     /// another Mac may come online, be reset, or disappear while this process runs.
     private let deviceListTTL: TimeInterval
     private var deviceIDs: [String]?
     private var deviceListLoadedAt: Date?
+    // Rebuilding the store for every directory discards the pack index and
+    // splits a single traversal into thousands of independent eviction queues.
+    private var readers: [String: CloudObjectStoreV3] = [:]
+    private var readerOrder: [String] = []
     private var snapshotDevices: [String: String] = [:]
+    private var nodeDevices: [String: String] = [:]
 
     public init(
         root: URL,
@@ -32,6 +38,7 @@ public actor CloudMultiDeviceStoreV3: CloudObjectSource {
         tracker: CloudUploadTracking = NoopUploadTracker(),
         eviction: ICloudEvictionManager? = nil,
         leaseManager: LocalCopyLeaseManager = LocalCopyLeaseManager(),
+        nodePackInventory: (any CloudNodePackInventory)? = nil,
         deviceListTTL: TimeInterval = 60
     ) {
         self.init(
@@ -40,7 +47,8 @@ public actor CloudMultiDeviceStoreV3: CloudObjectSource {
                 current: RepositoryKeyMaterial(mode: keyMode, masterKey: masterKey)
             ),
             access: access, tracker: tracker, eviction: eviction,
-            leaseManager: leaseManager, deviceListTTL: deviceListTTL
+            leaseManager: leaseManager, nodePackInventory: nodePackInventory,
+            deviceListTTL: deviceListTTL
         )
     }
 
@@ -52,6 +60,7 @@ public actor CloudMultiDeviceStoreV3: CloudObjectSource {
         tracker: CloudUploadTracking = NoopUploadTracker(),
         eviction: ICloudEvictionManager? = nil,
         leaseManager: LocalCopyLeaseManager = LocalCopyLeaseManager(),
+        nodePackInventory: (any CloudNodePackInventory)? = nil,
         deviceListTTL: TimeInterval = 60
     ) {
         self.root = root
@@ -61,6 +70,7 @@ public actor CloudMultiDeviceStoreV3: CloudObjectSource {
         self.tracker = tracker
         self.eviction = eviction
         self.leaseManager = leaseManager
+        self.nodePackInventory = nodePackInventory
         self.cloudAccess = CloudAccessCoordinator(
             access: access,
             tracker: tracker,
@@ -72,15 +82,24 @@ public actor CloudMultiDeviceStoreV3: CloudObjectSource {
     }
 
     private func store(deviceID: String) -> CloudObjectStoreV3 {
-        CloudObjectStoreV3(
+        readerOrder.removeAll { $0 == deviceID }
+        readerOrder.append(deviceID)
+        if let reader = readers[deviceID] { return reader }
+        let reader = CloudObjectStoreV3(
             root: root,
             deviceID: deviceID,
             keyRing: keyRing,
             access: access,
             tracker: tracker,
             eviction: eviction,
-            leaseManager: leaseManager
+            leaseManager: leaseManager,
+            nodePackInventory: nodePackInventory
         )
+        readers[deviceID] = reader
+        if readerOrder.count > 2 {
+            readers.removeValue(forKey: readerOrder.removeFirst())
+        }
+        return reader
     }
 
     /// Re-reads the device directory. A failure never replaces a usable cached
@@ -112,6 +131,11 @@ public actor CloudMultiDeviceStoreV3: CloudObjectSource {
             if rhs == localDeviceID { return false }
             return lhs < rhs
         }
+        let active = Set(ids)
+        readers = readers.filter { active.contains($0.key) }
+        readerOrder.removeAll { !active.contains($0) }
+        snapshotDevices = snapshotDevices.filter { active.contains($0.value) }
+        nodeDevices = nodeDevices.filter { active.contains($0.value) }
         deviceIDs = ids
         deviceListLoadedAt = Date()
     }
@@ -122,6 +146,9 @@ public actor CloudMultiDeviceStoreV3: CloudObjectSource {
         deviceIDs = nil
         deviceListLoadedAt = nil
         snapshotDevices.removeAll()
+        nodeDevices.removeAll()
+        readers.removeAll()
+        readerOrder.removeAll()
     }
 
     /// Last successfully observed list, for diagnostics. Never triggers I/O.
@@ -174,10 +201,25 @@ public actor CloudMultiDeviceStoreV3: CloudObjectSource {
     }
 
     public func readNode(_ nodeID: String) async throws -> DirectoryNode {
+        try await readNode(nodeID, near: nil)
+    }
+
+    public func readNode(_ nodeID: String, near timestamp: Date?) async throws -> DirectoryNode {
         var firstError: Error?
-        for device in try await deviceIDs() {
+        if let device = nodeDevices[nodeID] {
             do {
-                return try await store(deviceID: device).readNode(nodeID)
+                return try await store(deviceID: device).readNode(nodeID, near: timestamp)
+            } catch {
+                nodeDevices.removeValue(forKey: nodeID)
+                firstError = error
+            }
+        }
+        for device in try await deviceIDs() {
+            if nodeDevices[nodeID] == device { continue }
+            do {
+                let node = try await store(deviceID: device).readNode(nodeID, near: timestamp)
+                nodeDevices[nodeID] = device
+                return node
             } catch {
                 firstError = firstError ?? error
             }

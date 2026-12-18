@@ -108,12 +108,20 @@ public struct V3GCReport: Sendable, Equatable {
     }
 }
 
-public enum V3GCError: Error, Sendable, Equatable {
+public enum V3GCError: LocalizedError, Sendable, Equatable {
     /// A condition where deleting anything could destroy a live version.
     case unsafe(String)
     case awaitingDevices([String])
     case graceNotElapsed(until: Date)
     case planChanged(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unsafe(let reason), .planChanged(let reason): return reason
+        case .awaitingDevices(let devices): return "云端清理仍在等待 \(devices.count) 台设备确认"
+        case .graceNotElapsed(let until): return "云端清理宽限期尚未结束，截止时间为 \(until.formatted())"
+        }
+    }
 
     public var diagnosticCode: String {
         switch self {

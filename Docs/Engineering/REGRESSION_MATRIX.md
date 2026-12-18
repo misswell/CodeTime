@@ -159,6 +159,7 @@
 | CT-152 | `testCT152_FileIndexReplacementLeavesNoGhosts` | v3 本地索引：扫描替换无残留、块索引、快照状态、待上传计数、缓存与迁移日志 | 是 | 否 |
 | CT-153 | `testCT153_ScanAppliesExclusionsAndKeepsStructure` | 项目扫描：排除规则、符号链接不跟随、增量变化集、不可读子树如实标记 | 是 | 否 |
 | CT-154 | `testCT154_FirstBackupPublishesInOrderAndIsReadable` | 云优先引擎端到端：发布顺序、增量复用、历史不可变、跨文件去重 | 是 | 否 |
+| CT-154b | `testLongPreflightRefreshesAtomicallyReplacedGitIndex` | 云端预检达到 30 秒时重扫一次并重新校验目录限额，Git 原子替换、新增、删除均反映到新快照，保留历史。实机检查 solo 长预检后的提交 | 是 | 否 |
 | CT-155 | `testCT155_FullProjectRestoreIsBitForBit` | 按需恢复：staging、逐文件校验、单文件/目录范围、路径穿越拒绝、失败不触碰目标 | 是 | 否 |
 | CT-156 | `testCT156_CacheStoresReadsAndEvictsLRUWithinBudget` | 缓存预算/固定条目/越界拒绝 + iCloud 本地副本驱逐的确认与失败上报 | 是 | 否 |
 | CT-157 | `testCT157_PackFormatRoundTripsEveryObject` | 不可变对象包：格式往返、越界/重复/截断拒绝、引擎打包并恢复 | 是 | 否 |
@@ -224,6 +225,8 @@
 | CT-217 | `testCT217_ConcurrentReadersKeepCopyUntilLastRelease` | 最后一个读者释放后才可驱逐 | 是 | 否 |
 | CT-218 | `testCT218_WriterExcludesReadersAndEviction` | 写租约排除读者与驱逐 | 是 | 否 |
 | CT-219 | `testCT219_CoordinatedReadEvictsOnlyAfterLastReader` | 协调读取结束后安全驱逐 | 是 | 否 |
+| CT-219b | `testScheduledReadEvictionWaitsUntilEveryFileProviderReadHasFinished`、`testEvictionBatchExcludesReadsForEveryURLAccessedByFileProvider` | 生产定时驱逐和手动 flush 都必须等待所有 FileProvider 读取结束，再回收本地副本 | 是 | 否 |
+| CT-219c | `testEvictionBatchWaiterResumesOnlyAfterLastConcurrentRead`、`testQueuedEvictionBatchesAreExclusiveAndMakeProgress` | 等待读取恢复后计数归零，多个回收批次互斥并可继续。实机复查连续备份后的本地占用 | 是 | 否 |
 | CT-220 | `testCT220_PackIDMismatchRejected` | Pack ID 哈希不匹配拒绝 | 是 | 否 |
 | CT-221 | `testCT221_DuplicateObjectIDRejected` | 重复 Object ID 拒绝 | 是 | 否 |
 | CT-222 | `testCT222_OverlappingRangesRejected` | 重叠数据区拒绝 | 是 | 否 |
@@ -324,6 +327,11 @@
 | CT-317 | `testCT317_RecoveryReportsInterruptedDownloadsMissingNodesAndCorruptPacks` | 单独验证占位下载、访问中断、缺失节点与损坏 Pack | 是 | 否 |
 | CT-318 | `testCT318_RecoveryReportsProviderEnumerationFailure` | 云端目录访问错误可见 | 是 | 否 |
 | CT-319 | `testCT319_ReuseReceiptSurvivesReopenAndRejectsSameSizeReplacement` | 复用记录可重开，数据修订变更触发完整校验 | 是 | 否 |
+| CT-319b | `testUnchangedOrOlderReceiptSkipsSQLiteUpdate` | 复用时相同或较旧的校验时间不更新 SQLite 行，较新的校验仍可写入。实机复查增量备份耗时 | 是 | 否 |
+| CT-319c | `testConfirmedEvictionPreservesOnlyMatchingReceiptAndOriginalAge` | 仅本次已确认释放且身份、大小、修改时间未变时沿用原校验时间，其他版本重新校验。实机检查后续增量下载量 | 是 | 否 |
+| CT-319d | `testScheduledScanRespectsBackupBackoffButNotUploadBackoff` | 备份等待重试时定时器不重复启动全量扫描，上传重试不阻塞备份。实机核对重试间隔 | 是 | 否 |
+| CT-319e | `testBusyBackupDoesNotStarveUploadsOrDuplicateRetries` | 备份忙时过滤重试、延后定时校验，空闲时每个项目每轮最多重试一次，上传任务仍可出队。实机检查忙碌期间日志及磁盘 | 是 | 否 |
+| CT-319f | `testDelayedEvictionCoalescesRechecksUploadAndRespectsPins` | 释放失败 512/255 合并后延迟 30 秒再尝试一轮，最多 64 项，重查上传状态和使用锁，不递归重试。实机检查下次发布日志 | 是 | 否 |
 | CT-320 | `testCT320_HandWrittenScenarioJSONAndAlteredLogAreRejected` | 发布门禁校验候选与运行日志 | 是 | 否 |
 | CT-321 | `testCT321_TransientProviderErrorIsRetriedUntilUploaded` | Provider 首次 4355 不得提前中止，确认前保持 fail-closed | 是 | 否 |
 | CT-322 | `testCT322_StaleProviderErrorRequiresStableMetadataQueryConfirmation` | stale URL 元数据仅在稳定、一致的第二来源确认后放行 | 是 | 否 |
@@ -340,6 +348,23 @@
 |---|---|---|
 | `testDirectoryEntryLimitIsCheckedBeforeAnyUpload`、`testDirectoryByteLimitRejectsBeforeReadingLargeSparseFile` | 文件数或元数据预算超限时，在读取内容和写对象、Pack 或节点前拒绝备份。保留预算边界检查 | Release 极宽目录压力测试 |
 | `testInitialBulkIndexImportRollsBackAndRestoresWAL`、`testFullSQLiteImportPreservesPriorIndexAndPendingRecord` | 首次批量事务被打断或磁盘额度耗尽时，回滚索引、保留待修复记录；重试后提交，并核对日志模式 | 百万文件采样和实际 APFS 写满专项 |
-| `testNextBackupRetriesCommittedIndexAfterTransientFailure`、`testV3ConfirmedCommitSurvivesRealProcessDeathBeforeIndexImport` | 已确认 Commit 的本地导入失败后，下次备份前或重启时重建索引。原快照仅发布一次 | 签名包联网恢复 |
+| `testNextBackupRetriesCommittedIndexAfterTransientFailure`、`testNewBackupWaitsForIndexRecoveryBeforeChoosingParent`、`testV3ConfirmedCommitSurvivesRealProcessDeathBeforeIndexImport` | 已确认 Commit 的本地导入失败后，下次备份前或重启时重建索引。新快照必须等恢复完成后再选父快照，避免形成 `parentSnapshotID == nil` 的并行链。原快照仅发布一次 | 签名包联网恢复 |
 | `CloudMirrorRegressionTests`、`CloudSetupRegressionTests`、`Scripts/icloud_preflight.sh` | 自检沿用生产写入与 Provider 确认链；4355 仅在文件名收窄、精确 URL 且稳定上传完成的 metadata fallback 下放行 | Developer ID 签名包真实 iCloud 上传、驱逐、重下载和单 Mac 往返 |
 | `Scripts/check_v3_performance.py --require-disk-high-water` | 首次和增量 Release 运行均要提供完整磁盘高水位证据，SQLite 目录超过 250 MB 或 1 GB 时失败 | 候选 SHA 的 10 万与百万文件工作流 |
+| `testVerificationWaitsForPendingPublicationAndStillDetectsMissingCommit` | 最新快照仍在发布时，手动校验显示等待，定时校验和清理延后 5 分钟，手动清理不执行删除。无待发布记录时缺失提交仍报错，发布后重试校验 | 单 Mac 观察待发布期间的校验和下次调度 |
+| `testEvictionRetryRequiresFreshUploadConfirmation`、`testCT156_EvictionFailureIsReportedNotSwallowed` | 本地副本释放遇到错误时重新核实上传状态，立即重试一次。未确认上传时跳过，持续失败记录错误码 | 签名包核对真实 iCloud 发布后的副本占用与日志 |
+| `testReadEvictionIsCoalescedOffTheReadPath` | 普通读取返回时不等待 FileProvider 驱逐；一秒窗口内的相邻读取合并为一次后台驱逐，显式写入确认仍同步完成 | 签名包完整校验期间观察 CPU、FileProvider 等待和本地副本回落 |
+| `testCoordinatedReadOfMaterializedFileDoesNotWaitForDownloadConfirmation` | 已有本地字节的 iCloud 文件直接协调读取；仅无本地字节的占位文件等待下载，避免启动读取 `format.json` 时卡住五分钟 | 签名包冷启动与 `--once` 调度读取真实 iCloud 元数据 |
+| `testCT161_ServiceBacksUpBrowsesRestoresAndReportsSpace` | v3 首页摘要从本地索引读取块数、字节、已发布快照和最近校验时间，不遍历或创建旧 v2 `devices` 目录 | 单 Mac 在发布和校验并发时观察首页响应及 iCloud 请求 |
+| `testMultiDeviceTraversalReusesPackButRejectsReplacementAndDeletion` | 跨设备读取 64 个同包节点仅枚举和读取一次，替换、删除旧包不命中 | 实机核对 iCloud 下载量及校验耗时 |
+| `testSchedulerRunsOneMaintenanceTaskAndDrainsOnStop`、`testVerificationCanYieldBetweenCloudReadsWithoutReportingFalseCorruption` | 后台校验不阻塞调度，备份优先，停止时等待退出，不将取消记成损坏 | 实机检查定时校验期间的自动备份及退出 |
+| `testTimelineUsesCommittedRootsAndReusesOfflineListingsWithoutAuthorizingRestore` | 两个版本各自的目录在离线重启后仍可浏览，索引不能代替提交校验 | 切换时间与目录时检查预览和所选路径 |
+| `testTimelineFolderRestoreExportsOnlySelectedSubtree` | 仅将选中文件夹及其内容导出，保留相对路径 | 检查项目页、恢复记录页和时间机器的恢复入口 |
+| `testTimelineIndexTrimsOldPagesAndRejectsCorruption` | 目录索引超出容量后淘汰旧记录，校验失败则回源 | 本地数据增长检查 |
+| `testReadCoordinationRetryIsBoundedAndNeverReplaysAnAccessor` | FileProvider 暂不可用时只重试尚未进入读取回调的协调请求，缺失文件和已执行操作不重放 | 用真实云盘确认断连与恢复 |
+| `testUnavailableProviderDoesNotDeclareCorruptionOrRefetchCommit` | 云端读取失败不产生错误的损坏判定，恢复后可重新校验，解析时复用同一提交 | 观察定时校验重试与云端故障日志 |
+| `testConfirmedCloudUploadDefersReleaseAndRechecksFreshMetadata` | 上传后异步合并本地释放请求，释放前再次检查上传状态和使用锁 | 观察 512 警告、实际占用和调度 |
+| `testTimelineSearchIsOfflineVersionScopedAndReportsMissingPages`、`testSnapshotSearchStopsBeforeReadingBeyondDirectoryOrTimeBudget` | 本机索引搜索按版本隔离，标示缺页和结果上限，全快照搜索限制目录、深度与时长 | 检查同名文件、取消搜索及超过 2 MiB 的预览说明 |
+| `CloudProviderIOTests` | 阻塞的 FileProvider 元数据与文件协调调用只占用有界后台队列。协作线程池保持可响应，查询在超时或取消后及时返回，不因同步 XPC 卡死日志和调度 | 安装候选包后观察 solo 发布期间日志持续推进、CPU/线程数与 Provider 超时记录 |
+| `testFreshDurableReceiptAvoidsSecondProviderSweep`、`testDurableReceiptsExpireAfterFifteenMinutes`、`testUploadObservationCollectsSizeInSingleProviderQuery` | 同一次扫描预检已确认的对象引用在 15 分钟内供 Commit 屏障复用，过期后重新查询；上传状态与文件大小合并为一次元数据读取，降低 FileProvider 并发风暴 | 核对真实 iCloud 新方案的本地快照发布日志与 iCloud commit/manifest 探针 |
+| `testPlaceholderTimeoutDefersNodeVerificationAndAllowsRetry` | iCloud 目录节点下载超时应推迟校验，恢复后可重读，已读到的损坏数据仍须报错 | 实机观察定时校验超时后 15 分钟重试及后续校验结果 |

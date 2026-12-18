@@ -26,6 +26,8 @@ final class InMemoryCloud: CloudObjectSink, CloudObjectSource, @unchecked Sendab
     private(set) var hiddenCommits: [String: [String: SnapshotCommit]] = [:]
     /// Test hook: make every GC enumeration throw.
     var failEnumeration = false
+    var manifestUnavailable = false
+    private(set) var commitReadCount = 0
     /// Test hook: make node/pack/object deletion throw.
     var failDeletes = false
     private(set) var readPackCount = 0
@@ -131,6 +133,7 @@ final class InMemoryCloud: CloudObjectSink, CloudObjectSource, @unchecked Sendab
 
     func readManifestPayload(projectID: UUID, snapshotID: String) async throws -> Data {
         lock.lock(); defer { lock.unlock() }
+        if manifestUnavailable { throw CloudReadUnavailable("test") }
         guard let payload = manifests[snapshotID] else { throw Failure.commitMissing(snapshotID) }
         return payload
     }
@@ -146,6 +149,7 @@ final class InMemoryCloud: CloudObjectSink, CloudObjectSource, @unchecked Sendab
 
     func readCommit(projectID: UUID, snapshotID: String) async throws -> SnapshotCommit? {
         lock.lock(); defer { lock.unlock() }
+        commitReadCount += 1
         return commits[snapshotID]
     }
 
@@ -550,10 +554,18 @@ extension InMemoryIndex: ChunkCacheIndex {
         cache[entry.key] = entry
     }
 
-    func cacheEntries(pinned: Bool?, limit: Int) async throws -> [CacheEntryV3] {
+    func cacheEntries(pinned: Bool?, after cursor: CacheEntryV3?, limit: Int) async throws -> [CacheEntryV3] {
         lock.lock(); defer { lock.unlock() }
-        let values = cache.values.filter { pinned == nil || $0.pinned == pinned }
-        return Array(values.sorted { $0.lastAccessedAt < $1.lastAccessedAt }.prefix(limit))
+        let values = cache.values.filter { entry in
+            (pinned == nil || entry.pinned == pinned)
+                && (cursor.map { (entry.lastAccessedAt, entry.key) > ($0.lastAccessedAt, $0.key) } ?? true)
+        }
+        return Array(values.sorted { ($0.lastAccessedAt, $0.key) < ($1.lastAccessedAt, $1.key) }.prefix(limit))
+    }
+
+    func pinnedCacheEntryCount() async throws -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return cache.values.filter(\.pinned).count
     }
 
     func removeCacheEntry(_ key: String) async throws {

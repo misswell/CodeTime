@@ -1,5 +1,6 @@
 import XCTest
 import Foundation
+import os
 @testable import BackupEngine
 @testable import SharedModels
 @testable import CloudMirrorStore
@@ -51,10 +52,16 @@ final class RemoteReuseSafetyTests: XCTestCase {
     final class InaccessibleSink: CloudObjectSink, @unchecked Sendable {
         let base: InMemoryCloud
         let inaccessibleID: String
+        private let isInaccessible: @Sendable () -> Bool
 
-        init(base: InMemoryCloud, inaccessibleID: String) {
+        init(
+            base: InMemoryCloud,
+            inaccessibleID: String,
+            isInaccessible: @escaping @Sendable () -> Bool = { true }
+        ) {
             self.base = base
             self.inaccessibleID = inaccessibleID
+            self.isInaccessible = isInaccessible
         }
 
         func hasObject(_ objectID: String) async throws -> Bool {
@@ -81,7 +88,7 @@ final class RemoteReuseSafetyTests: XCTestCase {
         }
 
         func objectState(_ objectID: String) async throws -> CloudObjectState {
-            if objectID == inaccessibleID {
+            if objectID == inaccessibleID && isInaccessible() {
                 return .inaccessible("metadata unavailable")
             }
             return try await base.objectState(objectID)
@@ -488,5 +495,32 @@ final class RemoteReuseSafetyTests: XCTestCase {
             // expected: fail closed
         }
         XCTAssertNil(cloud.commits["second"])
+    }
+
+    func testTemporarilyInaccessibleObjectIsRecheckedBeforePublishing() async throws {
+        let project = try makeProject()
+        let cloud = InMemoryCloud()
+        let index = InMemoryIndex()
+        let matcher = ExclusionMatcher(rules: [])
+        _ = try await engine(sink: cloud, index: index).run(
+            projectID: projectID, root: project, matcher: matcher, snapshotID: "first"
+        )
+        let known = try await index.fileNodes(projectID: projectID)
+        let objectID = try XCTUnwrap(known.first?.chunks.first?.objectID)
+        let unavailable = OSAllocatedUnfairLock(initialState: true)
+        let sink = InaccessibleSink(base: cloud, inaccessibleID: objectID) {
+            unavailable.withLock { flag in
+                defer { flag = false }
+                return flag
+            }
+        }
+
+        let report = try await engine(sink: sink, index: index).run(
+            projectID: projectID, root: project, matcher: matcher, snapshotID: "second"
+        )
+
+        XCTAssertTrue(report.committed)
+        XCTAssertNotNil(cloud.commits["second"])
+        XCTAssertEqual(report.objectsUploaded, 0)
     }
 }

@@ -122,6 +122,12 @@ struct ProjectCard: View {
                 Spacer()
 
                 HStack(spacing: 8) {
+                    Button("浏览与恢复") {
+                        Task { await model.loadWorkspace(projectID: project.id) }
+                    }
+                    .controlSize(.small)
+                    .help("在时间机器中选择历史版本并恢复副本")
+
                     Toggle("", isOn: Binding(
                         get: { project.enabled },
                         set: { value in Task { await model.toggleProject(project, enabled: value) } }

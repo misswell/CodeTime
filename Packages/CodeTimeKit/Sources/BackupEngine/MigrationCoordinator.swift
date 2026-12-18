@@ -149,122 +149,118 @@ public struct BackupMigrationCoordinator: Sendable {
         }
     }
 
-    /// Runs (or resumes) the migration. Idempotent: steps already proven by the
-    /// journal are skipped, so a crash between publish and verify never re-uploads
-    /// and never deletes early.
+    /// Resumes uploads and baselines, then revalidates both proofs before release.
     public func run(
         consent: MigrationConsent = .default,
-        isCancelled: @Sendable () -> Bool = { false }
+        isCancelled: @Sendable () -> Bool = { false },
+        activateNativeEngine: @Sendable () async throws -> Void = {}
     ) async -> MigrationStatus {
-        let state: LegacyRepositoryState
+        var phase = MigrationPhase.legacyDetected
+        var bytes: Int64 = 0
+        var failure = "无法检查旧备份"
         do {
-            state = try await probe.inspectLegacy()
-        } catch {
-            return await block("无法检查旧备份：\(error)", bytes: 0)
-        }
+            let state = try await probe.inspectLegacy()
+            bytes = state.localBytes
+            if !state.hasLegacy {
+                try await persist(.complete)
+                return MigrationStatus(phase: .complete, detail: "没有旧版备份需要迁移")
+            }
 
-        if !state.hasLegacy {
-            try? await journal.appendMigrationEvent(
-                MigrationJournalEntryV3(phase: MigrationPhase.complete.rawValue, updatedAt: clock())
-            )
-            return MigrationStatus(phase: .complete, detail: "没有旧版备份需要迁移")
-        }
-
-        let recorded = (try? await journal.latestMigrationPhase())
-            .flatMap(MigrationPhase.init(rawValue:))
-        var phase = recorded ?? .legacyDetected
-
-        // 1. Publish the legacy repository to the cloud (must be idempotent).
-        if phase.rank < MigrationPhase.legacyCloudVerified.rank {
-            if isCancelled() { return MigrationStatus(phase: phase, detail: "已取消", resumeAfterPhase: phase) }
-            phase = .legacyCloudPublishing
-            try? await journal.appendMigrationEvent(
-                MigrationJournalEntryV3(phase: phase.rawValue, updatedAt: clock())
-            )
-            do {
+            failure = "无法读取迁移日志"
+            let recorded = try await journal.latestMigrationPhase().flatMap(MigrationPhase.init(rawValue:))
+            try checkCancellation(isCancelled)
+            if let recorded, recorded.rank >= MigrationPhase.legacyCloudVerified.rank {
+                failure = "旧备份云端校验出错"
+                if try await probe.verifyLegacyCloud() {
+                    phase = .legacyCloudVerified
+                }
+            }
+            if phase != .legacyCloudVerified {
+                failure = "旧备份上传未能完成"
+                try await persist(.legacyCloudPublishing)
+                phase = .legacyCloudPublishing
                 try await probe.publishLegacyToCloud()
-            } catch CodeTimeError.repositoryBusy {
-                // The publish lock is held for a whole iCloud upload. Say which
-                // task holds it and what to do, instead of echoing the bare
-                // lock name back at someone who cannot act on it.
-                return await block(
-                    "旧备份上传未能完成：有备份正在等待 iCloud 确认上传。"
-                        + "请等该备份结束后再点「开始迁移」，迁移会从当前进度继续，不会重传已完成的部分。",
-                    bytes: state.localBytes
-                )
-            } catch {
-                return await block("旧备份上传未能完成：\(error)", bytes: state.localBytes)
-            }
-            do {
+                try checkCancellation(isCancelled)
+                failure = "旧备份云端校验出错"
                 guard try await probe.verifyLegacyCloud() else {
-                    return await block("旧备份云端校验未通过，已停止迁移", bytes: state.localBytes)
+                    return await block("旧备份云端校验未通过，已停止迁移", bytes: bytes)
                 }
-            } catch {
-                return await block("旧备份云端校验出错：\(error)", bytes: state.localBytes)
+                try await persist(.legacyCloudVerified)
+                phase = .legacyCloudVerified
             }
-            phase = .legacyCloudVerified
-            try? await journal.appendMigrationEvent(
-                MigrationJournalEntryV3(phase: phase.rawValue, updatedAt: clock())
-            )
-        }
 
-        // 2. Create the native v3 baseline and prove it.
-        if phase.rank < MigrationPhase.nativeBaselineVerified.rank {
-            if isCancelled() { return MigrationStatus(phase: phase, detail: "已取消", resumeAfterPhase: phase) }
+            try checkCancellation(isCancelled)
+            failure = "新格式基线出错"
+            try await persist(.nativeBaselineUploading)
             phase = .nativeBaselineUploading
-            try? await journal.appendMigrationEvent(
-                MigrationJournalEntryV3(phase: phase.rawValue, updatedAt: clock())
-            )
-            do {
-                guard try await probe.createNativeBaseline() else {
-                    return await block("新格式基线创建失败，已停止迁移", bytes: state.localBytes)
-                }
-                guard try await probe.verifyNativeBaseline() else {
-                    return await block("新格式基线校验未通过，已停止迁移", bytes: state.localBytes)
-                }
-            } catch {
-                return await block("新格式基线出错：\(error)", bytes: state.localBytes)
+            guard try await probe.createNativeBaseline() else {
+                return await block("新格式基线创建失败，已停止迁移", bytes: bytes)
             }
+            try checkCancellation(isCancelled)
+            guard try await probe.verifyNativeBaseline() else {
+                return await block("新格式基线校验未通过，已停止迁移", bytes: bytes)
+            }
+            try await persist(.nativeBaselineVerified)
             phase = .nativeBaselineVerified
-            try? await journal.appendMigrationEvent(
-                MigrationJournalEntryV3(phase: phase.rawValue, updatedAt: clock())
-            )
-        }
 
-        // 3. Release the legacy local repository. This is the point of the
-        // migration: the cloud holds the history and this Mac keeps only the
-        // index and a bounded cache. Stopping here for a second confirmation
-        // would leave the disk full and the promise unmet.
-        if !consent.releaseLegacyLocalSpace {
-            try? await journal.appendMigrationEvent(
-                MigrationJournalEntryV3(phase: MigrationPhase.legacyLocalCleanupPending.rawValue, updatedAt: clock())
-            )
-            return MigrationStatus(
-                phase: .legacyLocalCleanupPending,
-                detail: "已保留旧本地仓库 \(state.localBytes) 字节（调用方要求保留）",
-                requiresUserAction: false,
-                legacyLocalBytes: state.localBytes
-            )
-        }
-
-        do {
-            try await probe.cleanupLegacyLocal()
+            try checkCancellation(isCancelled)
+            failure = "无法保存 v3 引擎模式"
+            try await activateNativeEngine()
+            phase = .legacyLocalCleanupPending
+            try await persist(phase)
+            guard consent.releaseLegacyLocalSpace else {
+                return MigrationStatus(
+                    phase: phase, detail: "已保留旧本地仓库 \(bytes) 字节（调用方要求保留）",
+                    legacyLocalBytes: bytes
+                )
+            }
+            try checkCancellation(isCancelled)
+            do {
+                try await probe.cleanupLegacyLocal()
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                let detail = "释放旧本地仓库失败，清理待重试：\(error.localizedDescription)"
+                try await persist(.legacyLocalCleanupPending, detail: detail)
+                return MigrationStatus(phase: phase, detail: detail, legacyLocalBytes: bytes)
+            }
+            try await persist(.complete)
+            return MigrationStatus(phase: .complete, detail: "迁移完成", legacyLocalBytes: 0)
         } catch {
-            return await block("释放旧本地仓库失败：\(error)", bytes: state.localBytes)
+            if error is CancellationError || isCancelled() || Task.isCancelled {
+                return MigrationStatus(phase: phase, detail: "已取消", resumeAfterPhase: phase)
+            }
+            if case CodeTimeError.repositoryBusy = error, phase == .legacyCloudPublishing {
+                return await block(
+                    "旧备份上传未能完成：有备份正在等待 iCloud 确认上传。请等该备份结束后再重新尝试迁移。",
+                    bytes: bytes
+                )
+            }
+            return await block("\(failure)：\(error.localizedDescription)", bytes: bytes)
         }
-        try? await journal.appendMigrationEvent(
-            MigrationJournalEntryV3(phase: MigrationPhase.complete.rawValue, updatedAt: clock())
+    }
+
+    private func checkCancellation(_ isCancelled: @Sendable () -> Bool) throws {
+        try Task.checkCancellation()
+        if isCancelled() { throw CancellationError() }
+    }
+
+    private func persist(_ phase: MigrationPhase, detail: String = "") async throws {
+        try await journal.appendMigrationEvent(
+            MigrationJournalEntryV3(phase: phase.rawValue, updatedAt: clock(), detail: detail)
         )
-        return MigrationStatus(phase: .complete, detail: "迁移完成", legacyLocalBytes: 0)
     }
 
     private func block(_ detail: String, bytes: Int64) async -> MigrationStatus {
-        try? await journal.appendMigrationEvent(
-            MigrationJournalEntryV3(phase: MigrationPhase.blocked.rawValue, updatedAt: clock(), detail: detail)
-        )
+        var reportedDetail = detail
+        do {
+            try await persist(.blocked, detail: detail)
+        } catch {
+            reportedDetail += "；无法写入阻塞日志：\(error.localizedDescription)"
+        }
         return MigrationStatus(
             phase: .blocked,
-            detail: detail,
+            detail: reportedDetail,
             requiresUserAction: true,
             legacyLocalBytes: bytes
         )

@@ -62,10 +62,13 @@ final class MigrationCoordinatorTests: XCTestCase {
     final class FakeJournal: MigrationJournaling, @unchecked Sendable {
         var phases: [String] = []
         var records: [UUID: MigrationRecordV3] = [:]
+        var failWriting: MigrationPhase?
+        var failWritingRecord = false
         private let lock = NSLock()
 
         func appendMigrationEvent(_ entry: MigrationJournalEntryV3) async throws {
             lock.lock(); defer { lock.unlock() }
+            if entry.phase == failWriting?.rawValue { throw CocoaError(.fileWriteOutOfSpace) }
             phases.append(entry.phase)
         }
 
@@ -76,6 +79,7 @@ final class MigrationCoordinatorTests: XCTestCase {
 
         func upsertMigrationRecord(_ record: MigrationRecordV3) async throws {
             lock.lock(); defer { lock.unlock() }
+            if failWritingRecord { throw CocoaError(.fileWriteOutOfSpace) }
             records[record.projectID] = record
         }
 
@@ -104,12 +108,12 @@ final class MigrationCoordinatorTests: XCTestCase {
         let projectID = UUID()
         let sourceID = "kopia-repo-1"
         let first = MigrationBaselineRegistry(journal: journal)
-        await first.ensurePending(projectID: projectID, sourceRepositoryID: sourceID)
+        try await first.ensurePending(projectID: projectID, sourceRepositoryID: sourceID)
         var stored = try await journal.migrationRecord(projectID: projectID)
         XCTAssertEqual(stored?.state, .pending)
         XCTAssertNil(stored?.baselineSnapshotID)
 
-        await first.record("snap-baseline", projectID: projectID, sourceRepositoryID: sourceID)
+        try await first.record("snap-baseline", projectID: projectID, sourceRepositoryID: sourceID)
         stored = try await journal.migrationRecord(projectID: projectID)
         XCTAssertEqual(stored?.state, .baselineCreated)
         XCTAssertEqual(stored?.baselineSnapshotID, "snap-baseline")
@@ -121,15 +125,15 @@ final class MigrationCoordinatorTests: XCTestCase {
         // A new process must reuse the persisted baseline, not invent a second
         // migration identity.
         let second = MigrationBaselineRegistry(journal: journal)
-        await second.ensurePending(projectID: projectID, sourceRepositoryID: sourceID)
+        try await second.ensurePending(projectID: projectID, sourceRepositoryID: sourceID)
         let resumed = await second.record(projectID: projectID)
         XCTAssertEqual(resumed?.baselineSnapshotID, "snap-baseline")
         XCTAssertEqual(resumed?.state, .baselineCreated)
 
-        await second.markVerified(projectID: projectID, sourceRepositoryID: sourceID)
+        try await second.markVerified(projectID: projectID, sourceRepositoryID: sourceID)
         stored = try await journal.migrationRecord(projectID: projectID)
         XCTAssertEqual(stored?.state, .baselineVerified)
-        await second.markCompleted(projectID: projectID, sourceRepositoryID: sourceID)
+        try await second.markCompleted(projectID: projectID, sourceRepositoryID: sourceID)
         stored = try await journal.migrationRecord(projectID: projectID)
         XCTAssertEqual(stored?.state, .completed)
     }
@@ -220,7 +224,7 @@ final class MigrationCoordinatorTests: XCTestCase {
 
         XCTAssertEqual(status.phase, .complete)
         XCTAssertFalse(probe.calls.contains("publish"), "已完成的步骤不得重复执行")
-        XCTAssertFalse(probe.calls.contains("verifyLegacy"))
+        XCTAssertTrue(probe.calls.contains("verifyLegacy"), "恢复执行前必须重新验证云端覆盖")
         XCTAssertTrue(probe.calls.contains("baseline"))
     }
 
@@ -237,7 +241,7 @@ final class MigrationCoordinatorTests: XCTestCase {
         XCTAssertTrue(probe.state.localPresent)
     }
 
-    func testCT158_CleanupFailureIsBlockedNotReportedAsComplete() async throws {
+    func testCT158_CleanupFailureKeepsCleanupPending() async throws {
         let probe = FakeProbe()
         probe.failCleanup = true
         let journal = FakeJournal()
@@ -245,9 +249,56 @@ final class MigrationCoordinatorTests: XCTestCase {
             consent: MigrationConsent(releaseLegacyLocalSpace: true)
         )
 
-        XCTAssertEqual(status.phase, .blocked)
+        XCTAssertEqual(status.phase, .legacyLocalCleanupPending)
         XCTAssertTrue(status.detail.contains("释放旧本地仓库失败"))
         XCTAssertTrue(probe.state.localPresent)
+    }
+
+    func testCleanupCheckpointWriteFailurePreservesLegacy() async throws {
+        let probe = FakeProbe()
+        let journal = FakeJournal()
+        journal.failWriting = .legacyLocalCleanupPending
+        let status = await coordinator(probe, journal).run()
+        XCTAssertEqual(status.phase, .blocked)
+        XCTAssertTrue(probe.state.localPresent)
+        XCTAssertFalse(probe.calls.contains("cleanup"))
+    }
+
+    func testBaselineRecordWriteFailureDoesNotCreateAnInMemoryRecord() async throws {
+        let journal = FakeJournal()
+        journal.failWritingRecord = true
+        let registry = MigrationBaselineRegistry(journal: journal)
+        let projectID = UUID()
+        do {
+            try await registry.ensurePending(projectID: projectID, sourceRepositoryID: "source")
+            XCTFail("无法持久化基线时必须返回错误")
+        } catch let error as CocoaError {
+            XCTAssertEqual(error.code, .fileWriteOutOfSpace)
+        }
+        let record = await registry.record(projectID: projectID)
+        XCTAssertNil(record)
+    }
+
+    func testCancelledAfterBaselineVerificationPreservesLegacy() async throws {
+        let probe = FakeProbe()
+        let journal = FakeJournal()
+        let status = await coordinator(probe, journal).run(
+            isCancelled: { journal.contains(.nativeBaselineVerified) }
+        )
+        XCTAssertEqual(status.resumeAfterPhase, .nativeBaselineVerified)
+        XCTAssertTrue(probe.state.localPresent)
+        XCTAssertFalse(probe.calls.contains("cleanup"))
+    }
+
+    func testEngineSwitchFailurePreservesLegacy() async throws {
+        let probe = FakeProbe()
+        let journal = FakeJournal()
+        let status = await coordinator(probe, journal).run(
+            activateNativeEngine: { throw CocoaError(.fileWriteOutOfSpace) }
+        )
+        XCTAssertEqual(status.phase, .blocked)
+        XCTAssertTrue(probe.state.localPresent)
+        XCTAssertFalse(probe.calls.contains("cleanup"))
     }
 
     func testCT158_StatusReflectsPendingCleanupWithoutRunningWork() async throws {

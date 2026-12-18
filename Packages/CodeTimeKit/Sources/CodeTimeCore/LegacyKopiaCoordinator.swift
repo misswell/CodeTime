@@ -6,7 +6,6 @@ import CloudMirrorStore
 /// Remembers which v3 snapshots were created as migration baselines, so the
 /// verification step proves exactly those versions instead of guessing.
 public actor MigrationBaselineRegistry {
-    private var ids: [String] = []
     private var records: [UUID: MigrationRecordV3] = [:]
     private let journal: (any MigrationJournaling)?
     private let clock: @Sendable () -> Date
@@ -19,11 +18,10 @@ public actor MigrationBaselineRegistry {
         self.clock = clock
     }
 
-    /// Writes a pending record before any baseline work starts. A record that
-    /// already exists is never reset, so a crash cannot lose the baseline ID.
-    public func ensurePending(projectID: UUID, sourceRepositoryID: String) async {
-        if records[projectID] != nil { return }
-        if let existing = try? await journal?.migrationRecord(projectID: projectID) {
+    public func ensurePending(projectID: UUID, sourceRepositoryID: String) async throws {
+        if records[projectID]?.sourceRepositoryID == sourceRepositoryID { return }
+        if let existing = try await journal?.migrationRecord(projectID: projectID),
+           existing.sourceRepositoryID == sourceRepositoryID {
             records[projectID] = existing
             return
         }
@@ -38,56 +36,93 @@ public actor MigrationBaselineRegistry {
             startedAt: clock(),
             updatedAt: clock()
         )
-        records[projectID] = record
-        try? await journal?.upsertMigrationRecord(record)
+        try await persist(record)
     }
 
     public func record(
         _ snapshotID: String,
         projectID: UUID,
         sourceRepositoryID: String
-    ) async {
-        ids.append(snapshotID)
-        var record = records[projectID] ?? MigrationRecordV3(
-            migrationID: MigrationRecordV3.identifier(
-                projectID: projectID,
-                sourceRepositoryID: sourceRepositoryID
-            ),
-            projectID: projectID,
-            sourceRepositoryID: sourceRepositoryID,
-            startedAt: clock(),
-            updatedAt: clock()
-        )
+    ) async throws {
+        var record = try existingRecord(projectID: projectID, sourceRepositoryID: sourceRepositoryID)
         record.baselineSnapshotID = snapshotID
         record.state = .baselineCreated
         record.updatedAt = clock()
-        records[projectID] = record
-        try? await journal?.upsertMigrationRecord(record)
+        try await persist(record)
     }
 
-    public func markVerified(projectID: UUID, sourceRepositoryID: String) async {
-        guard var record = records[projectID] else { return }
+    public func markVerified(projectID: UUID, sourceRepositoryID: String) async throws {
+        var record = try existingRecord(projectID: projectID, sourceRepositoryID: sourceRepositoryID)
         record.state = .baselineVerified
         record.updatedAt = clock()
-        records[projectID] = record
-        try? await journal?.upsertMigrationRecord(record)
+        try await persist(record)
     }
 
-    public func markCompleted(projectID: UUID, sourceRepositoryID: String) async {
-        guard var record = records[projectID] else { return }
+    public func markCompleted(projectID: UUID, sourceRepositoryID: String) async throws {
+        var record = try existingRecord(projectID: projectID, sourceRepositoryID: sourceRepositoryID)
         record.state = .completed
         record.updatedAt = clock()
-        records[projectID] = record
-        try? await journal?.upsertMigrationRecord(record)
+        try await persist(record)
     }
 
     public func record(projectID: UUID) -> MigrationRecordV3? {
         records[projectID]
     }
 
-    public func all() -> [String] { ids }
-    public func allRecords() -> [MigrationRecordV3] { Array(records.values) }
-    public func reset() { ids.removeAll() }
+    private func existingRecord(projectID: UUID, sourceRepositoryID: String) throws -> MigrationRecordV3 {
+        guard let record = records[projectID], record.sourceRepositoryID == sourceRepositoryID else {
+            throw CodeTimeError.repositoryUnavailable("缺少项目 \(projectID) 的迁移记录")
+        }
+        return record
+    }
+
+    private func persist(_ record: MigrationRecordV3) async throws {
+        try await journal?.upsertMigrationRecord(record)
+        records[record.projectID] = record
+    }
+}
+
+/// Records the exact repository directory and cloud manifest verified before
+/// the archive move. A cleanup retry can verify cloud data after a partial
+/// deletion, when the archive itself may no longer open as a Kopia repository.
+struct LegacyCleanupProof: Codable, Sendable {
+    let generationID: UUID
+    let manifestHash: String
+    private let volume: UInt64
+    private let inode: UInt64
+
+    init(generation: CloudGeneration, directory: URL) throws {
+        guard !generation.manifestHash.isEmpty,
+              let identity = try Self.directoryIdentity(directory) else {
+            throw CodeTimeError.restoreVerificationFailed("无法记录已验证的旧仓库清理凭据")
+        }
+        generationID = generation.id
+        manifestHash = generation.manifestHash
+        volume = identity.volume
+        inode = identity.inode
+    }
+
+    static func key(repositoryID: UUID) -> String {
+        "migration.legacy-cleanup.\(repositoryID.uuidString)"
+    }
+
+    func matches(_ directory: URL) throws -> Bool {
+        guard let identity = try Self.directoryIdentity(directory) else { return false }
+        return identity.volume == volume && identity.inode == inode
+    }
+
+    private static func directoryIdentity(_ url: URL) throws -> (volume: UInt64, inode: UInt64)? {
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        guard attributes[.type] as? FileAttributeType == .typeDirectory,
+              let volume = attributes[.systemNumber] as? NSNumber,
+              let inode = attributes[.systemFileNumber] as? NSNumber else { return nil }
+        return (volume.uint64Value, inode.uint64Value)
+    }
+}
+
+private enum LegacyReadPreparationError: Error {
+    /// A readable generation did not contain every requested snapshot.
+    case snapshotMissing
 }
 
 /// Read-only compatibility layer for the legacy Kopia world (§14).
@@ -104,18 +139,39 @@ public struct LegacyKopiaCoordinator: Sendable, MigrationProbing {
     private let store: CloudStore
     private let repositoryID: UUID
     private let deviceID: UUID
-    private let repositoriesRoot: URL
     private let legacyRoot: URL
-    private let snapshotIDs: @Sendable () async -> [String]
-    private let activeProjects: @Sendable () async -> [Project]
+    private let snapshotIDs: @Sendable () async throws -> [String]
+    private let activeProjects: @Sendable () async throws -> [Project]
     /// Every configured project, enabled or not. Used only to tell "this Mac has
     /// no projects" (a legitimate empty baseline) apart from "the user disabled
     /// every project", which must block instead of reporting a silent success.
-    private let allProjects: @Sendable () async -> [Project]
+    private let allProjects: @Sendable () async throws -> [Project]
     /// Creates (or resumes) a v3 baseline for one project; the snapshot ID is
     /// recorded so verification later proves the exact same versions.
     private let makeNativeBaseline: @Sendable (Project) async throws -> String?
     private let verifyNativeSnapshot: @Sendable (String) async throws -> Bool
+    private actor CloudCoverage {
+        private var rebuilt: (id: UUID, manifestHash: String, snapshots: Set<String>)?
+
+        func snapshots(
+            in generation: CloudGeneration,
+            refresh: Bool,
+            read: @Sendable (CloudGeneration) async throws -> Set<String>
+        ) async throws -> Set<String> {
+            if !refresh, let rebuilt,
+               rebuilt.id == generation.id, rebuilt.manifestHash == generation.manifestHash {
+                return rebuilt.snapshots
+            }
+            let actual = try await read(generation)
+            rebuilt = (generation.id, generation.manifestHash, actual)
+            return actual
+        }
+    }
+
+    private let cloudCoverage = CloudCoverage()
+    private let repositorySnapshotIDs: @Sendable () async throws -> Set<String>
+    private let cloudSnapshotIDs: @Sendable (CloudGeneration) async throws -> Set<String>
+    private let recordCleanupProof: @Sendable (CloudGeneration, URL) async throws -> Void
     private let baselines: MigrationBaselineRegistry
     private let makeEngineAtRoot: @Sendable (URL) async throws -> KopiaBackupEngine
     private let clock: @Sendable () -> Date
@@ -125,14 +181,18 @@ public struct LegacyKopiaCoordinator: Sendable, MigrationProbing {
         store: CloudStore,
         repositoryID: UUID,
         deviceID: UUID,
-        repositoriesRoot: URL,
         legacyRoot: URL,
-        snapshotIDs: @escaping @Sendable () async -> [String],
-        activeProjects: @escaping @Sendable () async -> [Project],
-        allProjects: (@Sendable () async -> [Project])? = nil,
+        snapshotIDs: @escaping @Sendable () async throws -> [String],
+        activeProjects: @escaping @Sendable () async throws -> [Project],
+        allProjects: (@Sendable () async throws -> [Project])? = nil,
         makeNativeBaseline: @escaping @Sendable (Project) async throws -> String?,
         verifyNativeSnapshot: @escaping @Sendable (String) async throws -> Bool,
         makeEngineAtRoot: @escaping @Sendable (URL) async throws -> KopiaBackupEngine,
+        repositorySnapshotIDs: (@Sendable () async throws -> Set<String>)? = nil,
+        cloudSnapshotIDs: (@Sendable (UUID) async throws -> Set<String>)? = nil,
+        recordCleanupProof: @escaping @Sendable (CloudGeneration, URL) async throws -> Void = { _, _ in
+            throw CodeTimeError.repositoryUnavailable("无法持久化旧仓库清理凭据")
+        },
         baselines: MigrationBaselineRegistry = MigrationBaselineRegistry(),
         clock: @escaping @Sendable () -> Date = { Date() }
     ) {
@@ -140,13 +200,62 @@ public struct LegacyKopiaCoordinator: Sendable, MigrationProbing {
         self.store = store
         self.repositoryID = repositoryID
         self.deviceID = deviceID
-        self.repositoriesRoot = repositoriesRoot
         self.legacyRoot = legacyRoot
         self.snapshotIDs = snapshotIDs
         self.activeProjects = activeProjects
         self.allProjects = allProjects ?? activeProjects
         self.makeNativeBaseline = makeNativeBaseline
         self.verifyNativeSnapshot = verifyNativeSnapshot
+        self.repositorySnapshotIDs = repositorySnapshotIDs ?? {
+            guard await engine.repositoryState() == .ready else {
+                throw CodeTimeError.repositoryUnavailable("无法读取本地 Kopia 仓库的快照清单")
+            }
+            return try await engine.snapshotIdentifiers()
+        }
+        self.recordCleanupProof = recordCleanupProof
+        self.cloudSnapshotIDs = { generation in
+            let generationID = generation.id
+            if let cloudSnapshotIDs { return try await cloudSnapshotIDs(generationID) }
+            let integrity: VerificationResult
+            if let mirror = store as? CloudMirrorStore {
+                guard !generation.manifestHash.isEmpty else {
+                    throw CodeTimeError.restoreVerificationFailed("无法确认旧备份的云端清单哈希")
+                }
+                integrity = try await mirror.verifyGeneration(
+                    generationID, requireUploaded: true, expectedManifestHash: generation.manifestHash
+                )
+                if integrity.outcome == .passed,
+                   try await mirror.generationMatchesLocalRepository(
+                       generationID, expectedManifestHash: generation.manifestHash
+                   ) {
+                    return try await engine.snapshotIdentifiers()
+                }
+            } else {
+                integrity = try await store.verifyGeneration(generationID)
+            }
+            guard integrity.outcome == .passed else {
+                throw CodeTimeError.restoreVerificationFailed(integrity.details)
+            }
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory
+                .appendingPathComponent("CodeTimeMigration-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            defer { try? fm.removeItem(at: root) }
+            let repo = root.appendingPathComponent(repositoryID.uuidString).appendingPathComponent("repo")
+            if let mirror = store as? CloudMirrorStore {
+                try await mirror.restoreRepository(
+                    generationId: generationID, destination: repo, expectedManifestHash: generation.manifestHash
+                )
+            } else {
+                try await store.restoreRepository(generationId: generationID, destination: repo)
+            }
+            guard try !fm.contentsOfDirectory(atPath: repo.path).isEmpty else {
+                throw CodeTimeError.repositoryUnavailable("云端副本中的 Kopia 仓库为空")
+            }
+            let restored = try await makeEngineAtRoot(root)
+            // A valid cloud copy has repo files but no machine-local Kopia config.
+            return try await restored.snapshotIdentifiers()
+        }
         self.baselines = baselines
         self.makeEngineAtRoot = makeEngineAtRoot
         self.clock = clock
@@ -166,48 +275,160 @@ public struct LegacyKopiaCoordinator: Sendable, MigrationProbing {
     ///
     /// When the local repository is present the existing engine is returned. When
     /// it was released (or never existed on this Mac), the newest Cloud Format v2
-    /// generation that contains the old snapshots is downloaded to a temporary
-    /// directory and connected with the same password. The caller owns the
+    /// generation that contains the old snapshots is exposed as a temporary
+    /// read-only view and connected with the same password. The caller owns the
     /// temporary directory and must remove it when done.
     public func legacyEngineForRead(
-        snapshotIDs: [String] = []
-    ) async throws -> (engine: KopiaBackupEngine, temporaryRoot: URL?) {
+        snapshotIDs: [String] = [],
+        preferredGenerationID: UUID? = nil
+    ) async throws -> (
+        engine: KopiaBackupEngine,
+        temporaryRoot: URL?,
+        snapshotIDs: Set<String>,
+        confirmedGenerationID: UUID?
+    ) {
+        let required = Set(snapshotIDs)
         if await engine.repositoryState() == .ready {
-            return (engine, nil)
+            let available = try await engine.snapshotIdentifiers()
+            if required.isSubset(of: available) {
+                return (engine, nil, available, nil)
+            }
         }
-        let generations = try await store.listGenerations(repositoryId: repositoryID)
+        let fm = FileManager.default
+        func prepare(
+            _ generationID: UUID
+        ) async throws -> (
+            engine: KopiaBackupEngine,
+            temporaryRoot: URL?,
+            snapshotIDs: Set<String>,
+            confirmedGenerationID: UUID?
+        ) {
+            let temporaryRoot = fm.temporaryDirectory
+                .appendingPathComponent("CodeTimeLegacy-\(UUID().uuidString)", isDirectory: true)
+            let repositoryURL = temporaryRoot
+                .appendingPathComponent(repositoryID.uuidString, isDirectory: true)
+                .appendingPathComponent("repo", isDirectory: true)
+            do {
+                try fm.createDirectory(at: repositoryURL, withIntermediateDirectories: true)
+                if let mirror = store as? CloudMirrorStore {
+                    try await mirror.linkRepositoryForRead(
+                        generationId: generationID,
+                        destination: repositoryURL
+                    )
+                } else {
+                    try await store.restoreRepository(
+                        generationId: generationID,
+                        destination: repositoryURL
+                    )
+                }
+                let temporaryEngine = try await makeEngineAtRoot(temporaryRoot)
+                try await temporaryEngine.ensureRepository()
+                let available = try await temporaryEngine.snapshotIdentifiers()
+                guard required.isSubset(of: available) else {
+                    throw LegacyReadPreparationError.snapshotMissing
+                }
+                let confirmed: UUID?
+                if let mirror = store as? CloudMirrorStore,
+                   await mirror.isGenerationUploadConfirmed(generationID) {
+                    confirmed = generationID
+                } else {
+                    confirmed = nil
+                }
+                return (temporaryEngine, temporaryRoot, available, confirmed)
+            } catch {
+                try? fm.removeItem(at: temporaryRoot)
+                throw error
+            }
+        }
+
+        var preferredError: Error?
+        if let preferredGenerationID {
+            do {
+                return try await prepare(preferredGenerationID)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch LegacyReadPreparationError.snapshotMissing {
+                // The recorded generation may predate the requested snapshot.
+                // Fall through to the complete generation inventory instead of
+                // reusing a read-only repository that does not contain it.
+            } catch {
+                guard Self.shouldTryAlternateGeneration(after: error) else {
+                    throw error
+                }
+                preferredError = error
+            }
+        }
+
+        let generations: [CloudGeneration]
+        do {
+            generations = try await store.listGenerations(repositoryId: repositoryID)
+        } catch {
+            throw preferredError ?? error
+        }
         let candidates = generations.filter {
             $0.state == .published || $0.state == .verified
         }
-        guard let generation = snapshotIDs.isEmpty
-            ? candidates.max(by: { ($0.publishedAt ?? .distantPast) < ($1.publishedAt ?? .distantPast) })
-            : candidates
-                .filter({ generation in
-                    snapshotIDs.contains(where: { generation.snapshotIDs.contains($0) })
-                })
-                .max(by: { ($0.publishedAt ?? .distantPast) < ($1.publishedAt ?? .distantPast) })
-        else {
-            throw CodeTimeError.restoreSourceUnavailable("云端没有包含所选旧版本的 v2 备份")
+        let ordered = candidates.sorted {
+            ($0.publishedAt ?? $0.createdAt) > ($1.publishedAt ?? $1.createdAt)
+        }
+        if required.isEmpty {
+            guard let newest = ordered.first else {
+                throw preferredError
+                    ?? CodeTimeError.restoreSourceUnavailable("云端没有可用的旧版 v2 备份")
+            }
+            return try await prepare(newest.id)
         }
 
-        let fm = FileManager.default
-        let temporaryRoot = fm.temporaryDirectory
-            .appendingPathComponent("CodeTimeLegacy-\(UUID().uuidString)", isDirectory: true)
-        let repositoryURL = temporaryRoot
-            .appendingPathComponent(repositoryID.uuidString, isDirectory: true)
-            .appendingPathComponent("repo", isDirectory: true)
-        do {
-            try fm.createDirectory(at: repositoryURL, withIntermediateDirectories: true)
-            try await store.restoreRepository(
-                generationId: generation.id,
-                destination: repositoryURL
-            )
-            let temporaryEngine = try await makeEngineAtRoot(temporaryRoot)
-            try await temporaryEngine.ensureRepository()
-            return (temporaryEngine, temporaryRoot)
-        } catch {
-            try? fm.removeItem(at: temporaryRoot)
-            throw error
+        // Manifests carry the cumulative legacy inventory, but older builds could
+        // label that inventory inaccurately. Always try the newest repository;
+        // when retention has pruned a snapshot from it, also try the oldest
+        // generation that still listed the snapshot.
+        let matching = ordered.filter { generation in
+            required.isSubset(of: Set(generation.snapshotIDs))
+        }
+        var candidatesToTry: [UUID] = []
+        if let newestOverall = ordered.first?.id {
+            candidatesToTry.append(newestOverall)
+        }
+        if let newestMatch = matching.first?.id, !candidatesToTry.contains(newestMatch) {
+            candidatesToTry.append(newestMatch)
+        }
+        if let oldestMatch = matching.last?.id, !candidatesToTry.contains(oldestMatch) {
+            candidatesToTry.append(oldestMatch)
+        }
+        guard !candidatesToTry.isEmpty else {
+            throw preferredError
+                ?? CodeTimeError.restoreSourceUnavailable("云端没有可用的旧版 v2 备份")
+        }
+        var firstProviderError: Error?
+        for generationID in candidatesToTry {
+            do {
+                return try await prepare(generationID)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch LegacyReadPreparationError.snapshotMissing {
+                continue
+            } catch {
+                if firstProviderError == nil { firstProviderError = error }
+                continue
+            }
+        }
+        if let firstProviderError {
+            throw firstProviderError
+        }
+        throw CodeTimeError.restoreSourceUnavailable(
+            "这个旧版快照不在可用的 v2 备份中，可能已被保留策略清理"
+        )
+    }
+
+    private static func shouldTryAlternateGeneration(after error: Error) -> Bool {
+        guard let cloudError = error as? CloudStoreError else { return false }
+        switch cloudError {
+        case .invalidFormat, .manifestUnavailable, .manifestNotDownloaded,
+             .manifestCorrupt, .objectMissing:
+            return true
+        default:
+            return false
         }
     }
 
@@ -216,7 +437,7 @@ public struct LegacyKopiaCoordinator: Sendable, MigrationProbing {
     public func localRepositoryBytes() -> Int64 {
         let fm = FileManager.default
         guard let enumerator = fm.enumerator(
-            at: repositoriesRoot,
+            at: engine.repositoryRootURL,
             includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]
         ) else {
             return 0
@@ -235,10 +456,10 @@ public struct LegacyKopiaCoordinator: Sendable, MigrationProbing {
 
     public func inspectLegacy() async throws -> LegacyRepositoryState {
         let generations = try await store.listGenerations(repositoryId: repositoryID)
-        let localBytes = localRepositoryBytes()
+        let contents = try FileManager.default.contentsOfDirectory(atPath: engine.repositoryRootURL.path)
         return LegacyRepositoryState(
-            localPresent: localBytes > 0,
-            localBytes: localBytes,
+            localPresent: !contents.isEmpty,
+            localBytes: localRepositoryBytes(),
             cloudV2Present: !generations.isEmpty,
             cloudV2Verified: generations.contains {
                 $0.state == .verified || $0.verifiedAt != nil
@@ -246,139 +467,142 @@ public struct LegacyKopiaCoordinator: Sendable, MigrationProbing {
         )
     }
 
-    /// Publishes every legacy snapshot as one new v2 generation. If an existing
-    /// generation already covers the full snapshot set, it is reused instead of
-    /// re-uploading the same repository.
+    private func legacySnapshotInventory() async throws -> Set<String> {
+        let indexed = try await snapshotIDs()
+        let actual = try await repositorySnapshotIDs()
+        return actual.union(indexed)
+    }
+
+    private func coveringGenerations(for expected: Set<String>) async throws -> [CloudGeneration] {
+        try await store.listGenerations(repositoryId: repositoryID)
+            .filter {
+                ($0.state == .published || $0.state == .verified)
+                    && expected.isSubset(of: Set($0.snapshotIDs))
+            }
+            .sorted { ($0.publishedAt ?? $0.createdAt) > ($1.publishedAt ?? $1.createdAt) }
+    }
+
     public func publishLegacyToCloud() async throws {
-        let ids = await snapshotIDs()
-        let generations = try await store.listGenerations(repositoryId: repositoryID)
-        if generations.contains(where: { generation in
-            (generation.state == .published || generation.state == .verified)
-                && Set(ids).isSubset(of: Set(generation.snapshotIDs))
-        }) {
-            return
+        let expected = try await legacySnapshotInventory()
+        let candidates = try await coveringGenerations(for: expected)
+        // An existing generation may have been labelled with an incomplete or
+        // inaccurate inventory by older builds. Actual Kopia coverage is the proof.
+        if let newest = candidates.first {
+            let actual = try await cloudCoverage.snapshots(in: newest, refresh: false, read: cloudSnapshotIDs)
+            if expected.isSubset(of: actual) { return }
         }
-        var generation = CloudGeneration(
+
+        let generation = CloudGeneration(
             repositoryID: repositoryID,
             deviceID: deviceID,
             state: .staging,
-            snapshotIDs: ids
+            snapshotIDs: expected.sorted()
         )
         try await store.publish(repositoryId: repositoryID, generation: generation)
-        generation.state = .published
-        generation.publishedAt = clock()
     }
 
-    /// Verification is against the newest published generation that contains the
-    /// complete legacy snapshot set. An older, partial generation never counts.
     public func verifyLegacyCloud() async throws -> Bool {
-        let ids = Set(await snapshotIDs())
-        let generations = try await store.listGenerations(repositoryId: repositoryID)
-        guard let newest = generations
-            .filter({ $0.state == .published || $0.state == .verified })
-            .filter({ ids.isSubset(of: Set($0.snapshotIDs)) })
-            .max(by: { ($0.publishedAt ?? .distantPast) < ($1.publishedAt ?? .distantPast) })
-        else {
-            return false
-        }
-        let result = try await store.verifyGeneration(newest.id)
-        return result.outcome == .passed
+        try await verifiedLegacyGeneration(refresh: false) != nil
     }
 
-    /// Creates a v3 baseline for every active project. Any project that cannot
-    /// produce a verified baseline blocks the migration as a whole.
+    private func verifiedLegacyGeneration(refresh: Bool) async throws -> CloudGeneration? {
+        let expected = try await legacySnapshotInventory()
+        guard let newest = try await coveringGenerations(for: expected).first else { return nil }
+        let actual = try await cloudCoverage.snapshots(in: newest, refresh: refresh, read: cloudSnapshotIDs)
+        return expected.isSubset(of: actual) ? newest : nil
+    }
+
+    private struct ProjectInventory: Equatable {
+        let all: Set<UUID>
+        let active: Set<UUID>
+    }
+
+    private func baselineProjects() async throws -> (projects: [Project], inventory: ProjectInventory) {
+        let all = try await allProjects()
+        let projects = try await activeProjects()
+        let inventory = ProjectInventory(all: Set(all.map(\.id)), active: Set(projects.map(\.id)))
+        guard inventory.active.isSubset(of: inventory.all) else {
+            throw CodeTimeError.repositoryUnavailable("迁移期间项目清单发生变化，请重试")
+        }
+        return (projects, inventory)
+    }
+
     public func createNativeBaseline() async throws -> Bool {
-        let projects = await activeProjects()
-        guard !projects.isEmpty else {
-            // No enabled project means no baseline will ever be written. If the
-            // Mac does have projects, this is a user decision to fix (enable
-            // one), not a completed migration: reporting success here is what
-            // let a migration finish with zero nodes and zero commits.
-            let all = await allProjects()
-            guard all.isEmpty else {
-                throw CodeTimeError.repositoryUnavailable(
-                    "有 \(all.count) 个项目未启用，无法建立新格式基线。请先在「项目」里启用要备份的项目，再重新开始迁移。"
-                )
-            }
-            return true
+        let (projects, inventory) = try await baselineProjects()
+        if projects.isEmpty, !inventory.all.isEmpty {
+            throw CodeTimeError.repositoryUnavailable(
+                "有 \(inventory.all.count) 个项目未启用，无法建立新格式基线。请先在「项目」里启用要备份的项目，再重新开始迁移。"
+            )
         }
         let sourceRepositoryID = repositoryID.uuidString
         for project in projects {
-            // Journal before work: a crash between these lines leaves a durable
-            // pending/baseline record instead of an untracked baseline.
-            await baselines.ensurePending(
-                projectID: project.id,
-                sourceRepositoryID: sourceRepositoryID
-            )
+            try Task.checkCancellation()
+            try await baselines.ensurePending(projectID: project.id, sourceRepositoryID: sourceRepositoryID)
             if let existing = await baselines.record(projectID: project.id),
                let snapshotID = existing.baselineSnapshotID,
                try await verifyNativeSnapshot(snapshotID) {
-                // Resume: the previous baseline is still valid. Do not create a
-                // second baseline for the same project.
-                await baselines.markVerified(
-                    projectID: project.id,
-                    sourceRepositoryID: sourceRepositoryID
-                )
                 continue
             }
             guard let snapshotID = try await makeNativeBaseline(project) else { return false }
-            await baselines.record(
-                snapshotID,
-                projectID: project.id,
-                sourceRepositoryID: sourceRepositoryID
+            try await baselines.record(
+                snapshotID, projectID: project.id, sourceRepositoryID: sourceRepositoryID
             )
         }
         return true
     }
 
-    /// Proves the new format is restorable by verifying each baseline snapshot's
-    /// manifest and every chunk it references.
     public func verifyNativeBaseline() async throws -> Bool {
-        let records = await baselines.allRecords()
-        let ids = Set(records.compactMap(\.baselineSnapshotID))
-        let projects = await activeProjects()
-        if projects.isEmpty {
-            // Same rule as `createNativeBaseline`: an empty project set is only
-            // a valid empty baseline when the Mac really has no projects.
-            return (await allProjects()).isEmpty && ids.isEmpty
-        }
-        guard !ids.isEmpty else { return false }
-        for record in records {
-            guard let snapshotID = record.baselineSnapshotID,
+        let (projects, inventory) = try await baselineProjects()
+        if projects.isEmpty { return inventory.all.isEmpty }
+        let sourceRepositoryID = repositoryID.uuidString
+        for project in projects {
+            try Task.checkCancellation()
+            guard let record = await baselines.record(projectID: project.id),
+                  record.sourceRepositoryID == sourceRepositoryID,
+                  let snapshotID = record.baselineSnapshotID,
                   try await verifyNativeSnapshot(snapshotID) else { return false }
-            await baselines.markVerified(
-                projectID: record.projectID,
-                sourceRepositoryID: record.sourceRepositoryID
-            )
+            try await baselines.markVerified(projectID: project.id, sourceRepositoryID: sourceRepositoryID)
         }
-        return true
+        return try await baselineProjects().inventory == inventory
     }
 
-    /// Releases the local Kopia repository after explicit consent. The data is
-    /// moved into `legacy/kopia` first, so a failure leaves a recoverable copy
-    /// rather than a half-deleted repository; only a successful move is followed
-    /// by removal.
-    public func cleanupLegacyLocal() async throws {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: repositoriesRoot.path) else { return }
-        let contents = try fm.contentsOfDirectory(atPath: repositoriesRoot.path)
-        guard !contents.isEmpty else { return }
+    public var cleanupArchive: URL {
+        Self.cleanupArchive(in: legacyRoot, repositoryID: repositoryID)
+    }
 
+    static func cleanupArchive(in legacyRoot: URL, repositoryID: UUID) -> URL {
+        legacyRoot.appendingPathComponent("kopia-\(repositoryID.uuidString)", isDirectory: true)
+    }
+
+    /// The service has already durably switched to v3. Move only this repository,
+    /// leaving the parent and any other repositories in place. On interruption or
+    /// partial deletion, the staging path is available for a later cleanup retry.
+    public func cleanupLegacyLocal() async throws {
+        guard let generation = try await verifiedLegacyGeneration(refresh: true) else {
+            throw CodeTimeError.restoreVerificationFailed("旧备份云端覆盖已变化，已保留本地仓库")
+        }
+        let (projects, inventory) = try await baselineProjects()
+        let sourceRepositoryID = repositoryID.uuidString
+        guard !projects.isEmpty || inventory.all.isEmpty else {
+            throw CodeTimeError.repositoryUnavailable("项目清单变化，旧仓库已保留")
+        }
+        for project in projects {
+            guard let record = await baselines.record(projectID: project.id),
+                  record.state == .baselineVerified || record.state == .completed else {
+                throw CodeTimeError.repositoryUnavailable("项目 \(project.id) 没有已验证的迁移基线")
+            }
+            try await baselines.markCompleted(projectID: project.id, sourceRepositoryID: sourceRepositoryID)
+        }
+        try Task.checkCancellation()
+        let fm = FileManager.default
         try fm.createDirectory(at: legacyRoot, withIntermediateDirectories: true)
-        let staging = legacyRoot.appendingPathComponent("kopia-\(UUID().uuidString)", isDirectory: true)
-        if fm.fileExists(atPath: staging.path) {
-            try fm.removeItem(at: staging)
-        }
-        try fm.moveItem(at: repositoriesRoot, to: staging)
-        try fm.removeItem(at: staging)
-        try fm.createDirectory(at: repositoriesRoot, withIntermediateDirectories: true)
-        // The legacy data has been released only after every earlier phase
-        // verified the v3 baselines. Mark the durable project records complete.
-        for record in await baselines.allRecords() {
-            await baselines.markCompleted(
-                projectID: record.projectID,
-                sourceRepositoryID: record.sourceRepositoryID
-            )
-        }
+        try await recordCleanupProof(generation, engine.repositoryRootURL)
+        try Task.checkCancellation()
+        try fm.moveItem(at: engine.repositoryRootURL, to: cleanupArchive)
+        try removeCleanupArchive()
+    }
+
+    public func removeCleanupArchive() throws {
+        try FileManager.default.removeItem(at: cleanupArchive)
     }
 }

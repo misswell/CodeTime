@@ -24,6 +24,7 @@ final class CloudFirstBackupEngineTests: XCTestCase {
         var commits: [SnapshotCommit] = []
         var events: [String] = []
         private let lock = NSLock()
+        private var objectStateQueries = 0
 
         var packedObjectIDs: Set<String> = []
 
@@ -31,7 +32,18 @@ final class CloudFirstBackupEngineTests: XCTestCase {
 
         func hasObject(_ objectID: String) async throws -> Bool {
             lock.lock(); defer { lock.unlock() }
+            objectStateQueries += 1
             return objects[objectID] != nil || packedObjectIDs.contains(objectID)
+        }
+
+        func resetObjectStateQueries() {
+            lock.lock(); defer { lock.unlock() }
+            objectStateQueries = 0
+        }
+
+        func objectStateQueryCount() -> Int {
+            lock.lock(); defer { lock.unlock() }
+            return objectStateQueries
         }
 
         func containsObject(_ objectID: String) -> Bool {
@@ -373,6 +385,41 @@ final class CloudFirstBackupEngineTests: XCTestCase {
         XCTAssertEqual(upload.map(\.filesCompleted).max(), report.filesScanned)
     }
 
+    func testLongPreflightRefreshesAtomicallyReplacedGitIndex() async throws {
+        let sink = FakeSink()
+        let index = FakeIndex()
+        let directory = root.appendingPathComponent(".git/worktrees/example")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let gitIndex = directory.appendingPathComponent("index")
+        let original = Data("old".utf8)
+        try original.write(to: gitIndex)
+        let baseline = makeEngine(sink: sink, index: index, options: BackupRunOptions())
+        let first = try await baseline.run(projectID: projectID, root: root, matcher: matcher())
+        let replacement = Data("new, larger file".utf8)
+        let added = directory.appendingPathComponent("HEAD")
+        let removed = root.appendingPathComponent("README.md")
+        var options = BackupRunOptions(phaseObserver: { sample in
+            guard sample.phase == .reusePreflight else { return }
+            do {
+                try replacement.write(to: gitIndex, options: .atomic)
+                try Data("ref".utf8).write(to: added)
+                try FileManager.default.removeItem(at: removed)
+            } catch { XCTFail(error.localizedDescription) }
+        })
+        options.sourceRefreshInterval = .zero
+        let engine = makeEngine(sink: sink, index: index, options: options)
+        let second = try await engine.run(projectID: projectID, root: root, matcher: matcher())
+        let current = try treeFiles(sink, rootNodeID: decryptManifest(sink, snapshotID: second.snapshotID).rootNodeID)
+        let old = try treeFiles(sink, rootNodeID: decryptManifest(sink, snapshotID: first.snapshotID).rootNodeID)
+        let path = ".git/worktrees/example/index"
+        XCTAssertEqual(second.filesScanned, 3)
+        XCTAssertEqual(second.filesReused, 1)
+        XCTAssertEqual(old.first { $0.path == path }?.contentHash, CanonicalHashing.sha256Hex(original))
+        XCTAssertEqual(current.first { $0.path == path }?.contentHash, CanonicalHashing.sha256Hex(replacement))
+        XCTAssertTrue(current.contains { $0.path == ".git/worktrees/example/HEAD" })
+        XCTAssertFalse(current.contains { $0.path == "README.md" })
+    }
+
     func testCT154_SecondRunReusesEverythingWhenNothingChanged() async throws {
         let sink = FakeSink()
         let index = FakeIndex()
@@ -412,6 +459,56 @@ final class CloudFirstBackupEngineTests: XCTestCase {
         XCTAssertEqual(third.filesReused, 0, "跨天后必须重新读取文件内容")
         XCTAssertEqual(third.filesChanged, 2)
         XCTAssertEqual(third.objectsUploaded, 0, "内容未变时重新分块不得产生新对象")
+    }
+
+    func testFreshDurableReceiptAvoidsSecondProviderSweep() async throws {
+        let sink = FakeSink()
+        let index = FakeIndex()
+        let options = BackupRunOptions(
+            chunker: ChunkerConfig(minSize: 1024, avgSize: 4096, maxSize: 16 * 1024),
+            uploadConcurrency: 2,
+            packObjectsUpTo: nil
+        )
+        let engine = makeEngine(sink: sink, index: index, options: options)
+
+        _ = try await engine.run(projectID: projectID, root: root, matcher: matcher())
+        let uniqueObjects = sink.objects.count
+        XCTAssertGreaterThan(uniqueObjects, 0)
+
+        sink.resetObjectStateQueries()
+        _ = try await engine.run(projectID: projectID, root: root, matcher: matcher())
+
+        XCTAssertEqual(
+            sink.objectStateQueryCount(),
+            uniqueObjects,
+            "刚由预检确认的对象不应在 Commit 屏障再次逐个查询 Provider"
+        )
+    }
+
+    func testDurableReceiptsExpireAfterFifteenMinutes() throws {
+        let staging = try ProjectScanStaging(excluding: root)
+        let verifiedAt = Date(timeIntervalSince1970: 1_000_000)
+        try staging.markDurableLocations(
+            ["object:first", "pack:second"],
+            at: verifiedAt
+        )
+
+        XCTAssertTrue(try staging.isDurablyVerified(
+            "object:first",
+            notBefore: verifiedAt.addingTimeInterval(-1)
+        ))
+        XCTAssertTrue(try staging.isDurablyVerified(
+            "pack:second",
+            notBefore: verifiedAt
+        ))
+        XCTAssertFalse(try staging.isDurablyVerified(
+            "object:first",
+            notBefore: verifiedAt.addingTimeInterval(1)
+        ))
+        XCTAssertFalse(try staging.isDurablyVerified(
+            "object:never-verified",
+            notBefore: verifiedAt
+        ))
     }
 
     func testCT154_EditingOneFileUploadsOnlyNewChunks() async throws {

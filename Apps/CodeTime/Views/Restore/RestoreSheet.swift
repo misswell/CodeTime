@@ -47,9 +47,9 @@ struct RestoreSheet: View {
                     .frame(width: 36, height: 36)
                     .background(Circle().fill(CT.accent.opacity(0.12)))
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("恢复")
+                    Text(context.relativePath == nil ? "恢复整个项目" : (context.isDirectory ? "恢复文件夹" : "恢复文件"))
                         .font(.system(size: 19, weight: .bold, design: .rounded))
-                    Text("\(context.entryName) · \(CodeTimeFormat.dateTime(context.snapshotDate))")
+                    Text("\(context.relativePath ?? context.entryName) · \(CodeTimeFormat.dateTime(context.snapshotDate))")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -113,7 +113,7 @@ struct RestoreSheet: View {
                         HStack(spacing: 10) {
                             Image(systemName: "checkmark.shield")
                                 .foregroundStyle(CT.success)
-                            Text("Temvra 对原始项目永久只读：恢复只写入你选择的独立位置，不改变当前开发代码。")
+                            Text("恢复只写入你选择的独立位置，当前项目保持不变。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -166,7 +166,9 @@ struct RestoreSheet: View {
         case .preview:
             return "只查看历史内容，不写入磁盘。"
         case .copy:
-            return "把历史版本写入你选择的新位置，项目中的当前文件保持不变。"
+            return context.isDirectory
+                ? "只导出所选文件夹及其内容，保留相对路径。"
+                : "把历史版本写入你选择的新位置，项目中的当前文件保持不变。"
         case .overwrite:
             return "已禁用：Temvra 对原始项目永久只读，不会覆盖项目中的任何文件。"
         case .wholeProject:
@@ -204,6 +206,7 @@ struct RestoreSheet: View {
             if let error {
                 errorMessage = error
             } else {
+                NSWorkspace.shared.activateFileViewerSelecting([destination])
                 dismiss()
             }
         }
@@ -219,7 +222,15 @@ struct RestoreHistoryView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            PageHeader(title: "恢复记录", subtitle: "已执行的恢复任务与结果") {
+            PageHeader(title: "恢复记录", subtitle: "选择时间机器中的历史版本，恢复到独立位置。") {
+                Button("浏览与恢复") {
+                    if let id = model.selectedProjectID ?? model.projects.first?.id {
+                        Task { await model.loadWorkspace(projectID: id) }
+                    } else {
+                        model.selectedSection = .projects
+                    }
+                }
+                .buttonStyle(.borderedProminent)
                 Button {
                     Task { await model.refreshAll() }
                 } label: {

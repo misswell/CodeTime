@@ -51,6 +51,7 @@ struct FilePreview: Identifiable {
         case text(String)
         case image(NSImage)
         case binary
+        case tooLarge
         case error(String)
     }
 
@@ -67,6 +68,14 @@ struct FilePreview: Identifiable {
             return value.split(separator: "\n", omittingEmptySubsequences: false).count
         }
         return 0
+    }
+}
+
+private enum FilePreviewReadError: LocalizedError {
+    case timedOut
+
+    var errorDescription: String? {
+        "读取超时，iCloud 暂时未响应。请稍后重试。"
     }
 }
 
@@ -167,10 +176,25 @@ final class AppModel: ObservableObject {
     @Published var selectedProjectID: UUID?
     @Published var selectedSnapshotID: String?
     @Published var entries: [FileEntry] = []
+    @Published var isLoadingDirectory = false
+    @Published var directoryError: String?
+    @Published var loadingHistoryFor: UUID?
+    private var historyRequest = UUID()
+    private var directoryRequest = UUID()
+    private var searchRequest = UUID()
+    private var previewRequest = UUID()
+    private var directoryTask: Task<[FileEntry], Error>?
+    private var searchTask: Task<FileSearchResult, Error>?
+    private var previewTask: Task<Data, Error>?
+    @Published var searchedLocalIndex = false
     @Published var currentPath: String = ""
     @Published var selectedEntryID: String?
     @Published var preview: FilePreview?
-    @Published var searchText: String = ""
+    @Published var searchText: String = "" {
+        didSet {
+            if oldValue != searchText { resetSearchResults() }
+        }
+    }
     @Published var globalSearchResults: [FileEntry]?
     @Published var isSearching = false
 
@@ -211,7 +235,6 @@ final class AppModel: ObservableObject {
     /// Last cloud diagnostic line (shown in Settings → Advanced).
     @Published var cloudDiagnosticSummary: String = ""
     /// Shown when startup is waiting on an OS-level authorization.
-    @Published var startupHint: String?
 
     @Published private(set) var service: CodeTimeService?
 
@@ -286,10 +309,63 @@ final class AppModel: ObservableObject {
         projects.first { $0.id == selectedProjectID }
     }
 
+    var hasRunningBackup: Bool {
+        !activeProjectIDs.isEmpty || projects.contains { $0.isSchedulable && $0.status == .backingUp }
+    }
+
     var hasBackgroundCloudPublish: Bool {
         firstBackup.phase == .localDoneCloudPending
             || (v3Storage?.pendingTasks ?? 0) > 0
             || (v3Storage?.pendingSnapshotPublishes ?? 0) > 0
+    }
+
+    enum CloudSyncPhase: Equatable {
+        case inactive
+        case syncing(pendingObjects: Int, pendingSnapshots: Int, pendingBytes: Int64)
+        case failed(projects: Int)
+
+        var isSyncing: Bool {
+            if case .syncing = self { return true }
+            return false
+        }
+    }
+
+    /// Single source of truth for every cloud-status label and action.
+    /// Background publishing is normal work: it must never surface a retry
+    /// button or a "waiting to publish" warning unless something actually
+    /// failed.
+    var cloudSyncPhase: CloudSyncPhase {
+        let failedProjects = projects.filter {
+            $0.enabled && $0.lastCloudState == .failed
+        }.count
+        if failedProjects > 0 {
+            return .failed(projects: failedProjects)
+        }
+        if firstBackup.phase == .localDoneCloudFailed {
+            return .failed(projects: 1)
+        }
+        let pendingObjects = v3Storage?.pendingTasks ?? 0
+        let pendingSnapshots = v3Storage?.pendingSnapshotPublishes ?? 0
+        if firstBackup.phase == .localDoneCloudPending
+            || pendingObjects > 0
+            || pendingSnapshots > 0
+            || projects.contains(where: { $0.enabled && $0.status == .publishing }) {
+            return .syncing(
+                pendingObjects: pendingObjects,
+                pendingSnapshots: pendingSnapshots,
+                pendingBytes: v3Storage?.pendingBytes ?? 0
+            )
+        }
+        return .inactive
+    }
+
+    var hasActiveCloudSync: Bool {
+        cloudSyncPhase.isSyncing
+    }
+
+    var hasCloudSyncFailure: Bool {
+        if case .failed = cloudSyncPhase { return true }
+        return false
     }
 
     var selectedSnapshot: Snapshot? {
@@ -385,13 +461,10 @@ final class AppModel: ObservableObject {
             self.lifecycleLock = lifecycleLock
             let service = try CodeTimeService()
             self.service = service
-            // Keychain access can block indefinitely when macOS is showing an
-            // authorization dialog (e.g. after the app's signature changed).
-            // Never leave the user on a blank loading screen: bound the wait and
-            // explain what to click. The bootstrap keeps running in the background.
-            let report = try await Self.awaitBootstrap(service: service, timeout: 25) {
-                self.startupHint = "macOS 正在请求钥匙串访问权限：请在弹出的系统对话框中点击「允许」（或「始终允许」）。"
-            }
+            // Keep one bootstrap in flight. Waiting for iCloud to materialize
+            // metadata must not be reported as a Keychain denial or start a second
+            // bootstrap while the original is still changing repository state.
+            let report = try await service.bootstrap()
             bootstrap = report
             settings = report.settings
             persistedSettings = report.settings
@@ -613,49 +686,6 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Runs bootstrap with a bounded wait. The work continues in the background;
-    /// `onSlowPath` fires once if it has not finished in time.
-    private static func awaitBootstrap(
-        service: CodeTimeService,
-        timeout: TimeInterval,
-        onSlowPath: @escaping @MainActor () -> Void
-    ) async throws -> BootstrapReport {
-        final class Box: @unchecked Sendable {
-            private let lock = NSLock()
-            private var finished = false
-            private var result: Result<BootstrapReport, Error>?
-            func complete(_ result: Result<BootstrapReport, Error>) {
-                lock.lock(); self.result = result; finished = true; lock.unlock()
-            }
-            var isFinished: Bool {
-                lock.lock(); defer { lock.unlock() }; return finished
-            }
-            var value: Result<BootstrapReport, Error>? {
-                lock.lock(); defer { lock.unlock() }; return result
-            }
-        }
-        let box = Box()
-        Task.detached(priority: .userInitiated) {
-            do { box.complete(.success(try await service.bootstrap())) }
-            catch { box.complete(.failure(error)) }
-        }
-        let deadline = Date().addingTimeInterval(timeout)
-        var warned = false
-        while !box.isFinished && Date() < deadline {
-            try? await Task.sleep(nanoseconds: 200_000_000)
-            if !warned, !box.isFinished {
-                await MainActor.run { onSlowPath() }
-                warned = true
-            }
-        }
-        guard let result = box.value else {
-            throw CodeTimeError.repositoryUnavailable(
-                "启动被系统授权阻塞：请在钥匙串访问对话框中点击「允许」后重新打开 Temvra。"
-            )
-        }
-        return try result.get()
-    }
-
     private func installObservers() {
         // CT-129: iCloud account / Drive availability can change while the app
         // runs (sign-in, sign-out, Drive toggled). Re-probe instead of showing a
@@ -748,14 +778,15 @@ final class AppModel: ObservableObject {
             }
             repositoryBytes = await service.repositoryUsage()
             v3Storage = await service.v3StorageStatus()
-            if firstBackup.phase == .localDoneCloudPending,
+            if [.localDoneCloudPending, .localDoneCloudFailed].contains(firstBackup.phase),
                v3Storage?.pendingTasks == 0,
                v3Storage?.pendingSnapshotPublishes == 0,
+               !projects.contains(where: { $0.enabled && $0.lastCloudState == .failed }),
                projects.contains(where: { $0.lastCloudState == .synced }) {
                 firstBackup.phase = .done
-                firstBackup.stageTitle = "已发布"
-                firstBackup.detail = "iCloud 已完成确认，云端版本已发布。"
-                showToast("云端备份已发布", style: .success)
+                firstBackup.stageTitle = "已同步"
+                firstBackup.detail = "iCloud 已完成确认，云端版本已同步。"
+                showToast("云端备份已同步", style: .success)
             }
             // Load the migration status on BOTH engines. Gating this on
             // `.cloudFirst` hid the migration card from exactly the installs that
@@ -1017,6 +1048,7 @@ final class AppModel: ObservableObject {
             showToast("当前没有待上传队列", style: .info)
             return
         }
+        await refreshStorageStatus()
         if report.failed > 0 || report.skippedRetryExhausted > 0 {
             showToast(
                 "上传仍未完成：\(report.failed) 个失败、\(report.skippedRetryExhausted) 个重试耗尽；数据仍在待上传目录",
@@ -1027,10 +1059,11 @@ final class AppModel: ObservableObject {
                 "iCloud 已接收后台队列，\(report.deferred) 个对象等待 Provider 确认",
                 style: .info
             )
+        } else if let remaining = v3Storage?.pendingSnapshotPublishes, remaining > 0 {
+            showToast("iCloud 正在后台同步 \(remaining) 个快照", style: .info)
         } else {
             showToast("待上传数据已全部确认上传", style: .success)
         }
-        await refreshStorageStatus()
     }
 
     /// Stops a migration that is waiting on a slow iCloud call. Progress up to the
@@ -1043,7 +1076,7 @@ final class AppModel: ObservableObject {
     /// migration: the cloud keeps the history and this Mac keeps only the index and
     /// a bounded cache, so there is no second question to answer.
     func runMigration(releaseLegacyLocalSpace: Bool = true) async {
-        guard let service else { return }
+        guard let service, migrationTask == nil else { return }
         isBusy = true
         busyLabel = "正在迁移旧备份…"
         let legacyBytes = migrationStatus?.legacyLocalBytes ?? repositoryBytes ?? 0
@@ -1060,16 +1093,17 @@ final class AppModel: ObservableObject {
             detail: "已开始上传 \(CodeTimeFormat.bytes(legacyBytes))，请保持应用运行。",
             finishedAt: Date()
         )
-        migrationTask = Task {
+        let task = Task {
             await service.runBackupMigration(releaseLegacyLocalSpace: releaseLegacyLocalSpace)
         }
-        let status = await migrationTask?.value ?? MigrationStatus(phase: .blocked, detail: "迁移未启动")
+        migrationTask = task
+        let status = await task.value
         migrationTask = nil
         isBusy = false
         busyLabel = nil
         progress = nil
         let finishedAt = Date()
-        guard !Task.isCancelled else {
+        if status.resumeAfterPhase != nil {
             migrationOutcome = MigrationOutcome(
                 kind: .cancelled,
                 title: "迁移已取消",
@@ -1096,10 +1130,10 @@ final class AppModel: ObservableObject {
             migrationOutcome = MigrationOutcome(
                 kind: .succeeded,
                 title: "迁移已完成，旧仓库仍保留",
-                detail: "新格式已校验通过；旧本地仓库 \(CodeTimeFormat.bytes(status.legacyLocalBytes)) 还在，可稍后释放。",
+                detail: status.detail,
                 finishedAt: finishedAt
             )
-            showToast("已保留旧本地仓库 \(CodeTimeFormat.bytes(status.legacyLocalBytes))", style: .info)
+            showToast(status.detail, style: .info)
         case .blocked:
             // Say what to do next. A bare "blocked" after a progress spinner that
             // vanished in two seconds told the user nothing at all.
@@ -1299,7 +1333,7 @@ final class AppModel: ObservableObject {
                 firstBackup.detail =
                     "本地加密快照已完成。加密对象已加入 iCloud 后台发布队列，"
                     + "Temvra 会在后台持续确认并发布云端版本，不需要停留在此页面。"
-                showToast("本地备份完成，iCloud 正在后台发布", style: .success)
+                showToast("本地备份完成，iCloud 正在后台同步", style: .success)
             } else if cloudFailure == nil && firstFailure == nil {
                 firstBackup.phase = .done
                 firstBackup.detail = "首次备份已完成，并已上传到 iCloud。"
@@ -1397,6 +1431,10 @@ final class AppModel: ObservableObject {
         guard let service else { return }
         do {
             try await service.retryPendingCloudPublishes()
+            if firstBackup.phase == .localDoneCloudFailed {
+                firstBackup.phase = .localDoneCloudPending
+                firstBackup.detail = "本地备份已安全保存，iCloud 正在后台同步。"
+            }
             await refreshAll(silent: true)
             showToast("已重新安排云端同步", style: .info)
         } catch {
@@ -1420,7 +1458,7 @@ final class AppModel: ObservableObject {
                 showToast("本地备份完成，但云端同步失败：\(cloudError)", style: .warning)
             } else if outcome.cloudPublishPending {
                 showToast(
-                    "本地备份完成，iCloud 正在后台发布 · \(outcome.snapshot.fileCount) 个文件",
+                    "本地备份完成，iCloud 正在后台同步 · \(outcome.snapshot.fileCount) 个文件",
                     style: .success
                 )
             } else {
@@ -1447,7 +1485,11 @@ final class AppModel: ObservableObject {
     // MARK: - Timeline workspace
 
     func loadWorkspace(projectID: UUID, switchSection: Bool = true) async {
-        if selectedProjectID != projectID {
+        if selectedProjectID != projectID || snapshots.first.map({ $0.projectID != projectID }) == true {
+            directoryTask?.cancel()
+            previewTask?.cancel()
+            resetSearchResults()
+            previewRequest = UUID()
             snapshots = []
             selectedSnapshotID = nil
             entries = []
@@ -1459,99 +1501,167 @@ final class AppModel: ObservableObject {
         }
         selectedProjectID = projectID
         if switchSection { selectedSection = .timeline }
-        isBusy = true
-        busyLabel = "正在载入快照…"
-        defer {
-            isBusy = false
-            busyLabel = nil
-        }
+        guard loadingHistoryFor != projectID else { return }
         await refreshSnapshots(selectNewest: true)
     }
 
     func refreshSnapshots(selectNewest: Bool = false) async {
-        guard let projectID = selectedProjectID else { return }
-        let result = await service?.snapshotQuery(projectID: projectID) ?? .success([])
-        // Discard results for a project the user already switched away from.
-        guard selectedProjectID == projectID else { return }
+        guard let projectID = selectedProjectID, let service else { return }
+        let request = UUID()
+        historyRequest = request
+        loadingHistoryFor = projectID
+        snapshotLoadError = nil
+        defer { if historyRequest == request { loadingHistoryFor = nil } }
+        func isCurrent() -> Bool { historyRequest == request && selectedProjectID == projectID }
+
+        // Present SQLite history immediately, even if FileProvider is offline.
+        if snapshots.first?.projectID != projectID,
+           let local = try? await service.snapshots(projectID: projectID, limit: 1000),
+           !local.isEmpty, isCurrent() {
+            snapshots = local.sorted { $0.createdAt > $1.createdAt }
+            let preferred = snapshots.first {
+                $0.cloudState == .synced || $0.cloudState == .localOnly
+            } ?? snapshots.first
+            selectedSnapshotID = preferred?.id
+            await reloadDirectory()
+        }
+        guard isCurrent() else { return }
+        let startingSelection = selectedSnapshotID
+        let startingRequest = directoryRequest
+        let result = await service.snapshotQuery(projectID: projectID)
+        guard isCurrent() else { return }
         snapshotLoadError = result.failureMessage
+        guard result.failureMessage == nil else { return }
         let fresh = result.snapshotsOrEmpty.sorted { $0.createdAt > $1.createdAt }
         snapshots = fresh
-        if selectNewest || selectedSnapshotID == nil || !fresh.contains(where: { $0.id == selectedSnapshotID }) {
-            selectedSnapshotID = fresh.first?.id
+        let untouched = selectedSnapshotID == startingSelection && directoryRequest == startingRequest
+            && selectedEntryID == nil && globalSearchResults == nil && restoreContext == nil
+        if (selectNewest && untouched) || !fresh.contains(where: { $0.id == selectedSnapshotID }) {
+            if selectedSnapshotID != fresh.first?.id || directoryError != nil {
+                selectedSnapshotID = fresh.first?.id
+                await reloadDirectory()
+            }
         }
-        await reloadDirectory()
     }
 
     func selectSnapshot(_ id: String) async {
+        guard snapshots.contains(where: { $0.id == id }), id != selectedSnapshotID || directoryError != nil else { return }
         selectedSnapshotID = id
-        globalSearchResults = nil
         await reloadDirectory()
     }
 
     func reloadDirectory() async {
-        guard let snapshotID = selectedSnapshotID else {
-            entries = []
-            preview = nil
-            return
+        directoryTask?.cancel()
+        let request = UUID()
+        directoryRequest = request
+        previewTask?.cancel()
+        previewTask = nil
+        previewRequest = UUID()
+        resetSearchResults()
+        directoryError = nil
+        entries = []
+        selectedEntryID = nil
+        preview = nil
+        isLoadingDirectory = false
+        guard let snapshotID = selectedSnapshotID, let service else { return }
+        let projectID = selectedProjectID
+        let path = currentPath
+        func isCurrent() -> Bool {
+            directoryRequest == request && selectedProjectID == projectID &&
+            selectedSnapshotID == snapshotID && currentPath == path
+        }
+        isLoadingDirectory = true
+        let task = Task {
+            try await service.timelineDirectory(snapshotID: snapshotID, path: path)
+        }
+        directoryTask = task
+        defer {
+            if directoryRequest == request {
+                isLoadingDirectory = false
+                directoryTask = nil
+            }
         }
         do {
-            entries = try await service?.listDirectory(snapshotID: snapshotID, path: currentPath) ?? []
-            selectedEntryID = nil
-            preview = nil
+            let page = try await task.value
+            if isCurrent() {
+                entries = page
+                if let updated = try? await service.snapshot(id: snapshotID),
+                   let index = snapshots.firstIndex(where: { $0.id == snapshotID }),
+                   snapshots[index].cloudState != updated.cloudState {
+                    snapshots[index] = updated
+                }
+            }
         } catch {
-            if !currentPath.isEmpty {
-                currentPath = ""
-                await reloadDirectory()
+            guard isCurrent() else { return }
+            if case CloudRestoreError.pathNotFound = error {
+                directoryError = "这个版本中没有该目录。可以切换时间或返回项目根目录。"
+            } else if case CodeTimeError.snapshotNotFound = error {
+                directoryError = "这个历史版本已不在可用备份中，可能已被保留策略清理。请刷新历史版本或选择其他时间点。"
+            } else if case CodeTimeError.restoreSourceUnavailable(let detail) = error {
+                directoryError = detail
             } else {
-                showToast(error.localizedDescription, style: .error)
+                directoryError = error.localizedDescription
             }
         }
     }
 
     func navigate(to path: String) async {
         currentPath = path
-        globalSearchResults = nil
+        searchText = ""
         await reloadDirectory()
     }
 
-    func searchAllFiles() async {
-        guard let snapshotID = selectedSnapshotID,
-              !searchText.trimmingCharacters(in: .whitespaces).isEmpty else {
-            globalSearchResults = nil
-            searchNotice = nil
-            return
-        }
+    func searchAllFiles(localOnly: Bool = false) async {
+        resetSearchResults()
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let snapshotID = selectedSnapshotID, let service, !query.isEmpty else { return }
+        let request = searchRequest
         isSearching = true
-        defer { isSearching = false }
-        do {
-            let result = try await service?.searchFiles(
-                snapshotID: snapshotID,
-                query: searchText.trimmingCharacters(in: .whitespaces)
-            )
-            globalSearchResults = result?.entries ?? []
-            if let result {
-                var notes: [String] = []
-                if result.truncated {
-                    notes.append(result.truncationReason ?? "结果数量已达上限，仅显示部分匹配")
-                }
-                if !result.failedDirectories.isEmpty {
-                    notes.append("\(result.failedDirectories.count) 个目录无法读取")
-                }
-                searchNotice = notes.isEmpty ? nil : notes.joined(separator: "；")
-            } else {
-                searchNotice = nil
+        searchedLocalIndex = localOnly
+        let task = Task {
+            try Task.checkCancellation()
+            if localOnly {
+                return try await service.searchTimelineIndex(snapshotID: snapshotID, query: query)
             }
-        } catch {
-            globalSearchResults = []
-            searchNotice = nil
-            showToast(error.localizedDescription, style: .error)
+            return try await service.searchFiles(snapshotID: snapshotID, query: query)
         }
+        searchTask = task
+        defer {
+            if searchRequest == request {
+                searchTask = nil
+                isSearching = false
+            }
+        }
+        do {
+            let result = try await task.value
+            guard searchRequest == request, selectedSnapshotID == snapshotID else { return }
+            globalSearchResults = result.entries
+            var notes: [String] = []
+            if result.truncated {
+                notes.append(result.truncationReason ?? "仅显示部分匹配")
+            }
+            if !result.failedDirectories.isEmpty {
+                notes.append(String(result.failedDirectories.count) + " 个目录无法读取")
+            }
+            searchNotice = notes.isEmpty ? nil : notes.joined(separator: "，")
+        } catch {
+            guard searchRequest == request, selectedSnapshotID == snapshotID else { return }
+            searchNotice = "搜索未完成，" + error.localizedDescription
+        }
+    }
+
+    func resetSearchResults() {
+        searchTask?.cancel()
+        searchTask = nil
+        searchRequest = UUID()
+        isSearching = false
+        globalSearchResults = nil
+        searchNotice = nil
     }
 
     func clearSearch() {
         searchText = ""
-        globalSearchResults = nil
-        searchNotice = nil
+        resetSearchResults()
     }
 
     func goUp() async {
@@ -1569,12 +1679,66 @@ final class AppModel: ObservableObject {
     }
 
     func preview(_ entry: FileEntry) async {
-        guard let snapshotID = selectedSnapshotID else { return }
+        guard let snapshotID = selectedSnapshotID, let service else { return }
+        previewTask?.cancel()
+        let request = UUID()
+        previewRequest = request
         selectedEntryID = entry.id
+        preview = nil
+        func isCurrent() -> Bool {
+            previewRequest == request && selectedSnapshotID == snapshotID && selectedEntryID == entry.id
+        }
+        let limit = 2 * 1024 * 1024
+        if entry.size > Int64(limit) {
+            preview = FilePreview(entry: entry, snapshotID: snapshotID, kind: .tooLarge,
+                                  size: entry.size, modifiedAt: entry.modifiedAt, isTruncated: false)
+            previewTask = nil
+            return
+        }
+        let task = Task {
+            try Task.checkCancellation()
+            return try await service.readTimelineFile(
+                snapshotID: snapshotID,
+                path: entry.path,
+                maxBytes: limit
+            )
+        }
+        previewTask = task
+        defer { if previewRequest == request { previewTask = nil } }
         do {
-            let data = try await service?.readFile(snapshotID: snapshotID, path: entry.path, maxBytes: 2 * 1024 * 1024) ?? Data()
+            let data = try await withThrowingTaskGroup(of: Data.self) { group in
+                group.addTask {
+                    try await task.value
+                }
+                group.addTask {
+                    try await Task.sleep(for: .seconds(30))
+                    task.cancel()
+                    throw FilePreviewReadError.timedOut
+                }
+                defer { group.cancelAll() }
+                guard let first = try await group.next() else {
+                    throw CancellationError()
+                }
+                return first
+            }
+            guard isCurrent() else { return }
             preview = makePreview(entry: entry, snapshotID: snapshotID, data: data)
         } catch {
+            guard isCurrent() else { return }
+            if task.isCancelled {
+                task.cancel()
+                await service.logger.warning("时间机器预览超时：\(entry.path)")
+                preview = FilePreview(
+                    entry: entry,
+                    snapshotID: snapshotID,
+                    kind: .error(FilePreviewReadError.timedOut.localizedDescription),
+                    size: entry.size,
+                    modifiedAt: entry.modifiedAt,
+                    isTruncated: false
+                )
+                return
+            }
+            await service.logger.warning("时间机器预览失败：\(entry.path) — \(error.localizedDescription)")
             preview = FilePreview(
                 entry: entry,
                 snapshotID: snapshotID,
@@ -1584,6 +1748,11 @@ final class AppModel: ObservableObject {
                 isTruncated: false
             )
         }
+    }
+
+    func retryPreview() async {
+        guard let entry = preview?.entry else { return }
+        await preview(entry)
     }
 
     private func makePreview(entry: FileEntry, snapshotID: String, data: Data) -> FilePreview {
@@ -1660,9 +1829,10 @@ final class AppModel: ObservableObject {
 
     // MARK: - Restore
 
-    func beginRestore(entry: FileEntry?) {
-        guard let project = currentProject,
-              let snapshot = selectedSnapshot else {
+    func beginRestore(entry: FileEntry?, snapshotID: String?) {
+        guard let entry, !entry.path.isEmpty, let project = currentProject,
+              let snapshot = selectedSnapshot, snapshot.id == snapshotID, snapshot.projectID == project.id,
+              displayEntries.contains(entry) || (preview?.snapshotID == snapshotID && preview?.entry == entry) else {
             showToast("请先选择项目和快照", style: .warning)
             return
         }
@@ -1670,15 +1840,15 @@ final class AppModel: ObservableObject {
             project: project,
             snapshotID: snapshot.id,
             snapshotDate: snapshot.createdAt,
-            relativePath: entry?.isDirectory == true ? nil : entry?.path,
-            entryName: entry?.name ?? project.name,
-            isDirectory: entry?.isDirectory ?? false
+            relativePath: entry.path,
+            entryName: entry.name,
+            isDirectory: entry.isDirectory
         )
         restoreContext = context
     }
 
     func beginWholeProjectRestore() {
-        guard let project = currentProject, let snapshot = selectedSnapshot else { return }
+        guard let project = currentProject, let snapshot = selectedSnapshot, snapshot.projectID == project.id else { return }
         restoreContext = RestoreContext(
             project: project,
             snapshotID: snapshot.id,
@@ -1729,6 +1899,8 @@ final class AppModel: ObservableObject {
                 showToast(result?.details ?? "校验失败", style: .error)
             }
             await refreshAll(silent: true)
+        } catch let pending as SnapshotPublicationPending {
+            showToast(pending.localizedDescription, style: .info)
         } catch {
             showToast(error.localizedDescription, style: .error)
         }
@@ -1749,6 +1921,8 @@ final class AppModel: ObservableObject {
                 showToast("云端镜像未启用", style: .info)
             }
             await refreshAll(silent: true)
+        } catch let pending as SnapshotPublicationPending {
+            showToast(pending.localizedDescription, style: .info)
         } catch {
             showToast(error.localizedDescription, style: .error)
         }

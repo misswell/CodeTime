@@ -18,6 +18,14 @@ struct TimelineView: View {
                 ) {
                     Task { await model.addProject() }
                 }
+            } else if model.snapshots.isEmpty && model.loadingHistoryFor == model.selectedProjectID {
+                ProgressView("正在读取历史版本…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if model.snapshots.isEmpty, let failure = model.snapshotLoadError {
+                EmptyStateView(symbol: "icloud.slash", title: "暂时无法读取历史版本",
+                               message: failure, actionTitle: "重试") {
+                    Task { await model.refreshSnapshots() }
+                }
             } else if model.snapshots.isEmpty {
                 EmptyStateView(
                     symbol: "camera.metering.unknown",
@@ -30,6 +38,17 @@ struct TimelineView: View {
                     }
                 }
             } else {
+                if let failure = model.snapshotLoadError {
+                    HStack {
+                        Label("显示本机历史索引，云端刷新未完成", systemImage: "icloud.slash")
+                            .help(failure)
+                        Spacer()
+                        Button("重试") { Task { await model.refreshSnapshots() } }
+                    }
+                    .font(.caption)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
+                }
                 HSplitView {
                     FileBrowserPane()
                         .frame(minWidth: 260, idealWidth: 310, maxWidth: 420)
@@ -47,11 +66,13 @@ struct TimelineView: View {
             switch direction {
             case .up:
                 if index > 0 {
-                    Task { await model.selectSnapshot(model.snapshots[index - 1].id) }
+                    let id = model.snapshots[index - 1].id
+                    Task { await model.selectSnapshot(id) }
                 }
             case .down:
                 if index + 1 < model.snapshots.count {
-                    Task { await model.selectSnapshot(model.snapshots[index + 1].id) }
+                    let id = model.snapshots[index + 1].id
+                    Task { await model.selectSnapshot(id) }
                 }
             default:
                 break
@@ -125,8 +146,15 @@ private struct TimelineHeader: View {
 
             Spacer()
 
-            if model.isBusy {
+            if model.isBusy || model.loadingHistoryFor != nil {
                 ProgressView().controlSize(.small)
+                    .help(model.loadingHistoryFor == nil ? "正在处理" : "正在刷新历史版本")
+            } else {
+                Button { Task { await model.refreshSnapshots() } } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .help("刷新历史版本")
+                .buttonStyle(.borderless)
             }
 
             Button {
@@ -152,7 +180,7 @@ private struct TimelineHeader: View {
 
             Menu {
                 Button("恢复所选文件…") {
-                    model.beginRestore(entry: selectedEntry)
+                    model.beginRestore(entry: selectedEntry, snapshotID: model.selectedSnapshotID)
                 }
                 .disabled(selectedEntry == nil || selectedEntry?.isDirectory == true)
                 Button("恢复整个项目…") {
@@ -174,7 +202,7 @@ private struct TimelineHeader: View {
     }
 
     private var selectedEntry: FileEntry? {
-        model.preview?.entry ?? model.entries.first { $0.id == model.selectedEntryID }
+        model.preview?.entry ?? model.displayEntries.first { $0.id == model.selectedEntryID }
     }
 }
 
@@ -182,7 +210,6 @@ private struct TimelineHeader: View {
 
 private struct FileBrowserPane: View {
     @EnvironmentObject var model: AppModel
-    @State private var isLoadingDirectory = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -223,48 +250,69 @@ private struct FileBrowserPane: View {
                 .lineLimit(1)
 
                 HStack(spacing: 6) {
-                    TextField("搜索当前目录，回车搜索整个快照", text: $model.searchText)
+                    TextField("筛选当前目录", text: $model.searchText)
                         .textFieldStyle(.roundedBorder)
                         .controlSize(.small)
-                        .onSubmit { Task { await model.searchAllFiles() } }
-                    Button {
-                        Task { await model.searchAllFiles() }
-                    } label: {
-                        if model.isSearching {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Image(systemName: "magnifyingglass")
-                        }
-                    }
-                    .buttonStyle(.borderless)
-                    .help("在整个快照中搜索")
-                    .disabled(model.searchText.isEmpty)
-                    if model.globalSearchResults != nil {
-                        Button {
-                            model.clearSearch()
-                        } label: {
+                        .onSubmit { Task { await model.searchAllFiles(localOnly: true) } }
+                    if !model.searchText.isEmpty {
+                        Button { model.clearSearch() } label: {
                             Image(systemName: "xmark.circle.fill")
                         }
                         .buttonStyle(.borderless)
-                        .foregroundStyle(.secondary)
+                        .help("清除搜索")
                     }
                 }
+                if !model.searchText.isEmpty {
+                    HStack {
+                        if model.isSearching {
+                            ProgressView().controlSize(.small)
+                            Text(model.searchedLocalIndex ? "正在搜索本机索引" : "正在搜索整个快照")
+                            Spacer()
+                            Button("取消") { model.resetSearchResults() }
+                        } else {
+                            Button("搜本机索引") { Task { await model.searchAllFiles(localOnly: true) } }
+                                .help("回车搜索此版本已缓存的目录，无需下载")
+                            Button("搜整个快照") { Task { await model.searchAllFiles() } }
+                                .help("读取完整目录，可能需要从 iCloud 下载目录信息")
+                        }
+                    }
+                    .controlSize(.small)
+                    .font(.caption)
+                }
                 if let results = model.globalSearchResults {
-                    Text("整个快照：找到 \(results.count) 个结果")
+                    Text((model.searchedLocalIndex ? "本机索引" : "整个快照") + " · " + String(results.count) + " 个结果")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                }
+                if let notice = model.searchNotice {
+                    Text(notice).font(.caption).foregroundStyle(CT.warning)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .padding(12)
 
             Divider()
 
-            if model.displayEntries.isEmpty {
+            if model.isLoadingDirectory {
+                ProgressView("正在读取目录…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let error = model.directoryError, model.globalSearchResults == nil {
+                VStack(spacing: 10) {
+                    Text(error).font(.callout).multilineTextAlignment(.center)
+                    Button("重试") { Task { await model.reloadDirectory() } }
+                    if !model.currentPath.isEmpty {
+                        Button("返回项目根目录") { Task { await model.navigate(to: "") } }
+                    }
+                }
+                .padding()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if model.displayEntries.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "folder")
                         .font(.system(size: 24, weight: .light))
                         .foregroundStyle(.tertiary)
-                    Text(model.globalSearchResults == nil ? "此目录为空" : "没有匹配的文件")
+                    Text(model.searchText.isEmpty ? "此目录为空" :
+                         (model.searchNotice == nil ? "没有匹配的文件" : "当前范围内没有结果"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -273,16 +321,24 @@ private struct FileBrowserPane: View {
                 ScrollView {
                     LazyVStack(spacing: 1) {
                         ForEach(model.displayEntries) { entry in
+                            let snapshotID = model.selectedSnapshotID
                             FileRow(
                                 entry: entry,
+                                showPath: model.globalSearchResults != nil,
                                 isSelected: model.selectedEntryID == entry.id
                             ) {
                                 Task {
+                                    guard model.selectedSnapshotID == snapshotID else { return }
                                     if entry.isDirectory {
                                         await model.navigate(to: entry.path)
                                     } else {
                                         await model.preview(entry)
                                     }
+                                }
+                            }
+                            .contextMenu {
+                                Button(entry.isDirectory ? "恢复此文件夹…" : "恢复此文件…") {
+                                    model.beginRestore(entry: entry, snapshotID: snapshotID)
                                 }
                             }
                         }
@@ -297,6 +353,7 @@ private struct FileBrowserPane: View {
 
 private struct FileRow: View {
     var entry: FileEntry
+    var showPath: Bool
     var isSelected: Bool
     var action: () -> Void
 
@@ -322,10 +379,20 @@ private struct FileRow: View {
                     .font(.system(size: 12))
                     .foregroundStyle(entry.isDirectory ? CT.accent : .secondary)
                     .frame(width: 18)
-                Text(entry.name)
-                    .font(.system(size: 12.5))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(entry.name)
+                        .font(.system(size: 12.5))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if showPath && entry.path != entry.name {
+                        Text((entry.path as NSString).deletingLastPathComponent)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                .help(entry.path)
                 Spacer(minLength: 6)
                 if !entry.isDirectory {
                     Text(CodeTimeFormat.bytes(entry.size))
@@ -357,6 +424,16 @@ private struct FilePreviewPane: View {
                 previewHeader(preview)
                 Divider()
                 previewBody(preview)
+            } else if model.selectedEntryID != nil {
+                VStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在读取文件预览…")
+                        .font(.callout.weight(.medium))
+                    Text("正在定位文件并读取所需数据")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let snapshot = model.selectedSnapshot {
                 snapshotOverview(snapshot)
             } else {
@@ -392,11 +469,11 @@ private struct FilePreviewPane: View {
             }
             Spacer()
             Button {
-                model.beginRestore(entry: preview.entry)
+                model.beginRestore(entry: preview.entry, snapshotID: preview.snapshotID)
             } label: {
                 Label("恢复此版本", systemImage: "arrow.down.doc")
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(.borderedProminent)
             .controlSize(.small)
         }
         .padding(.horizontal, 14)
@@ -436,6 +513,12 @@ private struct FilePreviewPane: View {
                         .frame(width: proxy.size.width, height: proxy.size.height)
                 }
             }
+        case .tooLarge:
+            EmptyStateView(
+                symbol: "doc",
+                title: "文件超过 2 MiB 预览上限",
+                message: "已跳过下载。点击上方“恢复此版本”可将完整文件另存到新位置。"
+            )
         case .binary:
             EmptyStateView(
                 symbol: "doc.badge.gearshape",
@@ -446,7 +529,9 @@ private struct FilePreviewPane: View {
             EmptyStateView(
                 symbol: "exclamationmark.triangle",
                 title: "无法预览",
-                message: message
+                message: message,
+                actionTitle: "重试",
+                action: { Task { await model.retryPreview() } }
             )
         }
     }
@@ -464,6 +549,23 @@ private struct FilePreviewPane: View {
                     }
                     Spacer()
                     StatusPill(text: snapshot.status.displayName, color: snapshot.status == .complete ? CT.success : CT.warning)
+                }
+
+                CTCard(padding: 14) {
+                    VStack(alignment: .leading, spacing: 9) {
+                        Text("从这个时间点恢复").font(.headline)
+                        Text("在右侧选择时间，点左侧文件可预览并恢复。右键点文件夹可单独恢复。")
+                        Text("选择项目以外的保存位置，当前代码保持不变。")
+                            .foregroundStyle(.secondary)
+                        Button {
+                            model.beginWholeProjectRestore()
+                        } label: {
+                            Label("恢复整个项目…", systemImage: "arrow.down.doc")
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .font(.callout)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
@@ -603,14 +705,8 @@ private struct TimelineRail: View {
             }
 
             VStack(spacing: 4) {
-                Slider(value: Binding(
-                    get: { sliderValue },
-                    set: { value in
-                        sliderValue = value
-                        previewSelection(at: sliderIndex)
-                    }
-                ), in: 0...maxIndex) { editing in
-                    isDragging = false
+                Slider(value: $sliderValue, in: 0...maxIndex) { editing in
+                    isDragging = editing
                     if !editing, let snapshot = model.snapshots[safe: sliderIndex] {
                         Task { await model.selectSnapshot(snapshot.id) }
                     }
@@ -673,19 +769,15 @@ private struct TimelineRail: View {
     }
 
     private func syncSlider() {
-        guard !isDragging, model.snapshots.count > 1 else {
+        guard !isDragging else { return }
+        guard model.snapshots.count > 1 else {
             sliderValue = 0
             return
         }
         sliderValue = Double(max(0, model.snapshots.count - 1 - selectedIndex))
     }
 
-    private func previewSelection(at index: Int) {
-        guard let snapshot = model.snapshots[safe: index] else { return }
-        if snapshot.id != model.selectedSnapshotID {
-            // Selecting on drag would run a restore-tree load per tick; only update the label.
-        }
-    }
+
 }
 
 private struct SnapshotRailRow: View {

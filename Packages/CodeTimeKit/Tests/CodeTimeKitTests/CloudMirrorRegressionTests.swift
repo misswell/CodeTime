@@ -475,6 +475,25 @@ final class CloudMirrorRegressionTests: XCTestCase {
         }
     }
 
+    // A coordinated read must use the same local-bytes fast path as hashing.
+    // FileProvider can report an already materialized iCloud file as
+    // notDownloaded while it is being uploaded; waiting for that status made
+    // startup read format.json for five minutes before any backup began.
+    func testCoordinatedReadOfMaterializedFileDoesNotWaitForDownloadConfirmation() async throws {
+        let directory = try makeEnvironmentFile("coordinated-local-read", contents: "payload")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("format.json")
+        try Data("payload".utf8).write(to: file)
+        let access = ICloudCoordinatedFileAccess()
+
+        let started = Date()
+        let data = try await access.read(file)
+        let elapsed = Date().timeIntervalSince(started)
+
+        XCTAssertEqual(data, Data("payload".utf8))
+        XCTAssertLessThan(elapsed, 5, "本地已有字节的文件读取不应等待下载确认")
+    }
+
     // CT-008: 两个进程并发上传同一对象时，对象只保留一份且两份清单都有效。
     func testCT008_ConcurrentPublisherOfSameObjectKeepsOneVerifiedCopy() async throws {
         let cloud = try makeCloud("ct008")
@@ -622,5 +641,54 @@ final class CloudMirrorRegressionTests: XCTestCase {
             repositoryID: cloud.repositoryID,
             hash: sha256Hex("v1")
         ).path))
+    }
+
+    // CT-013: Browsing a legacy snapshot must not copy the whole cloud repository.
+    func testCT013_LegacyReadViewLinksCloudObjectsWithoutCopying() async throws {
+        let cloud = try makeCloud("ct013")
+        defer { cloud.cleanup() }
+        let device = UUID()
+        let store = cloud.store(deviceID: device)
+
+        let payload = String(repeating: "legacy-payload-", count: 128)
+        try cloud.workspace.writeFile("packs/p1", payload)
+        try cloud.workspace.writeFile("metadata/root", "metadata")
+        let generation = try await cloud.publish(store, deviceID: device)
+
+        let readView = cloud.workspace.root.appendingPathComponent("legacy-read-view", isDirectory: true)
+        try await store.linkRepositoryForRead(generationId: generation, destination: readView)
+
+        let fileManager = FileManager.default
+        for relative in ["packs/p1", "metadata/root"] {
+            let linked = readView.appendingPathComponent(relative)
+            let values = try linked.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
+            XCTAssertEqual(values.isSymbolicLink, true, "\(relative) 必须是只读链接")
+            XCTAssertNotEqual(values.isRegularFile, true, "\(relative) 不能复制成普通文件")
+        }
+
+        let linkedPayload = try String(
+            contentsOf: readView.appendingPathComponent("packs/p1"),
+            encoding: .utf8
+        )
+        XCTAssertEqual(linkedPayload, payload)
+
+        let linkedTarget = try fileManager.destinationOfSymbolicLink(
+            atPath: readView.appendingPathComponent("packs/p1").path
+        )
+        let objectTarget = cloud.workspace.objectURL(
+            deviceID: device,
+            repositoryID: cloud.repositoryID,
+            hash: sha256Hex(payload)
+        ).path
+        XCTAssertEqual(linkedTarget, objectTarget, "链接必须直接指向不可变的云端仓库对象")
+
+        await assertThrowsAsync(
+            try await store.linkRepositoryForRead(generationId: generation, destination: readView)
+        ) { error in
+            guard let codeTimeError = error as? CodeTimeError,
+                  case .destinationExists = codeTimeError else {
+                return XCTFail("非空目标必须被拒绝，实际：\(error)")
+            }
+        }
     }
 }

@@ -54,165 +54,202 @@ public actor DiskChunkCache: RestoreObjectCache {
     public let root: URL
     private let index: ChunkCacheIndex
     private var budgetBytes: Int64
+    private static let pageSize = 512
 
     public init(root: URL, index: ChunkCacheIndex, budget: CacheBudget = .balanced) {
         self.root = root
         self.index = index
-        self.budgetBytes = budget.bytes
+        self.budgetBytes = max(0, budget.bytes)
     }
 
     public func setBudget(_ budget: CacheBudget) async {
-        budgetBytes = budget.bytes
+        budgetBytes = max(0, budget.bytes)
     }
 
     public func currentBudget() -> Int64 { budgetBytes }
 
-    // MARK: - RestoreObjectCache
-
     public func cachedChunk(objectID: String) async throws -> Data? {
-        guard let entry = try await index.cacheEntry(objectID) else { return nil }
+        let lock = try await acquireLock()
+        defer { close(lock) }
+        guard var entry = try await index.cacheEntry(objectID) else { return nil }
         let url = URL(fileURLWithPath: entry.localPath)
-        guard isInsideRoot(url) else {
-            throw ChunkCacheError.outsideCacheRoot(entry.localPath)
-        }
+        guard isInsideRoot(url) else { throw ChunkCacheError.outsideCacheRoot(entry.localPath) }
         let data: Data
         do {
             data = try Data(contentsOf: url)
         } catch let error as NSError {
             if Self.isFileMissing(error) {
-                // The index outlived the file. Removing a stale row is safe; a
-                // failed read must not be remembered as "not cached" silently.
-                try? await index.removeCacheEntry(objectID)
+                try await index.removeCacheEntry(objectID)
                 return nil
             }
             throw ChunkCacheError.readFailed(error.localizedDescription)
         }
-        var touched = entry
-        touched.lastAccessedAt = Date()
-        try? await index.upsertCacheEntry(touched)
+        entry.lastAccessedAt = Date()
+        try await index.upsertCacheEntry(entry)
         return data
     }
 
     public func storeChunk(objectID: String, data: Data) async throws {
+        let lock = try await acquireLock()
+        defer { close(lock) }
+        let size = Int64(data.count)
+        guard budgetBytes > 0, size <= budgetBytes else { return }
         let url = url(for: objectID)
-        try FileManager.default.createDirectory(
-            at: url.deletingLastPathComponent(),
-            withIntermediateDirectories: true
+        guard isInsideRoot(url), url.lastPathComponent == objectID, !objectID.hasPrefix(".") else {
+            throw ChunkCacheError.outsideCacheRoot(url.path)
+        }
+
+        let existing = try await index.cacheEntry(objectID)
+        let total = try await index.cacheBytes()
+        let additional = max(0, size - (existing?.size ?? 0))
+        if total > budgetBytes - additional {
+            // Make room in batches. Cache usage is a single indexed SQLite row
+            // maintained with the entries, so writes never scan the whole cache.
+            let headroom = min(budgetBytes / 16, 8 * 1024 * 1024)
+            let target = min(budgetBytes - additional, budgetBytes - headroom)
+            let report = try await evict(until: target, total: total, keeping: objectID)
+            guard total - report.freedBytes <= budgetBytes - additional else { return }
+        }
+
+        let fm = FileManager.default
+        try fm.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
         )
         do {
             try data.write(to: url, options: .atomic)
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            try await index.upsertCacheEntry(CacheEntryV3(
+                key: objectID, localPath: url.path, size: size,
+                lastAccessedAt: Date(), pinned: existing?.pinned ?? false
+            ))
         } catch {
+            // Roll back an unindexed new file. Launch reconciliation also handles
+            // crashes between installing a file and committing its index entry.
+            if existing == nil { try? fm.removeItem(at: url) }
             throw ChunkCacheError.writeFailed(error.localizedDescription)
         }
-        try await index.upsertCacheEntry(
-            CacheEntryV3(
-                key: objectID,
-                localPath: url.path,
-                size: Int64(data.count),
-                lastAccessedAt: Date(),
-                pinned: false
-            )
-        )
     }
 
-    // MARK: - Pinning
-
     public func pin(_ objectID: String) async throws {
-        guard var entry = try await index.cacheEntry(objectID) else { return }
-        entry.pinned = true
-        try await index.upsertCacheEntry(entry)
+        try await setPinned(true, for: objectID)
     }
 
     public func unpin(_ objectID: String) async throws {
+        try await setPinned(false, for: objectID)
+    }
+
+    private func setPinned(_ pinned: Bool, for objectID: String) async throws {
+        let lock = try await acquireLock()
+        defer { close(lock) }
         guard var entry = try await index.cacheEntry(objectID) else { return }
-        entry.pinned = false
+        entry.pinned = pinned
         try await index.upsertCacheEntry(entry)
     }
 
-    // MARK: - Budget
-
-    /// Evicts least-recently-used unpinned entries until the cache fits the
-    /// budget. Returns what happened, including when it could not get under the
-    /// budget because too much is pinned.
     @discardableResult
     public func enforceBudget() async throws -> EvictionReport {
+        let lock = try await acquireLock()
+        defer { close(lock) }
+        return try await evict(until: budgetBytes, total: index.cacheBytes())
+    }
+
+    public func finishRestore() async {
+        // The caller can already be cancelled while finishing a restore.
+        await Task.detached(priority: .utility) {
+            _ = try? await self.reconcile()
+            _ = try? await self.enforceBudget()
+        }.value
+    }
+
+    public func removeAllUnpinned() async throws -> EvictionReport {
+        let lock = try await acquireLock()
+        defer { close(lock) }
+        return try await evict(until: nil, total: index.cacheBytes())
+    }
+
+    private func evict(until target: Int64?, total: Int64, keeping key: String? = nil) async throws -> EvictionReport {
         var report = EvictionReport()
-        var total = try await index.cacheBytes()
-        if total <= budgetBytes { return report }
-
-        let candidates = try await index.cacheEntries(pinned: false, limit: 10_000)
-        let pinned = try await index.cacheEntries(pinned: true, limit: 10_000)
-        report.retainedPinned = pinned.count
-
-        for entry in candidates.sorted(by: { $0.lastAccessedAt < $1.lastAccessedAt }) {
-            if total <= budgetBytes { break }
-            let url = URL(fileURLWithPath: entry.localPath)
-            guard isInsideRoot(url) else {
-                report.skippedReason = "拒绝删除缓存目录之外的文件：\(entry.localPath)"
-                report.failedKeys.append(entry.key)
-                continue
-            }
-            do {
-                // Delete the file first; only then update the index. If the file
-                // cannot be removed, its row must stay so a later pass retries.
-                if FileManager.default.fileExists(atPath: url.path) {
-                    try FileManager.default.removeItem(at: url)
+        if let target, total <= target { return report }
+        report.retainedPinned = try await index.pinnedCacheEntryCount()
+        var cursor: CacheEntryV3?
+        while target.map({ total - report.freedBytes > $0 }) ?? true {
+            let page = try await index.cacheEntries(pinned: false, after: cursor, limit: Self.pageSize)
+            guard let last = page.last else { break }
+            cursor = last
+            for entry in page where entry.key != key {
+                if let target, total - report.freedBytes <= target { break }
+                let url = URL(fileURLWithPath: entry.localPath)
+                do {
+                    try removeCacheFile(at: url)
+                    try await index.removeCacheEntry(entry.key)
+                    report.evictedKeys.append(entry.key)
+                    report.freedBytes += entry.size
+                } catch {
+                    report.failedKeys.append(entry.key)
+                    report.skippedReason = "缓存文件删除失败：\(entry.localPath)"
                 }
-                try await index.removeCacheEntry(entry.key)
-                total -= entry.size
-                report.evictedKeys.append(entry.key)
-                report.freedBytes += entry.size
-            } catch {
-                report.failedKeys.append(entry.key)
-                report.skippedReason = "缓存文件删除失败：\(entry.localPath)"
             }
         }
-        if total > budgetBytes, report.skippedReason == nil {
-            report.skippedReason = "固定条目占用 \(total - budgetBytes) 字节，未强制驱逐"
+        if let target, total - report.freedBytes > target, report.skippedReason == nil {
+            report.skippedReason = "固定或正在写入的条目占用空间，无法达到缓存预算"
         }
         return report
     }
 
-    /// Reconciles the index with the directory after a crash. Index rows whose
-    /// file is gone are dropped; files with no row are orphans and are removed
-    /// (this is the cache root only — never the spool).
+    /// Removes stale rows and orphan files after an interrupted cache write.
     @discardableResult
     public func reconcile() async throws -> EvictionReport {
+        let lock = try await acquireLock()
+        defer { close(lock) }
         var report = EvictionReport()
-        let all = try await index.cacheEntries(pinned: nil, limit: 100_000)
         var known = Set<String>()
-        for entry in all {
-            let url = URL(fileURLWithPath: entry.localPath)
-            guard isInsideRoot(url) else {
-                report.skippedReason = "缓存索引指向目录之外：\(entry.localPath)"
-                report.failedKeys.append(entry.key)
-                continue
-            }
-            if FileManager.default.fileExists(atPath: url.path) {
-                known.insert(url.standardizedFileURL.path)
-            } else {
-                try? await index.removeCacheEntry(entry.key)
-                report.evictedKeys.append(entry.key)
+        var cursor: CacheEntryV3?
+        let fm = FileManager.default
+        while true {
+            let page = try await index.cacheEntries(pinned: nil, after: cursor, limit: Self.pageSize)
+            guard let last = page.last else { break }
+            cursor = last
+            for entry in page {
+                let url = URL(fileURLWithPath: entry.localPath)
+                guard isInsideRoot(url) else {
+                    report.failedKeys.append(entry.key)
+                    report.skippedReason = "缓存索引指向目录之外：\(entry.localPath)"
+                    continue
+                }
+                do {
+                    let attributes = try fm.attributesOfItem(atPath: url.path)
+                    guard attributes[.type] as? FileAttributeType == .typeRegular else {
+                        report.failedKeys.append(entry.key)
+                        continue
+                    }
+                    known.insert(url.standardizedFileURL.path)
+                    if attributes[.posixPermissions] as? Int != 0o600 {
+                        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+                    }
+                } catch let error as NSError where Self.isFileMissing(error) {
+                    try await index.removeCacheEntry(entry.key)
+                    report.evictedKeys.append(entry.key)
+                } catch {
+                    report.failedKeys.append(entry.key)
+                    report.skippedReason = "无法核对缓存文件：\(entry.localPath)"
+                }
             }
         }
 
-        guard let enumerator = FileManager.default.enumerator(
-            at: root,
-            includingPropertiesForKeys: [.isRegularFileKey],
-            options: [.skipsHiddenFiles]
+        guard let enumerator = fm.enumerator(
+            at: root, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]
         ) else { return report }
         for case let url as URL in enumerator {
-            guard (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else {
-                continue
-            }
-            let path = url.standardizedFileURL.path
-            guard !known.contains(path) else { continue }
+            guard !known.contains(url.standardizedFileURL.path),
+                  (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
+            else { continue }
             do {
-                try FileManager.default.removeItem(at: url)
+                try removeCacheFile(at: url)
                 report.evictedKeys.append(url.lastPathComponent)
             } catch {
                 report.failedKeys.append(url.lastPathComponent)
-                report.skippedReason = "缓存孤儿文件删除失败：\(path)"
+                report.skippedReason = "缓存孤儿文件删除失败：\(url.path)"
             }
         }
         return report
@@ -222,46 +259,58 @@ public actor DiskChunkCache: RestoreObjectCache {
         try await index.cacheBytes()
     }
 
-    public func removeAllUnpinned() async throws -> EvictionReport {
-        var report = EvictionReport()
-        let candidates = try await index.cacheEntries(pinned: false, limit: 10_000)
-        let pinned = try await index.cacheEntries(pinned: true, limit: 10_000)
-        report.retainedPinned = pinned.count
-        for entry in candidates {
-            let url = URL(fileURLWithPath: entry.localPath)
-            guard isInsideRoot(url) else {
-                report.failedKeys.append(entry.key)
-                continue
-            }
-            do {
-                if FileManager.default.fileExists(atPath: url.path) {
-                    try FileManager.default.removeItem(at: url)
-                }
-                try await index.removeCacheEntry(entry.key)
-                report.evictedKeys.append(entry.key)
-                report.freedBytes += entry.size
-            } catch {
-                report.failedKeys.append(entry.key)
-                report.skippedReason = "缓存文件删除失败：\(entry.localPath)"
-            }
-        }
-        return report
-    }
-
-    // MARK: - Paths
-
     public nonisolated func url(for objectID: String) -> URL {
-        let prefix = String(objectID.prefix(2))
-        return root.appendingPathComponent(prefix, isDirectory: true)
+        root.appendingPathComponent(String(objectID.prefix(2)), isDirectory: true)
             .appendingPathComponent(objectID)
     }
 
-    /// The cache must never delete outside its own root (in particular never in
-    /// the spool, which holds the only copy of un-uploaded data).
     nonisolated func isInsideRoot(_ url: URL) -> Bool {
-        let rootPath = root.standardizedFileURL.resolvingSymlinksInPath().path
-        let candidate = url.standardizedFileURL.resolvingSymlinksInPath().path
-        return candidate.hasPrefix(rootPath + "/")
+        let resolvedRoot = root.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
+            .appendingPathComponent(root.lastPathComponent, isDirectory: true)
+        let actualRoot = root.standardizedFileURL.resolvingSymlinksInPath()
+        let candidate = url.standardizedFileURL.resolvingSymlinksInPath()
+        return resolvedRoot.path == actualRoot.path && candidate.path.hasPrefix(resolvedRoot.path + "/")
+    }
+
+    private func removeCacheFile(at url: URL) throws {
+        guard isInsideRoot(url), url.lastPathComponent != ".cache.lock" else {
+            throw ChunkCacheError.outsideCacheRoot(url.path)
+        }
+        let fm = FileManager.default
+        do {
+            let type = try fm.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType
+            guard type == .typeRegular else { throw ChunkCacheError.outsideCacheRoot(url.path) }
+            try fm.removeItem(at: url)
+        } catch let error as NSError where Self.isFileMissing(error) {
+            // An absent file is already evicted. Permission errors still retain its row.
+        }
+    }
+
+    /// Serialize filesystem mutations and their SQLite updates across the app,
+    /// agent and reentrant actor calls.
+    private func acquireLock() async throws -> Int32 {
+        let lockURL = root.appendingPathComponent(".cache.lock")
+        let fm = FileManager.default
+        guard isInsideRoot(lockURL) else { throw ChunkCacheError.outsideCacheRoot(root.path) }
+        try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let permissions = try fm.attributesOfItem(atPath: root.path)[.posixPermissions] as? Int
+        if permissions != 0o700 {
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+        }
+        let fd = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw ChunkCacheError.writeFailed("无法打开下载缓存锁") }
+        do {
+            while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+                guard errno == EWOULDBLOCK || errno == EAGAIN else {
+                    throw ChunkCacheError.writeFailed("无法取得下载缓存锁")
+                }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            return fd
+        } catch {
+            close(fd)
+            throw error
+        }
     }
 
     private static func isFileMissing(_ error: NSError) -> Bool {

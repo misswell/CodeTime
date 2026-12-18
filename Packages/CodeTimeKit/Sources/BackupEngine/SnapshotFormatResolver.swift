@@ -64,10 +64,10 @@ public struct SnapshotFormatResolver: Sendable {
         }
 
         if let commit {
-            guard commit.projectID == projectID else {
+            guard commit.projectID == projectID, commit.snapshotID == snapshotID else {
                 throw SnapshotFormatError.manifestInvalid(
                     snapshotID: snapshotID,
-                    reason: "提交标记属于另一个项目"
+                    reason: "提交标记与项目或版本不匹配"
                 )
             }
             guard commit.formatVersion == CloudFormatV3.version else {
@@ -90,7 +90,11 @@ public struct SnapshotFormatResolver: Sendable {
             let manifest: SnapshotManifest
             do {
                 manifest = try await CloudRestoreEngine(keyRing: keyRing, source: source)
-                    .loadManifest(projectID: projectID, snapshotID: snapshotID)
+                    .loadManifest(for: commit)
+            } catch let unavailable as CloudReadUnavailable {
+                throw unavailable
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 // The commit is authoritative for existence; a bad manifest is
                 // reported as corruption and the caller must refuse to restore,
@@ -146,12 +150,23 @@ public struct SnapshotFormatResolver: Sendable {
         index: RemoteSnapshotIndexing
     ) async throws -> [RemoteSnapshotRecord] {
         let commits = try await source.commits(projectID: projectID)
+        return try await refreshRemoteIndex(projectID: projectID, index: index, commits: commits)
+    }
+
+    @discardableResult
+    public func refreshRemoteIndex(
+        projectID: UUID, index: RemoteSnapshotIndexing, commits: [SnapshotCommit]
+    ) async throws -> [RemoteSnapshotRecord] {
         var existingByID: [String: RemoteSnapshotRecord] = [:]
         for record in try await index.remoteSnapshots(projectID: projectID, limit: 5000) {
             existingByID[record.snapshotID] = record
         }
         var records: [RemoteSnapshotRecord] = []
         for commit in commits {
+            try Task.checkCancellation()
+            guard commit.projectID == projectID else {
+                throw SnapshotFormatError.manifestInvalid(snapshotID: commit.snapshotID, reason: "提交标记与项目不匹配")
+            }
             guard commit.formatVersion == CloudFormatV3.version else { continue }
             let existing = existingByID[commit.snapshotID]
             let commitHash = SnapshotCommitHashing.hash(commit)
@@ -167,9 +182,14 @@ public struct SnapshotFormatResolver: Sendable {
             var rootNodeID = existing?.rootNodeID ?? ""
             do {
                 let manifest = try await CloudRestoreEngine(keyRing: keyRing, source: source)
-                    .loadManifest(projectID: projectID, snapshotID: commit.snapshotID)
+                    .loadManifest(for: commit)
                 rootNodeID = manifest.rootNodeID
                 status = .verified
+            } catch let unavailable as CloudReadUnavailable {
+                // Do not overwrite the last known index or retry once per version during an outage.
+                throw unavailable
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 status = .corrupted
             }

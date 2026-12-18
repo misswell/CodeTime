@@ -91,6 +91,9 @@ final class ProjectScanStaging {
         ) WITHOUT ROWID;
         CREATE TABLE requested_chunks (id TEXT PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE preflight_locations (key TEXT PRIMARY KEY, ready INTEGER NOT NULL) WITHOUT ROWID;
+        CREATE TABLE durable_locations (
+            key TEXT PRIMARY KEY, verified_at REAL NOT NULL
+        ) WITHOUT ROWID;
         CREATE TABLE ready_chunks (
             id TEXT PRIMARY KEY, size INTEGER NOT NULL, pack TEXT, offset INTEGER, new_pack INTEGER NOT NULL
         ) WITHOUT ROWID;
@@ -132,6 +135,20 @@ final class ProjectScanStaging {
             if let handle { sqlite3_close(handle) }
             close(lease)
             throw CocoaError(.fileReadCorruptFile)
+        }
+        let migration = """
+        CREATE TABLE IF NOT EXISTS durable_locations (
+            key TEXT PRIMARY KEY, verified_at REAL NOT NULL
+        ) WITHOUT ROWID;
+        """
+        let migrationStatus = sqlite3_exec(handle, migration, nil, nil, nil)
+        guard migrationStatus == SQLITE_OK else {
+            let message = String(cString: sqlite3_errmsg(handle))
+            sqlite3_close(handle)
+            close(lease)
+            throw NSError(domain: "CodeTime.ProjectScanSQLite", code: Int(migrationStatus), userInfo: [
+                NSLocalizedDescriptionKey: message,
+            ])
         }
         self.directory = standardized
         self.database = handle
@@ -187,6 +204,14 @@ final class ProjectScanStaging {
             }
             close(descriptor)
         }
+    }
+
+    /// Only before file processing begins. Preserve chunk and location probes.
+    func clearSourceInventory() throws {
+        try transaction {
+            try execute("DELETE FROM entries; DELETE FROM directory_budgets; DELETE FROM directories;")
+        }
+        fileCount = 0
     }
 
     func scan(
@@ -664,6 +689,34 @@ extension ProjectScanStaging {
                 ])
             }
         }
+    }
+
+    /// Records a reference whose remote durability was freshly confirmed by
+    /// the provider. The publisher can reuse this proof for a short window
+    /// after the companion scan, avoiding a second full metadata sweep of the
+    /// same references while still rechecking anything that has aged out.
+    func markDurableLocations(_ keys: [String], at date: Date) throws {
+        guard !keys.isEmpty else { return }
+        let unique = Set(keys)
+        try transaction {
+            for key in unique {
+                try query(
+                    "INSERT OR REPLACE INTO durable_locations (key, verified_at) VALUES (?, ?)",
+                    [.text(key), .real(date.timeIntervalSince1970)]
+                )
+            }
+        }
+    }
+
+    func isDurablyVerified(_ key: String, notBefore: Date) throws -> Bool {
+        var fresh = false
+        try query(
+            "SELECT verified_at FROM durable_locations WHERE key = ?",
+            [.text(key)]
+        ) {
+            fresh = sqlite3_column_double($0, 0) >= notBefore.timeIntervalSince1970
+        }
+        return fresh
     }
 
     func confirmedChunk(_ id: String, newlyPackedOnly: Bool = false) throws -> StoredObjectLocation? {

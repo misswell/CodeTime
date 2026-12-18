@@ -453,6 +453,18 @@ public actor CloudMirrorStore: CloudStore {
         }
     }
 
+    /// Non-blocking provider confirmation for an already-published generation.
+    /// `publish` waits for every object before writing the commit marker, so an
+    /// uploaded commit proves the snapshot contents are safely in the cloud.
+    /// Local mirrors have no upload step and are durable once committed.
+    public func isGenerationUploadConfirmed(_ generationId: UUID) async -> Bool {
+        let commit = commitURL(generationId)
+        guard fileManager.fileExists(atPath: commit.path) else { return false }
+        guard configuration.coordinatedIO else { return true }
+        let probe = FileManagerUbiquitousProbe()
+        return await probe.isUploaded(commit)
+    }
+
     /// Bounded fan-out. Publish touches thousands of small objects; doing that
     /// strictly serially wastes the provider's parallel upload capacity, while
     /// unbounded tasks exhaust file descriptors.
@@ -891,7 +903,7 @@ public actor CloudMirrorStore: CloudStore {
         commitsURL.appendingPathComponent("\(generationID.uuidString).ctm")
     }
 
-    private func loadManifest(generationID: UUID) async throws -> CloudManifest {
+    private func loadManifest(generationID: UUID, expectedHash: String? = nil) async throws -> CloudManifest {
         let commit = commitURL(generationID)
         guard fileManager.fileExists(atPath: commit.path) else {
             throw CloudStoreError.manifestUnavailable(generationID.uuidString)
@@ -909,6 +921,9 @@ public actor CloudMirrorStore: CloudStore {
         do { sealed = try await access.read(commit) }
         catch { throw CloudStoreError.manifestUnavailable(error.localizedDescription) }
 
+        if let expectedHash, Hashing.sha256Hex(sealed) != expectedHash {
+            throw CloudStoreError.manifestCorrupt("清单内容在迁移校验后发生变化")
+        }
         let key = try configuration.masterKeyProvider.masterKey()
         let data: Data
         do {
@@ -961,10 +976,11 @@ public actor CloudMirrorStore: CloudStore {
         generationId: UUID,
         destination: URL,
         allowResume: Bool = false,
+        expectedManifestHash: String? = nil,
         progress: (@Sendable (RestoreProgress) async -> Void)? = nil
     ) async throws {
         try await prepare()
-        let manifest = try await loadManifest(generationID: generationId)
+        let manifest = try await loadManifest(generationID: generationId, expectedHash: expectedManifestHash)
         try validate(manifest: manifest)
 
         let dest = destination.standardizedFileURL
@@ -1072,6 +1088,43 @@ public actor CloudMirrorStore: CloudStore {
         }
     }
 
+    /// Builds a read-only Kopia repository tree whose entries link to the
+    /// immutable cloud objects. Browsing an old snapshot then asks the provider
+    /// only for the metadata blobs Kopia actually opens instead of copying the
+    /// entire multi-gigabyte legacy repository into a temporary directory.
+    public func linkRepositoryForRead(
+        generationId: UUID,
+        destination: URL
+    ) async throws {
+        let manifest = try await loadManifest(generationID: generationId)
+        try validate(manifest: manifest)
+
+        let dest = destination.standardizedFileURL
+        if fileManager.fileExists(atPath: dest.path) {
+            let contents = try fileManager.contentsOfDirectory(atPath: dest.path)
+            if !contents.isEmpty {
+                throw CodeTimeError.destinationExists(dest.path)
+            }
+        } else {
+            try fileManager.createDirectory(at: dest, withIntermediateDirectories: true)
+        }
+
+        for file in manifest.repositoryFiles {
+            try Task.checkCancellation()
+            let relative = try Self.validatedRelativePath(file.relativePath)
+            let object = objectURL(file.contentHash)
+            guard fileManager.fileExists(atPath: object.path) else {
+                throw CloudStoreError.objectMissing(file.contentHash)
+            }
+            let target = dest.appendingPathComponent(relative)
+            try fileManager.createDirectory(
+                at: target.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try fileManager.createSymbolicLink(at: target, withDestinationURL: object)
+        }
+    }
+
     /// Copy to a sibling temp file, verify it, then atomically move it into place.
     /// A crash can therefore leave only an ignorable temp file, never a target that
     /// looks complete but contains partial bytes.
@@ -1107,11 +1160,34 @@ public actor CloudMirrorStore: CloudStore {
 
     // MARK: - Verification
 
+    /// A byte-for-byte match can prove the copied Kopia inventory without
+    /// allocating another repository. File identity differs across copies.
+    public func generationMatchesLocalRepository(
+        _ generationID: UUID, expectedManifestHash: String
+    ) async throws -> Bool {
+        let manifest = try await loadManifest(generationID: generationID, expectedHash: expectedManifestHash)
+        try validate(manifest: manifest)
+        let lock = try await acquireRepositoryLock()
+        defer { lock?.release() }
+        let scan = try await scanRepository(previousEntries: [])
+        guard scan.result.isComplete, scan.items.count == manifest.repositoryFiles.count else { return false }
+        let files = Dictionary(uniqueKeysWithValues: manifest.repositoryFiles.map { ($0.relativePath, $0) })
+        return scan.items.allSatisfy {
+            files[$0.relativePath]?.contentHash == $0.hash && files[$0.relativePath]?.size == $0.stamp.size
+        }
+    }
+
     public func verifyGeneration(_ generationId: UUID) async throws -> VerificationResult {
+        try await verifyGeneration(generationId, requireUploaded: false)
+    }
+
+    public func verifyGeneration(
+        _ generationId: UUID, requireUploaded: Bool, expectedManifestHash: String? = nil
+    ) async throws -> VerificationResult {
         try await prepare()
         let manifest: CloudManifest
         do {
-            manifest = try await loadManifest(generationID: generationId)
+            manifest = try await loadManifest(generationID: generationId, expectedHash: expectedManifestHash)
             try validate(manifest: manifest)
         } catch {
             return VerificationResult(
@@ -1119,6 +1195,11 @@ public actor CloudMirrorStore: CloudStore {
                 level: .cloudIntegrity,
                 outcome: .failed,
                 details: "清单不可用：\(error.localizedDescription)"
+            )
+        }
+        if requireUploaded {
+            try await configuration.uploadTracker.waitForUpload(
+                commitURL(generationId), timeout: configuration.uploadTimeout
             )
         }
         // CT-123: `repositoryFiles` is a file list — many files can reference
@@ -1149,20 +1230,27 @@ public actor CloudMirrorStore: CloudStore {
         }
         var verifiedObjects = 0
         var verifiedBytes: Int64 = 0
+        @Sendable func verifyObject(_ hash: String) async -> (String, Error?) {
+            do {
+                if requireUploaded {
+                    try await self.configuration.uploadTracker.waitForUpload(
+                        self.objectURL(hash), timeout: self.configuration.uploadTimeout
+                    )
+                }
+                try await self.verifyStoredObject(hash: hash, expectedSize: groups[hash]!.first!.size)
+                return (hash, nil)
+            } catch {
+                return (hash, error)
+            }
+        }
+
         await withTaskGroup(of: (String, Error?).self) { group in
             var index = 0
             let width = max(1, min(configuration.uploadParallelism, verifiable.count))
             for _ in 0..<width where index < verifiable.count {
                 let hash = verifiable[index]
                 index += 1
-                group.addTask {
-                    do {
-                        try await self.verifyStoredObject(hash: hash, expectedSize: groups[hash]!.first!.size)
-                        return (hash, nil)
-                    } catch {
-                        return (hash, error)
-                    }
-                }
+                group.addTask { await verifyObject(hash) }
             }
             while let (hash, error) = await group.next() {
                 if let error {
@@ -1175,17 +1263,11 @@ public actor CloudMirrorStore: CloudStore {
                 if index < verifiable.count {
                     let next = verifiable[index]
                     index += 1
-                    group.addTask {
-                        do {
-                            try await self.verifyStoredObject(hash: next, expectedSize: groups[next]!.first!.size)
-                            return (next, nil)
-                        } catch {
-                            return (next, error)
-                        }
-                    }
+                    group.addTask { await verifyObject(next) }
                 }
             }
         }
+        try Task.checkCancellation()
         if failures.count > 5 {
             configuration.warningHandler?("verifyGeneration 失败明细：\(failures.joined(separator: "；"))")
         }

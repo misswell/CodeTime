@@ -514,6 +514,7 @@ public enum CodeTimeJobType: String, Codable, Sendable, CaseIterable {
     case publish
     case verify
     case cleanup
+    case localReclaim
     case restore
     case migrate
 
@@ -523,6 +524,7 @@ public enum CodeTimeJobType: String, Codable, Sendable, CaseIterable {
         case .publish: return "云端发布"
         case .verify: return "完整性校验"
         case .cleanup: return "云端清理"
+        case .localReclaim: return "本地副本回收"
         case .restore: return "恢复"
         case .migrate: return "数据迁移"
         }
@@ -1081,6 +1083,7 @@ public struct SchedulerSettings: Codable, Hashable, Sendable {
     public var backupIntervalMinutes: Int
     public var verificationIntervalDays: Int
     public var cleanupIntervalDays: Int
+    public var localReclaimIntervalHours: Int
     public var configRevision: Int
     public var updatedAt: Date
 
@@ -1092,6 +1095,7 @@ public struct SchedulerSettings: Codable, Hashable, Sendable {
         backupIntervalMinutes: Int = 30,
         verificationIntervalDays: Int = 7,
         cleanupIntervalDays: Int = 1,
+        localReclaimIntervalHours: Int = 4,
         configRevision: Int = 0,
         updatedAt: Date = Date()
     ) {
@@ -1102,8 +1106,29 @@ public struct SchedulerSettings: Codable, Hashable, Sendable {
         self.backupIntervalMinutes = backupIntervalMinutes
         self.verificationIntervalDays = verificationIntervalDays
         self.cleanupIntervalDays = cleanupIntervalDays
+        self.localReclaimIntervalHours = localReclaimIntervalHours
         self.configRevision = configRevision
         self.updatedAt = updatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled, globallyPaused, autoBackupOnLaunch, pauseOnLowPowerMode
+        case backupIntervalMinutes, verificationIntervalDays, cleanupIntervalDays
+        case localReclaimIntervalHours, configRevision, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        globallyPaused = try c.decodeIfPresent(Bool.self, forKey: .globallyPaused) ?? false
+        autoBackupOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .autoBackupOnLaunch) ?? true
+        pauseOnLowPowerMode = try c.decodeIfPresent(Bool.self, forKey: .pauseOnLowPowerMode) ?? false
+        backupIntervalMinutes = try c.decodeIfPresent(Int.self, forKey: .backupIntervalMinutes) ?? 30
+        verificationIntervalDays = try c.decodeIfPresent(Int.self, forKey: .verificationIntervalDays) ?? 7
+        cleanupIntervalDays = try c.decodeIfPresent(Int.self, forKey: .cleanupIntervalDays) ?? 1
+        localReclaimIntervalHours = try c.decodeIfPresent(Int.self, forKey: .localReclaimIntervalHours) ?? 4
+        configRevision = try c.decodeIfPresent(Int.self, forKey: .configRevision) ?? 0
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
     }
 
     public static let `default` = SchedulerSettings()

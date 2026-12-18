@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// How much of the cloud backup this Mac still holds locally. Evicted
@@ -17,16 +18,9 @@ public enum LocalCopyUsage {
     /// stall the caller.
     public static func snapshot(of root: URL, limit: Int = 500_000) -> Snapshot {
         var snapshot = Snapshot()
-        let keys: Set<URLResourceKey> = [
-            .isRegularFileKey,
-            .fileSizeKey,
-            .totalFileAllocatedSizeKey,
-            .isUbiquitousItemKey,
-            .ubiquitousItemDownloadingStatusKey,
-        ]
         guard let enumerator = FileManager.default.enumerator(
             at: root,
-            includingPropertiesForKeys: Array(keys),
+            includingPropertiesForKeys: [],
             options: [.skipsHiddenFiles]
         ) else {
             return snapshot
@@ -38,17 +32,26 @@ public enum LocalCopyUsage {
                 snapshot.truncated = true
                 break
             }
-            guard let values = try? url.resourceValues(forKeys: keys),
-                  values.isRegularFile == true else { continue }
-            if values.isUbiquitousItem == true,
-               values.ubiquitousItemDownloadingStatus == .notDownloaded {
+            // The filesystem already exposes allocation and materialization.
+            // Querying iCloud resource values would contact FileProvider for each file.
+            var metadata = stat()
+            let result = url.withUnsafeFileSystemRepresentation { path in
+                path.map { lstat($0, &metadata) } ?? -1
+            }
+            guard result == 0 else { continue }
+            let kind = metadata.st_mode & S_IFMT
+            let isDataless = metadata.st_flags & UInt32(SF_DATALESS) != 0
+            if kind == S_IFDIR && isDataless {
+                enumerator.skipDescendants()
+            }
+            guard kind == S_IFREG else { continue }
+            if isDataless {
                 snapshot.releasedFiles += 1
                 continue
             }
             snapshot.materializedFiles += 1
-            snapshot.materializedBytes += Int64(
-                values.totalFileAllocatedSize ?? values.fileSize ?? 0
-            )
+            // The Darwin stat ABI reports st_blocks in 512-byte units.
+            snapshot.materializedBytes += Int64(metadata.st_blocks) * 512
         }
         return snapshot
     }

@@ -41,25 +41,19 @@ final class SpaceManagementTests: XCTestCase {
         try await cache.storeChunk(objectID: "cccc-3", data: Data(repeating: 3, count: 400))
 
         let total = try await cache.totalBytes()
-        XCTAssertEqual(total, 1_200)
-
-        let report = try await cache.enforceBudget()
-        XCTAssertFalse(report.evictedKeys.isEmpty, "超预算必须驱逐")
-        let after = try await cache.totalBytes()
-        XCTAssertLessThanOrEqual(after, 1_000)
-        // The oldest entry goes first.
-        XCTAssertEqual(report.evictedKeys.first, "aaaa-1")
+        XCTAssertEqual(total, 800, "缓存写入必须主动维持预算")
         let gone = try await cache.cachedChunk(objectID: "aaaa-1")
         XCTAssertNil(gone)
         XCTAssertFalse(FileManager.default.fileExists(atPath: cacheRoot.appendingPathComponent("aa/aaaa-1").path))
     }
 
     func testCT156_PinnedEntriesSurviveBudgetPressure() async throws {
-        let cache = self.cache(budget: CacheBudget(bytes: 1))
+        let cache = self.cache(budget: CacheBudget(bytes: 1_000))
         try await cache.storeChunk(objectID: "pinned-object", data: Data(repeating: 9, count: 500))
         try await cache.pin("pinned-object")
         try await cache.storeChunk(objectID: "loose-object", data: Data(repeating: 8, count: 500))
 
+        await cache.setBudget(CacheBudget(bytes: 1))
         let report = try await cache.enforceBudget()
         XCTAssertEqual(report.retainedPinned, 1)
         XCTAssertEqual(report.evictedKeys, ["loose-object"], "只应驱逐未固定的条目")
@@ -102,6 +96,9 @@ final class SpaceManagementTests: XCTestCase {
         var uploaded: Set<String> = []
         var evicted: [String] = []
         var failing: Set<String> = []
+        var failOnce: Set<String> = []
+        var loseUploadAfterFailure = false
+        var attempts = 0
         var asynchronous: Set<String> = []
 
         func isUbiquitous(_ url: URL) async -> Bool { ubiquitous.contains(url.path) }
@@ -112,7 +109,11 @@ final class SpaceManagementTests: XCTestCase {
         }
 
         func evict(_ url: URL) async throws {
-            if failing.contains(url.path) { throw NSError(domain: "probe", code: 1) }
+            attempts += 1
+            if failing.contains(url.path) || failOnce.remove(url.path) != nil {
+                if loseUploadAfterFailure { uploaded.remove(url.path) }
+                throw NSError(domain: "probe", code: 1)
+            }
             evicted.append(url.path)
         }
     }
@@ -150,7 +151,80 @@ final class SpaceManagementTests: XCTestCase {
 
         XCTAssertEqual(outcome.evicted, 1)
         XCTAssertEqual(outcome.failed.map(\.path), [second.path])
+        XCTAssertEqual(outcome.failureCodes, ["probe/1"])
+        XCTAssertEqual(probe.attempts, 3)
         XCTAssertFalse(outcome.isComplete)
+    }
+
+    func testEvictionRetryRequiresFreshUploadConfirmation() async {
+        let probe = FakeProbe()
+        let url = cacheRoot.appendingPathComponent("busy.pack")
+        probe.ubiquitous = [url.path]
+        probe.uploaded = [url.path]
+        probe.failOnce = [url.path]
+        let manager = ICloudEvictionManager(probe: probe)
+        let recovered = await manager.evictLocalCopies(of: [url])
+        XCTAssertEqual(recovered.evicted, 1)
+        XCTAssertTrue(recovered.isComplete)
+        XCTAssertEqual(probe.attempts, 2)
+
+        probe.evicted = []
+        probe.failOnce = [url.path]
+        probe.loseUploadAfterFailure = true
+        let skipped = await manager.evictLocalCopies(of: [url])
+        XCTAssertEqual(skipped.skippedNotUploaded, [url])
+        XCTAssertFalse(skipped.isComplete)
+        XCTAssertEqual(probe.attempts, 3)
+    }
+
+    func testConfirmedCloudUploadDefersReleaseAndRechecksFreshMetadata() async throws {
+        let probe = FakeProbe()
+        let leases = LocalCopyLeaseManager()
+        let coordinator = CloudAccessCoordinator(
+            access: ICloudCoordinatedFileAccess(), tracker: NoopUploadTracker(),
+            eviction: ICloudEvictionManager(probe: probe), leaseManager: leases
+        )
+        let ready = cacheRoot.appendingPathComponent("ready")
+        let uploading = cacheRoot.appendingPathComponent("pending")
+        let pinned = cacheRoot.appendingPathComponent("pinned")
+        probe.ubiquitous = [ready.path, uploading.path, pinned.path]
+        probe.uploaded = probe.ubiquitous
+        for url in [ready, ready, uploading, pinned] {
+            try await coordinator.confirmAndRelease(url: url)
+        }
+        XCTAssertEqual(probe.attempts, 0)
+        probe.uploaded.remove(uploading.path)
+        await leases.pin(pinned)
+        await coordinator.flushReadEvictionsForTesting()
+        XCTAssertEqual(probe.evicted, [ready.path])
+        XCTAssertEqual(probe.attempts, 1)
+        await leases.unpin(pinned)
+    }
+
+    func testDelayedEvictionCoalescesRechecksUploadAndRespectsPins() async {
+        let probe = FakeProbe()
+        let leases = LocalCopyLeaseManager()
+        let scheduler = ReadLocalCopyEvictionScheduler(
+            leaseManager: leases, eviction: ICloudEvictionManager(probe: probe), observer: nil
+        )
+        let ready = cacheRoot.appendingPathComponent("ready")
+        let pinned = cacheRoot.appendingPathComponent("pinned")
+        let pending = cacheRoot.appendingPathComponent("pending")
+        let other = cacheRoot.appendingPathComponent("other")
+        probe.ubiquitous = [ready.path, pinned.path, pending.path, other.path]
+        probe.uploaded = [ready.path, pinned.path, other.path]
+        await leases.pin(pinned)
+        var failed = EvictionOutcome(failed: [ready, pinned, pending, other])
+        failed.failureCodes = ["NSCocoaErrorDomain/512", "NSCocoaErrorDomain/255",
+                               "NSCocoaErrorDomain/512", "NSCocoaErrorDomain/513"]
+        await scheduler.retryProviderFailures(failed)
+        await scheduler.retryProviderFailures(failed)
+        await scheduler.flushDeferred()
+        await leases.unpin(pinned)
+        probe.uploaded.insert(pending.path)
+        await scheduler.flushDeferred()
+        XCTAssertEqual(probe.evicted, [ready.path])
+        XCTAssertEqual(probe.attempts, 1)
     }
 
     func testEvictionRequestRemainsPendingUntilProviderReportsDataless() async {
@@ -171,6 +245,34 @@ final class SpaceManagementTests: XCTestCase {
         XCTAssertEqual(verified.alreadyReleased, 1)
         XCTAssertEqual(probe.evicted, [url.path], "Already dataless data needs no second request")
         XCTAssertTrue(verified.isComplete)
+    }
+
+    func testAwaitingReleaseGetsOneDelayedRetryThenBacksOffForPeriodicSweep() async {
+        let probe = FakeProbe()
+        let url = cacheRoot.appendingPathComponent("pending-release.pack")
+        probe.ubiquitous = [url.path]
+        probe.uploaded = [url.path]
+        probe.asynchronous = [url.path]
+        let manager = ICloudEvictionManager(probe: probe)
+        let scheduler = ReadLocalCopyEvictionScheduler(
+            leaseManager: LocalCopyLeaseManager(), eviction: manager, observer: nil
+        )
+
+        let first = await manager.evictLocalCopies(of: [url])
+        XCTAssertEqual(first.awaitingRelease, [url])
+        XCTAssertEqual(probe.attempts, 1)
+
+        await scheduler.retryProviderFailures(first)
+        await scheduler.flushDeferred()
+        XCTAssertEqual(probe.attempts, 2, "系统暂未释放的文件应在延迟窗口后复查一次")
+        await scheduler.retryProviderFailures(EvictionOutcome(awaitingRelease: [url]))
+        await scheduler.flushDeferred()
+        XCTAssertEqual(probe.attempts, 2, "连续待释放不能形成每 30 秒一次的后台请求循环")
+
+        probe.asynchronous = []
+        let periodic = await manager.evictLocalCopies(of: [url])
+        XCTAssertEqual(periodic.alreadyReleased, 1)
+        XCTAssertEqual(probe.attempts, 2)
     }
 
     func testReleaseUploadedCopiesReleasesOnlyConfirmedUploads() async throws {
@@ -202,6 +304,33 @@ final class SpaceManagementTests: XCTestCase {
         XCTAssertFalse(report.isComplete)
     }
 
+    func testReleaseUploadedCopiesSkipsFilesPinnedByActiveReader() async throws {
+        let probe = FakeProbe()
+        let file = cacheRoot.appendingPathComponent("active-read.pack")
+        try Data(repeating: 3, count: 64).write(to: file)
+        let key = URL(fileURLWithPath: file.path).standardizedFileURL
+        probe.ubiquitous = [key.path]
+        probe.uploaded = [key.path]
+        let leases = LocalCopyLeaseManager()
+        let manager = ICloudEvictionManager(probe: probe)
+        await leases.pin(key)
+
+        let protected = await manager.releaseUploadedCopies(
+            in: cacheRoot, minimumBytes: 1, leaseManager: leases
+        )
+        XCTAssertEqual(protected.scanned, 1)
+        XCTAssertEqual(protected.skippedInUse, 1)
+        XCTAssertEqual(protected.released, 0)
+        XCTAssertEqual(probe.attempts, 0, "正在读取的文件不能回收")
+
+        await leases.unpin(key)
+        let released = await manager.releaseUploadedCopies(
+            in: cacheRoot, minimumBytes: 1, leaseManager: leases
+        )
+        XCTAssertEqual(released.released, 1)
+        XCTAssertEqual(probe.attempts, 1)
+    }
+
     func testLocalCopyUsageCountsMaterializedFiles() throws {
         let root = cacheRoot.appendingPathComponent("cloud", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -214,6 +343,22 @@ final class SpaceManagementTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(snapshot.materializedBytes, 5120)
         XCTAssertEqual(snapshot.releasedFiles, 0)
         XCTAssertFalse(snapshot.truncated)
+    }
+
+    func testLocalCopyUsageSkipsHiddenFilesAndSymbolicLinksAndBoundsWalk() throws {
+        let fm = FileManager.default
+        let root = cacheRoot.appendingPathComponent("cloud", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let pack = root.appendingPathComponent("data.pack")
+        try Data(repeating: 1, count: 4096).write(to: pack)
+        try Data(repeating: 2, count: 4096).write(to: root.appendingPathComponent(".hidden"))
+        try fm.createSymbolicLink(at: root.appendingPathComponent("link"), withDestinationURL: pack)
+
+        let snapshot = LocalCopyUsage.snapshot(of: root)
+
+        XCTAssertEqual(snapshot.materializedFiles, 1)
+        XCTAssertEqual(snapshot.materializedBytes, 4096)
+        XCTAssertTrue(LocalCopyUsage.snapshot(of: root, limit: 1).truncated)
     }
 
     func testReleaseUploadedCopiesSkipsSmallMetadata() async throws {

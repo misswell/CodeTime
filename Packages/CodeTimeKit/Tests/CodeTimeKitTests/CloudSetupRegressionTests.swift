@@ -213,6 +213,26 @@ final class CloudSetupRegressionTests: XCTestCase {
         XCTAssertFalse(probes.contains(where: { $0.hasPrefix("CodeTime-UploadProbe-") }))
     }
 
+    func testInternalICloudDetectionDoesNotWriteProbeWhenProvisioningIsDisabled() async throws {
+        let container = root.appendingPathComponent("read-only-detect", isDirectory: true)
+        try FileManager.default.createDirectory(at: container, withIntermediateDirectories: true)
+        let storage = container
+            .appendingPathComponent("Documents", isDirectory: true)
+            .appendingPathComponent(CloudSetupService.storageFolderName, isDirectory: true)
+
+        let status = await CloudSetupService.detect(
+            probe: probe(container: container, defaultContainer: container),
+            provision: false
+        )
+
+        XCTAssertEqual(status.state, .ready)
+        XCTAssertEqual(status.storageRoot, storage)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: storage.path),
+            "高频内部读取路径不得为了定位容器而反复创建目录或写探测文件"
+        )
+    }
+
     func testUploadDiagnosticsPreserveUnderlyingProviderErrorAndRedactIdentity() throws {
         let rows = OSAllocatedUnfairLock(initialState: [String]())
         let logger = ICloudUploadDiagnostics { row in rows.withLock { $0.append(row) } }

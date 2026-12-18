@@ -3,7 +3,7 @@ import CryptoKit
 import SharedModels
 import CodeTimeSecurity
 
-public enum CloudFirstEngineError: Error, Sendable, Equatable {
+public enum CloudFirstEngineError: LocalizedError, Sendable, Equatable {
     case scanIncomplete(reason: String, paths: [String])
     case unstableFile(path: String, attempts: Int)
     case fileReadFailed(path: String, detail: String)
@@ -15,6 +15,29 @@ public enum CloudFirstEngineError: Error, Sendable, Equatable {
     case referenceNotDurable(objectID: String, detail: String)
     case directoryMetadataLimit(path: String, entries: Int, bytes: Int64)
     case cancelled
+
+    public var errorDescription: String? {
+        switch self {
+        case .scanIncomplete(let reason, let paths):
+            return "项目扫描未完成：\(reason)（\(paths.prefix(3).joined(separator: "、"))）"
+        case .unstableFile(let path, let attempts):
+            return "文件在备份读取期间持续变化，已尝试 \(attempts) 次：\(path)"
+        case .fileReadFailed(let path, let detail):
+            return "无法读取项目文件 \(path)：\(detail)"
+        case .uploadFailed(let path, let detail):
+            return "项目文件 \(path) 的备份数据上传失败：\(detail)"
+        case .spoolFull(let pending, let limit):
+            return "待上传数据达到上限（\(CodeTimeFormat.bytes(pending)) / \(CodeTimeFormat.bytes(limit))）"
+        case .diskSpaceExhausted(let free, let reserve):
+            return "启动磁盘空间不足（可用 \(CodeTimeFormat.bytes(free))，保留 \(CodeTimeFormat.bytes(reserve))）"
+        case .referenceNotDurable(let id, let detail):
+            return "iCloud 尚未确认备份对象 \(id.prefix(8))：\(detail)"
+        case .directoryMetadataLimit(let path, let entries, let bytes):
+            return "目录 \(path) 超出备份格式上限（\(entries) 项，\(CodeTimeFormat.bytes(bytes))）"
+        case .cancelled:
+            return "备份已取消"
+        }
+    }
 
     public var diagnosticCode: String {
         switch self {
@@ -36,6 +59,8 @@ public struct BackupRunOptions: Sendable {
     public var uploadConcurrency: Int
     /// Attempts for a file whose identity moves while it is being read.
     public var maxReadAttempts: Int
+    /// Don't keep a stale source inventory across a long iCloud preflight.
+    var sourceRefreshInterval: Duration = .seconds(30)
     /// Publish even when part of the tree could not be read. Default false: a
     /// snapshot that silently misses files is worse than a failed backup.
     public var allowIncompleteScan: Bool
@@ -187,6 +212,14 @@ public struct BackupRunReport: Sendable, Equatable {
 /// chunks → nodes → manifest (encrypted) → commit marker.
 /// A version that did not reach its commit marker is invisible to readers.
 public struct CloudFirstBackupEngine: Sendable {
+    /// Synchronous FileProvider metadata calls are expensive and can block a
+    /// worker thread. Keep this separate from content upload concurrency.
+    private static let remoteMetadataConcurrency = 2
+    /// A reference checked shortly before publication need not be queried
+    /// again during the same backup run. GC has a minimum one-day grace period,
+    /// and older receipts are always rechecked before Commit.
+    private static let durableReceiptMaxAge: TimeInterval = 15 * 60
+
     private let keyRing: RepositoryKeyRing
     private var masterKey: Data { keyRing.current.masterKey }
     private var keyMode: RepositoryKeyMode { keyRing.mode }
@@ -271,17 +304,22 @@ public struct CloudFirstBackupEngine: Sendable {
         )
         options.scratchDatabaseObserver?(staging.databaseURL)
         let scanner = ProjectScanner(matcher: matcher, options: scanOptions)
-        let scan = try staging.scan(
-            with: scanner, root: root, minimumChunkSize: options.chunker.minSize, isCancelled: isCancelled
-        )
-        if isCancelled() { throw CloudFirstEngineError.cancelled }
-        if !scan.isComplete && !options.allowIncompleteScan {
-            throw CloudFirstEngineError.scanIncomplete(
-                reason: scan.truncatedReason ?? "项目扫描不完整",
-                paths: Array(scan.permissionErrors.prefix(20))
+        func checkedScan() throws -> ScanResult {
+            let scan = try staging.scan(
+                with: scanner, root: root, minimumChunkSize: options.chunker.minSize, isCancelled: isCancelled
             )
+            if isCancelled() { throw CloudFirstEngineError.cancelled }
+            if !scan.isComplete && !options.allowIncompleteScan {
+                throw CloudFirstEngineError.scanIncomplete(
+                    reason: scan.truncatedReason ?? "项目扫描不完整",
+                    paths: Array(scan.permissionErrors.prefix(20))
+                )
+            }
+            try staging.checkScannedDirectoryBudgets()
+            return scan
         }
-        try staging.checkScannedDirectoryBudgets()
+        var scan = try checkedScan()
+        let preflightStart = ContinuousClock.now
         options.phaseObserver?(BackupPhaseSample(
             phase: .scan,
             temporaryIndexBytes: staging.diskBytes,
@@ -292,14 +330,6 @@ public struct CloudFirstBackupEngine: Sendable {
         let parent = try await index
             .snapshotRecords(projectID: projectID, limit: 20)
             .first { $0.isCommitted }
-
-        var report = BackupRunReport(
-            snapshotID: snapshotID,
-            parentSnapshotID: parent?.snapshotID,
-            filesScanned: staging.fileCount,
-            excludedFileCount: scan.excludedCount,
-            excludedSize: scan.excludedBytes
-        )
 
         let encoder = ObjectEncoder(keyRing: keyRing)
         let batchSize = 512
@@ -339,6 +369,22 @@ public struct CloudFirstBackupEngine: Sendable {
                 filesScanned: staging.fileCount
             ))
         }
+        // A Git index or editor file can be atomically replaced during cloud
+        // verification. Refresh the inventory once, before staging any file.
+        // Only the source scan expires. Keep the verified chunk registry.
+        if preflightStart.duration(to: .now) >= options.sourceRefreshInterval {
+            if isCancelled() { throw CloudFirstEngineError.cancelled }
+            try staging.clearSourceInventory()
+            scan = try checkedScan()
+        }
+        var report = BackupRunReport(
+            snapshotID: snapshotID,
+            parentSnapshotID: parent?.snapshotID,
+            filesScanned: staging.fileCount,
+            excludedFileCount: scan.excludedCount,
+            excludedSize: scan.excludedBytes
+        )
+
         var packBuffer = options.packObjectsUpTo.map {
             PackBuffer(
                 threshold: $0,
@@ -513,6 +559,12 @@ public struct CloudFirstBackupEngine: Sendable {
             report.nodeCount += 1
             if directory.path.isEmpty {
                 rootNodeID = node.nodeID
+                // Seed only the root already in hand. The timeline checks the commit
+                // state before exposing it. A cache miss never fails the backup.
+                if node.files.count + node.directories.count <= 4096,
+                   let pages = index as? any TimelineDirectoryIndex {
+                    try? await pages.cacheDirectory(TimelineDirectory(node), projectID: projectID)
+                }
                 fileCount = node.fileCount
                 report.totalBytes = node.totalBytes
             }
@@ -999,24 +1051,41 @@ public struct CloudFirstBackupEngine: Sendable {
         _ staging: ProjectScanStaging,
         isCancelled: @Sendable () -> Bool
     ) async throws {
+        let checkedAt = clock()
+        let cutoff = checkedAt.addingTimeInterval(-Self.durableReceiptMaxAge)
         var cursor = ""
-        let window = max(1, options.uploadConcurrency)
         while true {
             if isCancelled() { throw CloudFirstEngineError.cancelled }
-            let locations = try staging.locationPage(after: cursor, limit: window)
+            let locations = try staging.locationPage(after: cursor, limit: 512)
             guard let last = locations.last else { return }
             cursor = last.key
-            try await withThrowingTaskGroup(of: Void.self) { group in
-                for location in locations {
+            let pending = try locations.filter { location in
+                let isFresh = try staging.isDurablyVerified(location.key, notBefore: cutoff)
+                return !isFresh
+            }
+            guard !pending.isEmpty else { continue }
+            try await withThrowingTaskGroup(of: String.self) { group in
+                var next = 0
+                func enqueue() {
+                    guard !isCancelled(), next < pending.count else { return }
+                    let location = pending[next]
+                    next += 1
                     group.addTask {
                         guard try await self.probeRemoteDurability(kind: location.kind, id: location.id) else {
                             throw CloudFirstEngineError.referenceNotDurable(
                                 objectID: location.id, detail: "Commit 前最终一致性检查失败（\(location.kind)）"
                             )
                         }
+                        return location.key
                     }
                 }
-                try await group.waitForAll()
+                for _ in 0..<min(Self.remoteMetadataConcurrency, pending.count) {
+                    enqueue()
+                }
+                while let key = try await group.next() {
+                    try staging.markDurableLocations([key], at: checkedAt)
+                    enqueue()
+                }
             }
         }
     }
@@ -1026,7 +1095,7 @@ public struct CloudFirstBackupEngine: Sendable {
     /// Probes cloud metadata for every chunk the local index claims is reusable.
     /// Packs are checked once per pack; standalone objects once per object.
     /// `.failed` is treated as not reusable (the caller will re-upload it);
-    /// `.inaccessible` aborts because the true state is unknown.
+    /// An inaccessible item must become readable before the snapshot can proceed.
     private func verifiedRemoteObjectIDs(
         in known: [String: ChunkRecordV3],
         staging: ProjectScanStaging
@@ -1057,7 +1126,7 @@ public struct CloudFirstBackupEngine: Sendable {
         var results: [String: Bool] = [:]
         try await withThrowingTaskGroup(of: (String, Bool).self) { group in
             var next = 0
-            let window = min(max(1, options.uploadConcurrency), pending.count)
+            let window = min(Self.remoteMetadataConcurrency, pending.count)
             func enqueue() {
                 guard next < pending.count else { return }
                 let probe = pending[next]
@@ -1074,6 +1143,8 @@ public struct CloudFirstBackupEngine: Sendable {
             }
         }
         try staging.savePreflightResults(results)
+        let freshlyVerified = results.compactMap { $0.value ? $0.key : nil }
+        try staging.markDurableLocations(freshlyVerified, at: clock())
 
         var result = Set<String>()
         for (id, record) in known {
@@ -1089,6 +1160,7 @@ public struct CloudFirstBackupEngine: Sendable {
 
     private func probeRemoteDurability(kind: String, id: String) async throws -> Bool {
         let deadline = Date().addingTimeInterval(30)
+        var unavailableRetries = 0
         while true {
             let state: CloudObjectState
             if kind == "pack" {
@@ -1100,14 +1172,20 @@ public struct CloudFirstBackupEngine: Sendable {
             case .uploaded, .verified, .packed:
                 // State proves presence, not intact bytes. The production
                 // UploadQueue validates content before a new snapshot reuses it.
-                if let validator = sink as? any RemoteReuseValidating {
-                    if kind == "pack" {
-                        try await validator.validateReusablePack(id)
-                    } else {
-                        try await validator.validateReusableObject(id)
+                do {
+                    if let validator = sink as? any RemoteReuseValidating {
+                        if kind == "pack" {
+                            try await validator.validateReusablePack(id)
+                        } else {
+                            try await validator.validateReusableObject(id)
+                        }
+                    }
+                    return true
+                } catch let error as CloudObjectLifecycleError {
+                    guard case .stateUnavailable = error, unavailableRetries < 2 else {
+                        throw error
                     }
                 }
-                return true
             case .absent, .staged, .localDurable, .failed:
                 return false
             case .uploading:
@@ -1118,9 +1196,16 @@ public struct CloudFirstBackupEngine: Sendable {
                     )
                 }
                 try await Task.sleep(nanoseconds: 100_000_000)
+                continue
             case .inaccessible(let detail):
-                throw CloudObjectLifecycleError.stateUnavailable(objectID: id, detail: detail)
+                guard unavailableRetries < 2 else {
+                    throw CloudObjectLifecycleError.stateUnavailable(objectID: id, detail: detail)
+                }
             }
+            // File Provider can briefly change or withhold metadata while an
+            // item is materialized. Recheck the full state and integrity.
+            unavailableRetries += 1
+            try await Task.sleep(for: .milliseconds(500))
         }
     }
 

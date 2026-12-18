@@ -232,8 +232,8 @@ public enum CloudSyncState: String, Codable, Sendable {
     public var displayName: String {
         switch self {
         case .localOnly: return "仅本地"
-        case .pending: return "等待上传"
-        case .uploading: return "正在上传"
+        case .pending: return "等待同步"
+        case .uploading: return "正在同步"
         case .synced: return "云端已同步"
         case .failed: return "同步失败"
         case .unknown: return "状态未知"

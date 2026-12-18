@@ -151,6 +151,10 @@ public struct ObjectEncoder: Sendable {
         hasher.objectID(forChunk: chunk)
     }
 
+    func matchesPlaintext(_ data: Data, objectID: String, size: Int64) -> Bool {
+        Int64(data.count) == size && profiles.contains { $0.hasher.objectID(forChunk: data) == objectID }
+    }
+
     /// The object key is derived per key version. Key version therefore actually
     /// participates in HKDF instead of being a decorative header field.
     private func objectKey(for version: UInt16, masterKey: Data) -> SymmetricKey {

@@ -59,6 +59,100 @@ final class ServiceV3IntegrationTests: XCTestCase {
         return (project, mirror)
     }
 
+    func testSchedulerRunsOneMaintenanceTaskAndDrainsOnStop() async throws {
+        let scheduler = BackupScheduler(service: service, lockPath: paths.schedulerLock.path)
+        let began = expectation(description: "maintenance started")
+        let ended = expectation(description: "maintenance stopped")
+        let accepted = await scheduler.startMaintenanceIfIdle {
+            began.fulfill()
+            defer { ended.fulfill() }
+            try? await Task.sleep(for: .seconds(20))
+        }
+        XCTAssertTrue(accepted)
+        await fulfillment(of: [began], timeout: 3)
+        let duplicate = await scheduler.startMaintenanceIfIdle { XCTFail("重复启动") }
+        XCTAssertFalse(duplicate)
+        await scheduler.stopAcceptingNewWork()
+        await fulfillment(of: [ended], timeout: 3)
+        let afterStop = await scheduler.startMaintenanceIfIdle { XCTFail("停止后不得运行") }
+        XCTAssertFalse(afterStop)
+    }
+
+    func testVerificationWaitsForPendingPublicationAndStillDetectsMissingCommit() async throws {
+        let (project, _) = try await configureV3()
+        let outcome = try await service.createSnapshot(projectID: project.id, trigger: .manual)
+        let store = try await service.currentV3Store()
+        let commits = try await store.commits(projectID: project.id)
+        let commit = try XCTUnwrap(commits.first)
+        let id = outcome.snapshot.id
+        let marker = store.layout.commitURL(projectID: project.id, snapshotID: id)
+        let staged = workspace.appendingPathComponent("staged.commit")
+        try FileManager.default.moveItem(at: marker, to: staged)
+        try await service.database.enqueueCloudPublish(CloudPublishIntentV3(
+            snapshotID: id, projectID: project.id, deviceID: commit.deviceID,
+            createdAt: commit.committedAt, stagingDirectoryPath: workspace.path,
+            sealedManifest: Data(), manifestPayloadHash: commit.manifestPayloadHash,
+            commit: commit, rootNodeID: "root", nodeCount: commit.nodeCount,
+            fileCount: commit.fileCount, totalBytes: commit.totalBytes, keyVersion: 1
+        ))
+
+        do {
+            _ = try await service.verifySnapshot(projectID: project.id, snapshotID: id)
+            XCTFail("A staged snapshot must not be marked verified")
+        } catch is SnapshotPublicationPending {}
+        await service.runMaintenanceIfDue(.verify)
+        let state = try await service.database.maintenanceState(.verify)
+        let skipped = try XCTUnwrap(state)
+        XCTAssertEqual(skipped.failureCount, 0)
+        XCTAssertNil(skipped.lastSuccessAt)
+        XCTAssertNotNil(skipped.lastSkippedReason)
+        let attempted = try XCTUnwrap(skipped.lastAttemptAt)
+        XCTAssertEqual(skipped.nextRunAt, attempted.addingTimeInterval(300))
+
+        await service.runMaintenanceIfDue(.cleanup)
+        let cleanupState = try await service.database.maintenanceState(.cleanup)
+        let cleanup = try XCTUnwrap(cleanupState)
+        XCTAssertEqual(cleanup.failureCount, 0)
+        XCTAssertNil(cleanup.lastSuccessAt)
+        XCTAssertTrue(cleanup.lastSkippedReason?.contains("发布") == true)
+        let cleanupAttempt = try XCTUnwrap(cleanup.lastAttemptAt)
+        XCTAssertEqual(cleanup.nextRunAt, cleanupAttempt.addingTimeInterval(300))
+        let manual = try await service.runV3GarbageCollection(applyDeletions: true)
+        XCTAssertTrue(manual?.skippedReason?.contains("发布") == true)
+        XCTAssertEqual(V3GCError.unsafe("缺少根节点").localizedDescription, "缺少根节点")
+
+        try await service.database.removeCloudPublish(id)
+        do {
+            _ = try await service.verifyCloud()
+            XCTFail("Missing commit without a pending intent must fail")
+        } catch let error as CloudRestoreError {
+            XCTAssertEqual(error, .commitMissing(id))
+        }
+        try FileManager.default.moveItem(at: staged, to: marker)
+        await service.runMaintenanceIfDue(.verify, now: attempted.addingTimeInterval(301))
+        let completed = try await service.database.maintenanceState(.verify)
+        XCTAssertNotNil(completed?.lastSuccessAt)
+        XCTAssertNil(completed?.lastSkippedReason)
+    }
+
+    func testLocalReclaimMaintenanceHonorsConfiguredCycleOutsideICloud() async throws {
+        _ = try await configureV3()
+        var settings = try await service.currentSettings()
+        settings.scheduler.localReclaimIntervalHours = 2
+        settings = try await service.saveSettings(settings)
+        XCTAssertEqual(settings.scheduler.localReclaimIntervalHours, 2)
+
+        let started = Date()
+        await service.runMaintenanceIfDue(.localReclaim, now: started)
+        let storedState = try await service.database.maintenanceState(.localReclaim)
+        let state = try XCTUnwrap(storedState)
+        XCTAssertNil(state.lastSuccessAt)
+        XCTAssertEqual(state.failureCount, 0)
+        XCTAssertTrue(state.lastSkippedReason?.contains("iCloud") == true)
+        let attempted = try XCTUnwrap(state.lastAttemptAt)
+        XCTAssertEqual(try XCTUnwrap(state.nextRunAt).timeIntervalSince(attempted), 7_200, accuracy: 2)
+    }
+
     func testConfirmedCommitRepairsFailedSQLiteImportAtStartup() async throws {
         let (project, _) = try await configureV3()
         let link = URL(fileURLWithPath: project.rootPath).appendingPathComponent("readme-link")
@@ -122,6 +216,160 @@ final class ServiceV3IntegrationTests: XCTestCase {
         XCTAssertEqual(commits.count, 2)
     }
 
+    func testNewBackupWaitsForIndexRecoveryBeforeChoosingParent() async throws {
+        let (project, _) = try await configureV3()
+        let first = try await service.createSnapshot(projectID: project.id, trigger: .manual)
+        let store = try await service.currentV3Store()
+        try await service.database.updateSnapshotRecord(
+            first.snapshot.id,
+            commitState: .pending
+        )
+        try await service.database.exec("""
+            CREATE TEMP TRIGGER fail_file_index BEFORE INSERT ON v3_file_index
+            BEGIN SELECT RAISE(ABORT, 'temporary index import failure'); END;
+            """)
+        await service.reconcileV3CommittedIndexes()
+        let pending = try await service.database.pendingCommitIndexRecords(after: "")
+        XCTAssertEqual(pending.map(\.snapshotID), [first.snapshot.id])
+        let confirmedCommit = try await store.confirmedCommitForIndex(
+            projectID: project.id,
+            snapshotID: first.snapshot.id
+        )
+        XCTAssertNotNil(confirmedCommit)
+
+        try await service.database.exec("DROP TRIGGER fail_file_index")
+        let second = try await service.createSnapshot(projectID: project.id, trigger: .manual)
+        let record = try await service.database.snapshotRecord(second.snapshot.id)
+        XCTAssertEqual(record?.parentSnapshotID, first.snapshot.id)
+        let remaining = try await service.database.pendingCommitIndexRecords(after: "")
+        XCTAssertTrue(remaining.isEmpty)
+    }
+
+    func testTimelineSearchIsOfflineVersionScopedAndReportsMissingPages() async throws {
+        let (project, mirror) = try await configureV3()
+        let first = try await service.createSnapshot(projectID: project.id, trigger: .manual).snapshot.id
+        let partial = try await service.searchTimelineIndex(snapshotID: first, query: "data")
+        XCTAssertTrue(partial.truncated)
+        XCTAssertTrue(partial.entries.isEmpty)
+        XCTAssertNotNil(partial.truncationReason)
+        _ = try await service.timelineDirectory(snapshotID: first, path: "src")
+        let source = URL(fileURLWithPath: project.rootPath)
+        try Data("new".utf8).write(to: source.appendingPathComponent("src/new.txt"))
+        let second = try await service.createSnapshot(projectID: project.id, trigger: .manual).snapshot.id
+        _ = try await service.timelineDirectory(snapshotID: second, path: "src")
+        try FileManager.default.moveItem(at: mirror, to: workspace.appendingPathComponent("offline"))
+        let offline = try CodeTimeService(paths: paths, keychain: keychain)
+        let old = try await offline.searchTimelineIndex(snapshotID: first, query: ".TXT")
+        let new = try await offline.searchTimelineIndex(snapshotID: second, query: "src/")
+        XCTAssertFalse(old.truncated)
+        XCTAssertEqual(old.entries.map(\.path), ["src/data.txt"])
+        XCTAssertEqual(new.entries.map(\.path), ["src/data.txt", "src/new.txt"])
+        let limited = try await offline.searchTimelineIndex(snapshotID: second, query: ".txt", limits: SearchLimits(maxResults: 1))
+        XCTAssertEqual(limited.entries.count, 1)
+        XCTAssertTrue(limited.truncated)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: mirror.path))
+    }
+
+    func testTimelineUsesCommittedRootsAndReusesOfflineListingsWithoutAuthorizingRestore() async throws {
+        let (project, mirror) = try await configureV3()
+        let first = try await service.createSnapshot(projectID: project.id, trigger: .manual).snapshot.id
+        let firstRecord = try await service.database.snapshotRecord(first)
+        let root = try XCTUnwrap(firstRecord).rootNodeID
+        let seeded = try await service.database.cachedDirectory(projectID: project.id, nodeID: root)
+        XCTAssertEqual(seeded?.entries.map(\.name), ["src", "README.md"])
+        let other = try await service.database.cachedDirectory(projectID: UUID(), nodeID: root)
+        XCTAssertNil(other)
+        let nested = try await service.timelineDirectory(snapshotID: first, path: "src")
+        XCTAssertEqual(nested.map(\.path), ["src/data.txt"])
+        let source = URL(fileURLWithPath: project.rootPath)
+        try Data("new".utf8).write(to: source.appendingPathComponent("src/new.txt"))
+        let second = try await service.createSnapshot(projectID: project.id, trigger: .manual).snapshot.id
+        let newer = try await service.timelineDirectory(snapshotID: second, path: "src")
+        XCTAssertEqual(newer.map(\.name), ["data.txt", "new.txt"])
+        try FileManager.default.moveItem(at: mirror, to: workspace.appendingPathComponent("offline"))
+        let offline = try CodeTimeService(paths: paths, keychain: keychain)
+        let oldListing = try await offline.timelineDirectory(snapshotID: first, path: "src")
+        let newListing = try await offline.timelineDirectory(snapshotID: second, path: "src")
+        XCTAssertEqual(oldListing, nested)
+        XCTAssertEqual(newListing, newer)
+        let target = workspace.appendingPathComponent("unavailable")
+        do {
+            _ = try await service.restore(RestoreRequest(
+                projectID: project.id, snapshotID: first, relativePath: "src", mode: .copy, destination: target
+            ))
+            XCTFail("A cached directory cannot authorize a restore without a commit")
+        } catch {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+        }
+    }
+
+    func testTimelinePreviewUsesCachedDirectoryWithoutReloadingManifestOrCommit() async throws {
+        let (project, _) = try await configureV3()
+        let snapshotID = try await service.createSnapshot(
+            projectID: project.id,
+            trigger: .manual
+        ).snapshot.id
+        _ = try await service.timelineDirectory(snapshotID: snapshotID, path: "")
+        _ = try await service.timelineDirectory(snapshotID: snapshotID, path: "src")
+
+        let store = try await service.currentV3Store()
+        let manifest = store.layout.manifestURL(projectID: project.id, snapshotID: snapshotID)
+        let commit = store.layout.commitURL(projectID: project.id, snapshotID: snapshotID)
+        try FileManager.default.removeItem(at: manifest)
+        try FileManager.default.removeItem(at: commit)
+
+        do {
+            _ = try await service.readFile(
+                snapshotID: snapshotID,
+                path: "src/data.txt",
+                maxBytes: 1_000_000
+            )
+            XCTFail("删除 manifest 和 commit 后，完整恢复路径必须失败")
+        } catch {
+            // Expected: this proves the preview test exercises the cached fast path.
+        }
+
+        let data = try await service.readTimelineFile(
+            snapshotID: snapshotID,
+            path: "src/data.txt",
+            maxBytes: 1_000_000
+        )
+        XCTAssertEqual(data, Data(String(repeating: "z", count: 60_000).utf8))
+    }
+
+    func testTimelineIndexTrimsOldPagesAndRejectsCorruption() async throws {
+        let database = service.database
+        let project = UUID()
+        // Fill the metadata budget in one SQLite transaction without touching iCloud.
+        try await database.exec("""
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 16)
+            INSERT INTO timeline_directories(project_id,node_id,checksum,bytes,payload)
+            SELECT 'test', CAST(i AS TEXT), 'bad', 1048576, zeroblob(1048576) FROM n;
+            """)
+        let page = TimelineDirectory(DirectoryNode(path: "", files: [], directories: [], nodeID: "test-root"))
+        try await database.cacheDirectory(page, projectID: project)
+        let total = try await database.scalarInt("SELECT sum(bytes) FROM timeline_directories")
+        XCTAssertLessThanOrEqual(total, 16 * 1024 * 1024)
+        let current = try await database.cachedDirectory(projectID: project, nodeID: page.nodeID)
+        XCTAssertNotNil(current)
+        try await database.exec("UPDATE timeline_directories SET checksum = 'bad' WHERE node_id='test-root'")
+        let corrupt = try await database.cachedDirectory(projectID: project, nodeID: page.nodeID)
+        XCTAssertNil(corrupt)
+    }
+
+    func testTimelineFolderRestoreExportsOnlySelectedSubtree() async throws {
+        let (project, _) = try await configureV3()
+        let id = try await service.createSnapshot(projectID: project.id, trigger: .manual).snapshot.id
+        let target = workspace.appendingPathComponent("folder-export", isDirectory: true)
+        let job = try await service.restore(RestoreRequest(
+            projectID: project.id, snapshotID: id, relativePath: "src", mode: .copy, destination: target
+        ))
+        XCTAssertEqual(job.status, .completed)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: target.path), ["src"])
+        XCTAssertEqual(try Data(contentsOf: target.appendingPathComponent("src/data.txt")),
+                       Data(String(repeating: "z", count: 60_000).utf8))
+    }
+
     func testCT161_ServiceBacksUpBrowsesRestoresAndReportsSpace() async throws {        let (project, mirror) = try await configureV3()
 
         let outcome = try await service.createSnapshot(projectID: project.id, trigger: .manual)
@@ -175,6 +423,15 @@ final class ServiceV3IntegrationTests: XCTestCase {
         XCTAssertEqual(storage.pendingTasks, 0, "上传确认后不应残留待上传任务")
         XCTAssertEqual(storage.cacheBudgetBytes, 128 * 1024 * 1024)
         XCTAssertGreaterThan(storage.indexedChunkBytes, 0)
+        let fetchedSummary = try await service.cloudSummary()
+        let cloudSummary = try XCTUnwrap(fetchedSummary)
+        XCTAssertGreaterThan(cloudSummary.objectCount, 0)
+        XCTAssertEqual(cloudSummary.byteSize, storage.indexedChunkBytes)
+        XCTAssertEqual(cloudSummary.generationCount, 1)
+        XCTAssertNotNil(cloudSummary.lastPublishedAt)
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: mirror.appendingPathComponent("devices").path
+        ), "v3 首页摘要不得创建或遍历旧 v2 设备目录")
 
         let verification = try await service.verifySnapshot(
             projectID: project.id,

@@ -64,12 +64,23 @@ final class SeventhRoundRegressionTests: XCTestCase {
     }
 
     private var repoRoot: URL {
-        URL(fileURLWithPath: #filePath)
+        let sourceRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
+        // Isolated build copies deliberately omit .git. Point report checks at
+        // the matching worktree so their commit binding is still exercised.
+        if FileManager.default.fileExists(atPath: sourceRoot.appendingPathComponent(".git").path) {
+            return sourceRoot
+        }
+        let linkedGit = sourceRoot.appendingPathComponent(".git")
+        if let destination = try? FileManager.default.destinationOfSymbolicLink(atPath: linkedGit.path) {
+            let gitPath = URL(fileURLWithPath: destination, relativeTo: linkedGit.deletingLastPathComponent()).standardizedFileURL
+            return gitPath.deletingLastPathComponent()
+        }
+        return sourceRoot
     }
 
     private func makeCloud(_ name: String) throws -> RegressionCloud {

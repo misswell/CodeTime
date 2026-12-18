@@ -67,7 +67,7 @@ public actor KopiaBackupEngine: BackupEngine {
             defaultParallelism: Int = 2,
             snapshotTimeout: TimeInterval = 7200,
             directoryCacheCapacity: Int = 512,
-            rootObjectCacheCapacity: Int = 128,
+            rootObjectCacheCapacity: Int = 512,
             maxDiffEntries: Int = 20_000,
             searchLimits: SearchLimits = .default
         ) {
@@ -454,8 +454,17 @@ public actor KopiaBackupEngine: BackupEngine {
     /// generation's snapshots really exist rather than only that Kopia connected.
     public func snapshotIdentifiers() async throws -> Set<String> {
         try await ensureRepository()
-        let result = try await kopia(["snapshot", "list", "--json", "--all"], timeout: 180)
+        let result = try await kopia(
+            ["snapshot", "list", "--json", "--all", "--show-identical", "--incomplete"],
+            timeout: 180
+        )
+        if result.stdoutTruncated {
+            throw CodeTimeError.outputTruncated(limit: result.stdout.count)
+        }
         let snapshots = try KopiaJSON.decode([KopiaSnapshotJSON].self, from: result.stdout)
+        guard snapshots.allSatisfy({ !$0.id.isEmpty }) else {
+            throw CodeTimeError.invalidOutput("Kopia 快照清单包含空 ID")
+        }
         return Set(snapshots.map(\.id))
     }
 
@@ -813,11 +822,14 @@ public actor KopiaBackupEngine: BackupEngine {
             throw CodeTimeError.outputTruncated(limit: result.stdout.count)
         }
         let snapshots = try KopiaJSON.decode([KopiaSnapshotJSON].self, from: result.stdout)
-        guard let snapshot = snapshots.first(where: { $0.id == snapshotID }),
-              let objectID = snapshot.rootEntry?.obj else {
+        for snapshot in snapshots {
+            if let objectID = snapshot.rootEntry?.obj, !snapshot.id.isEmpty {
+                cachedRootObjects.insert(objectID, for: snapshot.id)
+            }
+        }
+        guard let objectID = snapshots.first(where: { $0.id == snapshotID })?.rootEntry?.obj else {
             throw CodeTimeError.snapshotNotFound(snapshotID)
         }
-        cachedRootObjects.insert(objectID, for: snapshotID)
         return objectID
     }
 

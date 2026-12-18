@@ -39,7 +39,7 @@ enum SQLValue {
 /// * User configuration is written through `updateProjectConfig`, which validates a
 ///   revision, bumps it, and never touches runtime fields.
 public actor SQLiteStore {
-    public static let currentSchemaVersion = 4
+    public static let currentSchemaVersion = 7
 
     public let path: String
     private var db: OpaquePointer?
@@ -410,6 +410,52 @@ public actor SQLiteStore {
                 """)
             }
         }
+        if version < 7 {
+            try transaction(db) {
+                try exec(db, """
+                CREATE INDEX IF NOT EXISTS idx_v3_cache_lru
+                    ON v3_cache_index(last_accessed_at, cache_key);
+                CREATE INDEX IF NOT EXISTS idx_v3_cache_pinned_lru
+                    ON v3_cache_index(pinned, last_accessed_at, cache_key);
+
+                CREATE TABLE IF NOT EXISTS v3_cache_usage (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    bytes INTEGER NOT NULL
+                );
+                INSERT OR IGNORE INTO v3_cache_usage
+                    SELECT 1, COALESCE(SUM(cache_size), 0) FROM v3_cache_index;
+                CREATE TRIGGER IF NOT EXISTS v3_cache_usage_insert AFTER INSERT ON v3_cache_index
+                BEGIN
+                    UPDATE v3_cache_usage SET bytes = bytes + NEW.cache_size WHERE id = 1;
+                END;
+                CREATE TRIGGER IF NOT EXISTS v3_cache_usage_delete AFTER DELETE ON v3_cache_index
+                BEGIN
+                    UPDATE v3_cache_usage SET bytes = bytes - OLD.cache_size WHERE id = 1;
+                END;
+                CREATE TRIGGER IF NOT EXISTS v3_cache_usage_update AFTER UPDATE OF cache_size ON v3_cache_index
+                WHEN NEW.cache_size != OLD.cache_size
+                BEGIN
+                    UPDATE v3_cache_usage SET bytes = bytes + NEW.cache_size - OLD.cache_size WHERE id = 1;
+                END;
+                PRAGMA user_version=7;
+                """)
+            }
+        }
+        // Optional, rebuildable UI data. No change to the backup format or schema version.
+        try exec(db, """
+            CREATE TABLE IF NOT EXISTS timeline_directories (
+                project_id TEXT NOT NULL, node_id TEXT NOT NULL, checksum TEXT NOT NULL,
+                bytes INTEGER NOT NULL, payload BLOB NOT NULL, UNIQUE(project_id,node_id)
+            );
+            CREATE INDEX IF NOT EXISTS timeline_directory_sizes ON timeline_directories(bytes);
+            CREATE TABLE IF NOT EXISTS v3_node_pack_index (
+                node_id TEXT NOT NULL, device_id TEXT NOT NULL, pack_id TEXT NOT NULL,
+                byte_offset INTEGER NOT NULL, byte_length INTEGER NOT NULL,
+                PRIMARY KEY (node_id, device_id)
+            );
+            CREATE INDEX IF NOT EXISTS v3_node_pack_index_pack
+                ON v3_node_pack_index(device_id, pack_id);
+            """)
     }
 
     private static func columnExists(_ db: OpaquePointer, table: String, column: String) throws -> Bool {
@@ -574,6 +620,7 @@ public actor SQLiteStore {
             try upsert("DELETE FROM snapshots WHERE project_id=?", [.text(id.uuidString)])
             try upsert("DELETE FROM jobs WHERE project_id=?", [.text(id.uuidString)])
             try upsert("DELETE FROM restore_jobs WHERE project_id=?", [.text(id.uuidString)])
+            try upsert("DELETE FROM timeline_directories WHERE project_id=?", [.text(id.uuidString)])
             try upsert("DELETE FROM projects WHERE id=?", [.text(id.uuidString)])
         }
     }
@@ -644,6 +691,26 @@ public actor SQLiteStore {
         return try query(sql, params).compactMap { row in
             guard case .blob(let data) = row[0] else { return nil }
             return try decode(Snapshot.self, from: data)
+        }
+    }
+
+    /// The legacy index supplements Kopia's own inventory. Page by primary key
+    /// and classify v3 rows in SQL so neither history has a fixed result limit.
+    public func legacySnapshotIDs(after cursor: String?, limit: Int = 1024) throws -> [String] {
+        let rows = try query("""
+            SELECT s.id FROM snapshots AS s
+            WHERE s.id > ?
+              AND NOT EXISTS (SELECT 1 FROM v3_snapshot_index WHERE snapshot_id = s.id)
+              AND NOT EXISTS (SELECT 1 FROM v3_remote_snapshot_index WHERE snapshot_id = s.id)
+              AND NOT EXISTS (SELECT 1 FROM v3_pending_snapshot_publish WHERE snapshot_id = s.id)
+            ORDER BY s.id
+            LIMIT ?
+            """, [.text(cursor ?? ""), .int(Int64(limit))])
+        return try rows.map { row in
+            guard case .text(let id) = row.first else {
+                throw CodeTimeError.repositoryUnavailable("旧版本索引包含无效的快照 ID")
+            }
+            return id
         }
     }
 
@@ -853,6 +920,18 @@ public actor SQLiteStore {
                       existing.projectID == projectID else {
                     return nil
                 }
+                if existing.state == .queued,
+                   !(try query("""
+                       SELECT 1 FROM jobs AS j WHERE j.id = ? AND (\(Self.coveredBackupRetry))
+                       """, [.text(existing.id.uuidString)])).isEmpty {
+                    var retired = existing
+                    retired.state = .cancelled
+                    retired.finishedAt = Date()
+                    retired.nextRetryAt = nil
+                    retired.errorMessage = "同一项目已有较新的完整备份"
+                    try upsertJob(retired)
+                    return nil
+                }
                 if let lease = existing.lease, !lease.isReclaimable() { return nil }
                 claimedJob = existing
             } else {
@@ -963,13 +1042,58 @@ public actor SQLiteStore {
         return recovered
     }
 
-    /// Queued jobs that are due now (never retried, or past `nextRetryAt`).
-    public func dueRetryJobs(now: Date = Date(), limit: Int = 50) throws -> [BackupJob] {
-        try query("""
-        SELECT payload FROM jobs
-        WHERE state='queued' AND (next_retry_at IS NULL OR next_retry_at <= ?)
-        ORDER BY created_at ASC LIMIT ?
-        """, [.double(now.timeIntervalSince1970), .int(Int64(limit))]).compactMap { row in
+    /// A complete snapshot built on this Mac supersedes an older retry. The
+    /// v3 index or durable publish intent distinguishes it from remote history.
+    private static let coveredBackupRetry = """
+        j.job_type = 'backup' AND j.retry_count > 0 AND EXISTS (
+            SELECT 1 FROM snapshots AS s
+            WHERE s.project_id = j.project_id AND s.created_at > j.created_at AND s.status = 'complete'
+              AND (EXISTS (
+                  SELECT 1 FROM v3_snapshot_index AS v
+                  WHERE v.snapshot_id = s.id AND v.project_id = s.project_id AND v.commit_state = 'committed'
+              ) OR EXISTS (
+                  SELECT 1 FROM v3_pending_snapshot_publish AS p
+                  WHERE p.snapshot_id = s.id AND p.project_id = s.project_id
+              ))
+        )
+        """
+
+    /// A scheduled pass must not start another full scan during retry backoff.
+    public func pendingBackupRetryProjects() throws -> Set<UUID> {
+        let rows = try query("""
+            SELECT DISTINCT j.project_id FROM jobs AS j
+            WHERE j.state='queued' AND j.job_type='backup' AND j.retry_count > 0
+              AND NOT (\(Self.coveredBackupRetry))
+            """, [])
+        return Set(rows.compactMap { row in
+            guard case .text(let id) = row[0] else { return nil }
+            return UUID(uuidString: id)
+        })
+    }
+
+    /// Filter before LIMIT so a backlog for one busy project cannot starve uploads.
+    /// Raw callers still get all jobs. The scheduler runs one backup per project
+    /// and lets a successful snapshot supersede the remaining retries.
+    public func dueRetryJobs(
+        now: Date = Date(), limit: Int = 50, schedulingBackups: Bool? = nil
+    ) throws -> [BackupJob] {
+        let rows = try query("""
+        WITH due AS (
+            SELECT j.id, j.created_at,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY j.job_type, CASE WHEN j.job_type='backup' AND ? THEN j.project_id ELSE j.id END
+                       ORDER BY j.created_at, j.id
+                   ) AS position
+            FROM jobs AS j
+            WHERE j.state='queued' AND (j.next_retry_at IS NULL OR j.next_retry_at <= ?)
+              AND (? OR j.job_type!='backup')
+              AND NOT (\(Self.coveredBackupRetry))
+        )
+        SELECT j.payload FROM due JOIN jobs AS j ON j.id = due.id
+        WHERE due.position = 1 ORDER BY due.created_at, due.id LIMIT ?
+        """, [.int(schedulingBackups == true ? 1 : 0), .double(now.timeIntervalSince1970),
+              .int(schedulingBackups == false ? 0 : 1), .int(Int64(limit))])
+        return try rows.compactMap { row in
             guard case .blob(let data) = row[0] else { return nil }
             return try decode(BackupJob.self, from: data)
         }

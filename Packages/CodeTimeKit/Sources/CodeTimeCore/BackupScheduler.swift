@@ -9,6 +9,7 @@ public actor BackupScheduler {
     private let lockPath: String
     private var leadership: RepositoryLock?
     private var loopTask: Task<Void, Never>?
+    private var maintenanceTask: Task<Void, Never>?
     private var ticking = false
     private var pendingWakeCatchUp = false
 
@@ -19,6 +20,7 @@ public actor BackupScheduler {
 
     deinit {
         loopTask?.cancel()
+        maintenanceTask?.cancel()
         leadership?.release()
     }
 
@@ -47,9 +49,12 @@ public actor BackupScheduler {
     public func stopAcceptingNewWork() async {
         acceptingWork = false
         loopTask?.cancel()
+        maintenanceTask?.cancel()
         let task = loopTask
-        loopTask = nil
+        let maintenance = maintenanceTask
         await task?.value
+        await maintenance?.value
+        loopTask = nil
     }
 
     /// Releases leadership. Only call this AFTER the lifecycle coordinator
@@ -76,12 +81,9 @@ public actor BackupScheduler {
         }
     }
 
-    /// Non-draining stop, for `--once` runs that already awaited their work.
-    public func stop() {
-        loopTask?.cancel()
-        loopTask = nil
-        leadership?.release()
-        leadership = nil
+    public func stop() async {
+        await stopAcceptingNewWork()
+        releaseLeadership()
     }
 
     public func isLeader() -> Bool {
@@ -165,7 +167,25 @@ public actor BackupScheduler {
             await service.logger.error("调度轮询失败：\(error.localizedDescription)")
         }
 
-        await runMaintenance()
+        // Long cloud verification must not delay the next scheduled backup.
+        // The one-shot agent still awaits maintenance before it exits.
+        guard acceptingWork, !Task.isCancelled else { return }
+        if loopTask == nil {
+            await runMaintenance()
+        } else {
+            startMaintenanceIfIdle { [weak self] in await self?.runMaintenance() }
+        }
+    }
+
+    @discardableResult
+    func startMaintenanceIfIdle(_ operation: @escaping @Sendable () async -> Void) -> Bool {
+        guard acceptingWork, maintenanceTask == nil else { return false }
+        maintenanceTask = Task(priority: .utility) {
+            defer { maintenanceTask = nil }
+            guard !Task.isCancelled else { return }
+            await operation()
+        }
+        return true
     }
 
     /// Retry jobs already had their backoff honored by `nextRetryAt`; the lease
@@ -199,8 +219,12 @@ public actor BackupScheduler {
     }
 
     private func runMaintenance() async {
+        guard acceptingWork, !Task.isCancelled else { return }
         await service.runMaintenanceIfDue(.verify)
+        guard acceptingWork, !Task.isCancelled else { return }
         await service.runMaintenanceIfDue(.cleanup)
+        guard acceptingWork, !Task.isCancelled else { return }
+        await service.runMaintenanceIfDue(.localReclaim)
     }
 
     private func acquireLeadership() -> Bool {

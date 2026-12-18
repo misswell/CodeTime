@@ -248,7 +248,8 @@ public struct CloudObjectStoreV3: Sendable {
     /// Remembers which node pack holds a node, and the most recently read pack
     /// bytes. A verification walk touches thousands of nodes; without this every
     /// lookup would re-read every pack.
-    private let nodePackIndex = NodePackIndex()
+    private let nodePackIndex: NodePackIndex
+    private let nodePackInventory: (any CloudNodePackInventory)?
     /// Optional plaintext validation for existing objects. Production passes
     /// `ObjectEncoder.decode`; without it, an existing upload-confirmed object is
     /// reused by identity (never by comparing two random AEAD ciphertexts).
@@ -273,7 +274,8 @@ public struct CloudObjectStoreV3: Sendable {
         objectValidator: (@Sendable (Data, String) -> Bool)? = nil,
         leaseManager: LocalCopyLeaseManager = LocalCopyLeaseManager(),
         uploadDispositionOverride: (@Sendable (URL) async -> CloudAccessCoordinator.UploadDisposition)? = nil,
-        localDurableIsUploaded: Bool = true
+        localDurableIsUploaded: Bool = true,
+        nodePackInventory: (any CloudNodePackInventory)? = nil
     ) {
         self.init(
             root: root, deviceID: deviceID,
@@ -282,7 +284,8 @@ public struct CloudObjectStoreV3: Sendable {
             eviction: eviction, evictionObserver: evictionObserver,
             objectValidator: objectValidator, leaseManager: leaseManager,
             uploadDispositionOverride: uploadDispositionOverride,
-            localDurableIsUploaded: localDurableIsUploaded
+            localDurableIsUploaded: localDurableIsUploaded,
+            nodePackInventory: nodePackInventory
         )
     }
 
@@ -298,12 +301,15 @@ public struct CloudObjectStoreV3: Sendable {
         objectValidator: (@Sendable (Data, String) -> Bool)? = nil,
         leaseManager: LocalCopyLeaseManager = LocalCopyLeaseManager(),
         uploadDispositionOverride: (@Sendable (URL) async -> CloudAccessCoordinator.UploadDisposition)? = nil,
-        localDurableIsUploaded: Bool = true
+        localDurableIsUploaded: Bool = true,
+        nodePackInventory: (any CloudNodePackInventory)? = nil
     ) {
         self.layout = Layout(root: root, deviceID: deviceID)
         self.keyRing = keyRing
         self.objectValidator = objectValidator
         self.localDurableIsUploaded = localDurableIsUploaded
+        self.nodePackIndex = NodePackIndex()
+        self.nodePackInventory = nodePackInventory
         self.cloudAccess = CloudAccessCoordinator(
             access: access,
             tracker: tracker,
@@ -587,13 +593,21 @@ public struct CloudObjectStoreV3: Sendable {
     }
 
     public func readNode(_ nodeID: String) async throws -> DirectoryNode {
+        try await readNode(nodeID, near: nil)
+    }
+
+    /// `timestamp` is the owning snapshot's creation time. Historical node
+    /// packs are written in shallow-to-deep tree order shortly after that
+    /// timestamp, so searching near it finds shallow nodes without walking
+    /// thousands of newer packs first.
+    public func readNode(_ nodeID: String, near timestamp: Date?) async throws -> DirectoryNode {
         let url = layout.nodeURL(nodeID)
         if try existsStrict(url) {
             let data = try await readStrict(url)
             return try decodeNode(data, nodeID: nodeID)
         }
         // Nodes published in packs (the scalable path) are resolved from there.
-        if let packed = try await readPackedNode(nodeID) {
+        if let packed = try await readPackedNode(nodeID, near: timestamp) {
             return packed
         }
         throw CloudObjectStoreV3Error.nodeMissing(nodeID)
@@ -837,37 +851,53 @@ extension CloudObjectStoreV3: CloudGarbageCollectible {
     /// Size of an existing file without reading it. Metadata is available even
     /// for a dataless iCloud placeholder, so this never triggers a download.
     private func existingSizeStrict(_ url: URL) throws -> Int64? {
-        do {
-            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-            return (attributes[.size] as? NSNumber)?.int64Value
-        } catch let error as NSError {
-            if error.domain == NSCocoaErrorDomain,
-               error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError {
-                return nil
+        var info = stat()
+        let result = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else {
+                errno = EINVAL
+                return -1
             }
-            if error.domain == NSPOSIXErrorDomain, error.code == Int(ENOENT) {
-                return nil
-            }
-            throw CloudObjectStoreV3Error.notConfirmed(
-                "无法读取 \(url.lastPathComponent)：\(error.localizedDescription)"
-            )
+            return lstat(path, &info)
         }
+        if result == 0 {
+            return Int64(info.st_size)
+        }
+        let code = errno
+        if code == ENOENT || code == ENOTDIR {
+            return nil
+        }
+        let description = NSError(
+            domain: NSPOSIXErrorDomain,
+            code: Int(code)
+        ).localizedDescription
+        throw CloudObjectStoreV3Error.notConfirmed(
+            "无法读取 \(url.lastPathComponent)：\(description)"
+        )
     }
 
     private func existsStrict(_ url: URL) throws -> Bool {
-        do {
-            _ = try FileManager.default.attributesOfItem(atPath: url.path)
-            return true
-        } catch let error as NSError {
-            if error.domain == NSCocoaErrorDomain,
-               error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError {
-                return false
+        var info = stat()
+        let result = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else {
+                errno = EINVAL
+                return -1
             }
-            if error.domain == NSPOSIXErrorDomain, error.code == Int(ENOENT) {
-                return false
-            }
-            throw CloudObjectStoreV3Error.notConfirmed("无法读取 \(url.lastPathComponent)：\(error.localizedDescription)")
+            return lstat(path, &info)
         }
+        if result == 0 {
+            return true
+        }
+        let code = errno
+        if code == ENOENT || code == ENOTDIR {
+            return false
+        }
+        let description = NSError(
+            domain: NSPOSIXErrorDomain,
+            code: Int(code)
+        ).localizedDescription
+        throw CloudObjectStoreV3Error.notConfirmed(
+            "无法读取 \(url.lastPathComponent)：\(description)"
+        )
     }
 
     private func listStrict(_ directory: URL, keys: [URLResourceKey]) async throws -> DirectoryEnumerationResult {
@@ -894,8 +924,16 @@ extension CloudObjectStoreV3: CloudGarbageCollectible {
         }
     }
 
-    private func readStrict(_ url: URL) async throws -> Data {
-        do { return try await cloudAccess.readLeased(url) }
+    private func readStrict(_ url: URL, releaseLocalCopy: Bool = true) async throws -> Data {
+        do { return try await cloudAccess.readLeased(url, releaseLocalCopy: releaseLocalCopy) }
+        catch let error as CloudReadUnavailable { throw error }
+        catch CloudStoreError.notDownloaded(let detail) {
+            // A placeholder timeout gives no integrity verdict. Let scheduled
+            // verification defer it just like other temporary provider reads.
+            try Task.checkCancellation()
+            throw CloudReadUnavailable(detail)
+        }
+        catch is CancellationError { throw CancellationError() }
         catch { throw CloudObjectStoreV3Error.notConfirmed("无法读取 \(url.lastPathComponent)：\(error)") }
     }
 
@@ -1183,7 +1221,7 @@ extension CloudObjectStoreV3: CloudGarbageCollectible {
         var lastID: String?
         for pack in built {
             _ = try await putNodePack(pack.payload, packID: pack.packID)
-            await nodePackIndex.record(packID: pack.packID, entries: pack.entries)
+            await rememberNodePack(packID: pack.packID, entries: pack.entries)
             lastID = pack.packID
         }
         return lastID
@@ -1195,7 +1233,7 @@ extension CloudObjectStoreV3: CloudGarbageCollectible {
 
     public func deleteNodePack(_ packID: String) async throws {
         try await cloudAccess.remove(layout.nodePackURL(packID))
-        await nodePackIndex.forget(packID: packID)
+        await forgetNodePack(packID: packID)
     }
 
     /// Every node ID that lives inside a node pack. GC needs the union with the
@@ -1205,13 +1243,13 @@ extension CloudObjectStoreV3: CloudGarbageCollectible {
             if await nodePackIndex.isScanned(packID) { continue }
             let payload = try await nodePackPayload(packID)
             let entries = try ObjectPackReader().entries(in: payload)
-            await nodePackIndex.record(packID: packID, entries: entries)
+            await rememberNodePack(packID: packID, entries: entries)
         }
         return await nodePackIndex.allNodeIDs()
     }
 
     public func strictNodePackIDs() async throws -> [String] {
-        guard FileManager.default.fileExists(atPath: layout.nodePacksDir.path) else { return [] }
+        guard try existsStrict(layout.nodePacksDir) else { return [] }
         let names = try await namesStrict(in: layout.nodePacksDir)
         for name in names where !(name.count == 64 && name.allSatisfy({ $0.isHexDigit })) {
             throw CloudObjectStoreV3Error.notConfirmed("无法识别的节点 Pack 名：\(name)")
@@ -1222,12 +1260,17 @@ extension CloudObjectStoreV3: CloudGarbageCollectible {
     /// Which node pack holds this node, if any. The garbage collector needs it to
  /// keep a pack alive while any version still references a node inside it.
     public func nodePackID(for nodeID: String) async throws -> String? {
-        _ = try await readPackedNode(nodeID)
+        _ = try await readPackedNode(nodeID, near: nil)
         return await nodePackIndex.packID(for: nodeID)
     }
 
-    private func readPackedNode(_ nodeID: String) async throws -> DirectoryNode? {
-        guard let location = try await nodePackLocation(for: nodeID) else { return nil }
+    private func readPackedNode(
+        _ nodeID: String,
+        near timestamp: Date?
+    ) async throws -> DirectoryNode? {
+        guard let location = try await nodePackLocation(for: nodeID, near: timestamp) else {
+            return nil
+        }
         let payload = try await nodePackPayload(location.packID)
         let entry = location.entry
         guard entry.offset >= 0,
@@ -1240,26 +1283,121 @@ extension CloudObjectStoreV3: CloudGarbageCollectible {
     }
 
     private func nodePackLocation(
-        for nodeID: String
+        for nodeID: String,
+        near timestamp: Date?
     ) async throws -> (packID: String, entry: ObjectPackFormat.Entry)? {
-        if let hit = await nodePackIndex.entry(for: nodeID) { return hit }
-        let packIDs = try await strictNodePackIDs()
+        if let hit = await nodePackIndex.entry(for: nodeID) {
+            if try existsStrict(layout.nodePackURL(hit.packID)) { return hit }
+            // GC on another device can retire a pack without touching this reader.
+            await forgetNodePack(packID: hit.packID)
+        }
+        if let inventory = nodePackInventory,
+           let saved = try? await inventory.cachedNodePackLocation(
+               for: nodeID,
+               deviceID: layout.deviceID
+           ),
+           let offset = Int(exactly: saved.offset) {
+            let entry = ObjectPackFormat.Entry(
+                objectID: nodeID,
+                offset: offset,
+                length: saved.length
+            )
+            if try existsStrict(layout.nodePackURL(saved.packID)) {
+                await nodePackIndex.rememberSavedEntry(
+                    nodeID: nodeID,
+                    packID: saved.packID,
+                    entry: entry
+                )
+                return (saved.packID, entry)
+            }
+            await forgetNodePack(packID: saved.packID)
+        }
+        let packIDs = try await strictNodePackIDs(near: timestamp)
         for packID in packIDs {
             if await nodePackIndex.isScanned(packID) { continue }
             let payload = try await nodePackPayload(packID)
             let entries = try ObjectPackReader().entries(in: payload)
-            await nodePackIndex.record(packID: packID, entries: entries)
+            await rememberNodePack(packID: packID, entries: entries)
+            if let hit = await nodePackIndex.entry(for: nodeID) { return hit }
         }
         return await nodePackIndex.entry(for: nodeID)
+    }
+
+    private func strictNodePackIDs(near timestamp: Date?) async throws -> [String] {
+        let names = try await namesStrict(in: layout.nodePacksDir)
+        func modified(_ name: String) -> (Int64, Int64, String) {
+            let url = layout.nodePackURL(name)
+            var info = stat()
+            if lstat(url.path, &info) == 0 {
+                return (Int64(info.st_mtimespec.tv_sec), Int64(info.st_mtimespec.tv_nsec), name)
+            }
+            return (Int64.min, 0, name)
+        }
+        let packs = names.map(modified)
+        if let timestamp {
+            let target = timestamp.timeIntervalSince1970
+            return packs.sorted { lhs, rhs in
+                let lhsTime = Double(lhs.0) + Double(lhs.1) / 1_000_000_000
+                let rhsTime = Double(rhs.0) + Double(rhs.1) / 1_000_000_000
+                let lhsAfter = lhsTime >= target
+                let rhsAfter = rhsTime >= target
+                if lhsAfter != rhsAfter { return lhsAfter }
+                let lhsDistance = abs(lhsTime - target)
+                let rhsDistance = abs(rhsTime - target)
+                if lhsDistance != rhsDistance { return lhsDistance < rhsDistance }
+                if lhs.0 != rhs.0 { return lhs.0 > rhs.0 }
+                if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
+                return lhs.2 < rhs.2
+            }.map(\.2)
+        }
+        return packs.sorted { lhs, rhs in
+            if lhs.0 != rhs.0 { return lhs.0 > rhs.0 }
+            if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
+            return lhs.2 < rhs.2
+        }.map(\.2)
+    }
+
+    private func rememberNodePack(
+        packID: String,
+        entries: [ObjectPackFormat.Entry]
+    ) async {
+        await nodePackIndex.record(packID: packID, entries: entries)
+        if let inventory = nodePackInventory {
+            try? await inventory.cacheNodePackLocations(
+                deviceID: layout.deviceID,
+                packID: packID,
+                entries: entries
+            )
+        }
+    }
+
+    private func forgetNodePack(packID: String) async {
+        await nodePackIndex.forget(packID: packID)
+        if let inventory = nodePackInventory {
+            try? await inventory.removeNodePackLocations(
+                deviceID: layout.deviceID,
+                packID: packID
+            )
+        }
     }
 
     /// Reads a node pack, keeping the most recent ones in memory: a verification
     /// walk touches many nodes from the same pack and must not re-read the file
     /// per node.
     private func nodePackPayload(_ packID: String) async throws -> Data {
-        if let cached = await nodePackIndex.payload(for: packID) { return cached }
-        let payload = try await readStrict(layout.nodePackURL(packID))
-        await nodePackIndex.remember(payload: payload, packID: packID)
+        let url = layout.nodePackURL(packID)
+        let before = NodePackIndex.stamp(url)
+        if let cached = await nodePackIndex.payload(for: packID, currentStamp: before) {
+            return cached
+        }
+        let payload = try await readStrict(url)
+        guard CanonicalHashing.sha256Hex(payload) == packID else {
+            await forgetNodePack(packID: packID)
+            throw CloudObjectStoreV3Error.notConfirmed("节点 Pack 内容哈希不匹配：\(packID)")
+        }
+        if let after = NodePackIndex.stamp(url), before == nil || before == after {
+            await nodePackIndex.remember(payload: payload, packID: packID, stamp: after)
+        }
         return payload
     }
 
@@ -1351,16 +1489,16 @@ extension CloudObjectStoreV3 {
     /// Distinguishes a local file name from a cloud-confirmed object.
     public func objectState(_ objectID: String) async throws -> CloudObjectState {
         let url = layout.objectURL(objectID)
-        guard try existsStrict(url) else { return .absent }
-        switch await cloudAccess.uploadDisposition(url) {
+        let observation = await cloudAccess.uploadObservation(url)
+        switch observation.disposition {
         case .missing:
             return .absent
         case .localDurable:
             return localDurableIsUploaded
-                ? .uploaded(storedSize: fileSize(url))
+                ? .uploaded(storedSize: Int(clamping: observation.storedSize ?? 0))
                 : .localDurable
         case .uploaded:
-            return .uploaded(storedSize: fileSize(url))
+            return .uploaded(storedSize: Int(clamping: observation.storedSize ?? 0))
         case .uploading:
             return .uploading
         case .failed(let detail):
@@ -1440,25 +1578,21 @@ extension CloudObjectStoreV3 {
         }
     }
 
-    private func fileSize(_ url: URL) -> Int {
-        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
-        return (attributes?[.size] as? NSNumber)?.intValue ?? 0
-    }
 }
 
 extension CloudObjectStoreV3 {
     public func packState(_ packID: String) async throws -> CloudObjectState {
         let url = layout.packURL(packID)
-        guard try existsStrict(url) else { return .absent }
-        switch await cloudAccess.uploadDisposition(url) {
+        let observation = await cloudAccess.uploadObservation(url)
+        switch observation.disposition {
         case .missing:
             return .absent
         case .localDurable:
             return localDurableIsUploaded
-                ? .uploaded(storedSize: fileSize(url))
+                ? .uploaded(storedSize: Int(clamping: observation.storedSize ?? 0))
                 : .localDurable
         case .uploaded:
-            return .uploaded(storedSize: fileSize(url))
+            return .uploaded(storedSize: Int(clamping: observation.storedSize ?? 0))
         case .uploading:
             return .uploading
         case .failed(let detail):
@@ -1571,6 +1705,39 @@ extension CloudObjectStoreV3 {
 }
 
 extension CloudObjectStoreV3: RemoteReuseRevisionProviding {
+    public func readWithReuseRevision(
+        _ id: String, isPack: Bool
+    ) async throws -> (payload: Data, revision: String?)? {
+        let url = isPack ? layout.packURL(id) : layout.objectURL(id)
+        guard try existsStrict(url) else {
+            throw CloudObjectStoreV3Error.objectMissing(id)
+        }
+        return try await cloudAccess.withReadLease(url) {
+            let before: String?
+            let payload: Data
+            let after: String?
+            if let iCloud = cloudAccess.access as? ICloudCoordinatedFileAccess {
+                // A placeholder reports its logical size before download.
+                // Observe the revision inside the coordinated, materialized read.
+                (before, payload, after) = try await iCloud.withDownloadedRead(url) { actual in
+                    let before = reuseRevision(id, isPack: isPack)
+                    let payload = try autoreleasepool { try Data(contentsOf: actual) }
+                    return (before, payload, reuseRevision(id, isPack: isPack))
+                }
+            } else {
+                before = reuseRevision(id, isPack: isPack)
+                payload = try await cloudAccess.access.read(url)
+                after = reuseRevision(id, isPack: isPack)
+            }
+            guard before == after else {
+                throw CloudObjectLifecycleError.stateUnavailable(
+                    objectID: id, detail: "读取期间云端对象版本发生变化"
+                )
+            }
+            return (payload, after)
+        }
+    }
+
     public func reuseRevision(_ id: String, isPack: Bool) -> String? {
         let url = isPack ? layout.packURL(id) : layout.objectURL(id)
         let revision: String
@@ -1591,13 +1758,25 @@ extension CloudObjectStoreV3: RemoteReuseRevisionProviding {
         } else {
             return nil
         }
+        return Self.receiptKey(url, revision: revision, keyHash: CanonicalHashing.sha256Hex(masterKey))
+    }
+
+    static func receiptKey(_ url: URL, revision: String, keyHash: String) -> String {
+        CanonicalHashing.hex(of: [
+            "CodeTime v3 reuse verification 1", url.standardizedFileURL.path, revision, keyHash
+        ])
+    }
+
+    public func reuseContentReceiptKey(_ id: String, isPack: Bool) -> String? {
+        guard cloudAccess.access is ICloudCoordinatedFileAccess else { return nil }
+        let url = isPack ? layout.packURL(id) : layout.objectURL(id)
         return CanonicalHashing.hex(of: [
-            "CodeTime v3 reuse verification 1", url.standardizedFileURL.path, revision,
+            "CodeTime v3 content verification 1", url.standardizedFileURL.path,
             CanonicalHashing.sha256Hex(masterKey)
         ])
     }
 
-    private static func revisionToken(_ token: Any?) -> String? {
+    static func revisionToken(_ token: Any?) -> String? {
         switch token {
         case let data as Data: return "data:\(data.base64EncodedString())"
         case let number as NSNumber: return "number:\(number.stringValue)"
@@ -1617,7 +1796,26 @@ actor NodePackIndex {
 
     private var hits: [String: Hit] = [:]
     private var scannedPacks: Set<String> = []
-    private var payloads: [String: Data] = [:]
+    // Check the current filesystem identity before using bytes across calls.
+    // The pack hash is checked on every miss, including after materialization.
+    struct Stamp: Equatable, Sendable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let changed: Int
+        let nanos: Int
+    }
+
+    static func stamp(_ url: URL) -> Stamp? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_flags & UInt32(SF_DATALESS) == 0 else { return nil }
+        return Stamp(device: info.st_dev, inode: info.st_ino, size: info.st_size,
+                     changed: info.st_ctimespec.tv_sec, nanos: info.st_ctimespec.tv_nsec)
+    }
+
+    private var payloads: [String: (stamp: Stamp, data: Data)] = [:]
+    private let byteLimit = 16 * 1024 * 1024
     private var payloadOrder: [String] = []
     private let payloadLimit = 4
 
@@ -1640,7 +1838,23 @@ actor NodePackIndex {
         }
     }
 
-    func payload(for packID: String) -> Data? { payloads[packID] }
+    /// Remembers one cached node without claiming the rest of the pack has
+    /// already been scanned.
+    func rememberSavedEntry(
+        nodeID: String,
+        packID: String,
+        entry: ObjectPackFormat.Entry
+    ) {
+        if hits[nodeID] == nil {
+            hits[nodeID] = Hit(packID: packID, entry: entry)
+        }
+    }
+
+    func payload(for packID: String, currentStamp: Stamp?) -> Data? {
+        guard let saved = payloads[packID] else { return nil }
+        if let currentStamp, saved.stamp != currentStamp { return nil }
+        return saved.data
+    }
 
     func allNodeIDs() -> [String] { Array(hits.keys) }
 
@@ -1653,13 +1867,15 @@ actor NodePackIndex {
         hits = hits.filter { $0.value.packID != packID }
     }
 
-    func remember(payload: Data, packID: String) {
-        payloads[packID] = payload
+    func remember(payload: Data, packID: String, stamp: Stamp) {
+        guard payload.count <= byteLimit else { return }
+        payloads[packID] = (stamp, payload)
         payloadOrder.removeAll { $0 == packID }
         payloadOrder.append(packID)
-        while payloadOrder.count > payloadLimit {
+        while payloadOrder.count > payloadLimit || payloads.values.reduce(0, { $0 + $1.data.count }) > byteLimit {
             let evicted = payloadOrder.removeFirst()
             payloads.removeValue(forKey: evicted)
         }
     }
+
 }

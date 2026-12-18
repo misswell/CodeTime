@@ -1,6 +1,7 @@
 import XCTest
 import Foundation
 @testable import BackupEngine
+@testable import Persistence
 @testable import SharedModels
 
 /// CT-175: cache deletion must confirm the file is gone before dropping its row.
@@ -18,7 +19,7 @@ final class DiskChunkCacheSafetyTests: XCTestCase {
         cache = DiskChunkCache(
             root: root,
             index: index,
-            budget: CacheBudget(bytes: 10)
+            budget: CacheBudget(bytes: 100)
         )
     }
 
@@ -42,6 +43,7 @@ final class DiskChunkCacheSafetyTests: XCTestCase {
             [.posixPermissions: 0o500],
             ofItemAtPath: file.deletingLastPathComponent().path
         )
+        await cache.setBudget(CacheBudget(bytes: 0))
         let report = try await cache.enforceBudget()
         try FileManager.default.setAttributes(
             [.posixPermissions: 0o755],
@@ -91,9 +93,47 @@ final class DiskChunkCacheSafetyTests: XCTestCase {
             localPath: outside.path,
             size: 100
         ))
+        await cache.setBudget(CacheBudget(bytes: 0))
         let report = try await cache.enforceBudget()
         XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path))
         XCTAssertEqual(report.failedKeys, ["outside"])
+    }
+
+    func testSQLiteCleanupPagesPastTenThousandAndPreservesPinnedAndSpool() async throws {
+        let fm = FileManager.default
+        let db = try SQLiteStore(path: root.appendingPathComponent("cache-test.sqlite").path)
+        let objects = root.appendingPathComponent("downloaded-objects", isDirectory: true)
+        let spool = root.appendingPathComponent("spool-pending", isDirectory: true)
+        try fm.createDirectory(at: spool, withIntermediateDirectories: true)
+        let pending = spool.appendingPathComponent("only-copy")
+        let bytes = Data([7])
+        try bytes.write(to: pending)
+        let cache = DiskChunkCache(root: objects, index: db, budget: CacheBudget(bytes: 1))
+        try await cache.storeChunk(objectID: "pinned", data: bytes)
+        try await cache.pin("pinned")
+        let sharedTime = Date(timeIntervalSince1970: 1)
+        for number in 0..<10_025 {
+            let key = "chunk-\(number)"
+            let path = cache.url(for: key)
+            try await db.upsertCacheEntry(CacheEntryV3(
+                key: key, localPath: path.path, size: 1, lastAccessedAt: sharedTime
+            ))
+        }
+        try await db.upsertCacheEntry(CacheEntryV3(
+            key: "a-invalid", localPath: pending.path, size: 1, lastAccessedAt: sharedTime
+        ))
+        let report = try await cache.enforceBudget()
+        XCTAssertEqual(report.evictedKeys.count, 10_025)
+        XCTAssertEqual(report.failedKeys, ["a-invalid"])
+        XCTAssertEqual(report.retainedPinned, 1)
+        let after = try await cache.totalBytes()
+        XCTAssertEqual(after, 2)
+        let cleared = try await cache.removeAllUnpinned()
+        XCTAssertEqual(cleared.failedKeys, ["a-invalid"])
+        XCTAssertEqual(cleared.retainedPinned, 1)
+        let pinned = try await cache.cachedChunk(objectID: "pinned")
+        XCTAssertEqual(pinned, bytes)
+        XCTAssertEqual(try Data(contentsOf: pending), bytes)
     }
 
     func testCT182_InaccessibleCacheFileIsReportedNotTreatedAsMiss() async throws {

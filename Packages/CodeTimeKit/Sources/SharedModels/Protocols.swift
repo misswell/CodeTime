@@ -201,11 +201,24 @@ public protocol RemoteReuseValidating: Sendable {
 /// Opaque identity and revision of the bytes at an immutable cloud location.
 public protocol RemoteReuseRevisionProviding: Sendable {
     func reuseRevision(_ id: String, isPack: Bool) -> String?
+    /// Reads bytes and observes their version while the local copy is available.
+    /// Returning nil lets stores without a coordinated read use the normal read path.
+    func readWithReuseRevision(_ id: String, isPack: Bool) async throws -> (payload: Data, revision: String?)?
+    /// Stable, repository-scoped receipt key when the provider has no local revision.
+    func reuseContentReceiptKey(_ id: String, isPack: Bool) -> String?
+}
+
+extension RemoteReuseRevisionProviding {
+    public func reuseContentReceiptKey(_ id: String, isPack: Bool) -> String? { nil }
+    public func readWithReuseRevision(
+        _ id: String, isPack: Bool
+    ) async throws -> (payload: Data, revision: String?)? { nil }
 }
 
 public protocol RemoteReuseVerificationIndex: Sendable {
     func lastReuseVerification(_ revision: String) async throws -> Date?
     func recordReuseVerification(_ revision: String, at: Date) async throws
+    func removeReuseVerification(_ revision: String) async throws
 }
 
 /// The rebuildable local index the engine consults before doing work.
@@ -325,13 +338,19 @@ public protocol CloudObjectSource: Sendable {
 public protocol RestoreObjectCache: Sendable {
     func cachedChunk(objectID: String) async throws -> Data?
     func storeChunk(objectID: String, data: Data) async throws
+    func finishRestore() async
+}
+
+extension RestoreObjectCache {
+    public func finishRestore() async {}
 }
 
 /// Cache bookkeeping for the bounded download cache.
 public protocol ChunkCacheIndex: Sendable {
     func cacheEntry(_ key: String) async throws -> CacheEntryV3?
     func upsertCacheEntry(_ entry: CacheEntryV3) async throws
-    func cacheEntries(pinned: Bool?, limit: Int) async throws -> [CacheEntryV3]
+    func cacheEntries(pinned: Bool?, after: CacheEntryV3?, limit: Int) async throws -> [CacheEntryV3]
+    func pinnedCacheEntryCount() async throws -> Int
     func removeCacheEntry(_ key: String) async throws
     func cacheBytes() async throws -> Int64
 }

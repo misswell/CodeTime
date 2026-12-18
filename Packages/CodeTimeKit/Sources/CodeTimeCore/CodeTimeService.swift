@@ -8,6 +8,12 @@ import CloudMirrorStore
 import GitIntegration
 import Diagnostics
 
+public struct SnapshotPublicationPending: LocalizedError, Sendable {
+    public var errorDescription: String? {
+        "快照正在发布到 iCloud，请在发布完成后再校验。"
+    }
+}
+
 public struct BootstrapReport: Sendable {
     public var recoveryKeyText: String?
     public var secretsWereCreated: Bool
@@ -207,11 +213,18 @@ public enum CloudLocation {
     public static var containerIdentifier: String { CloudSetupService.containerIdentifier }
 
     public static func iCloudDocuments() async -> URL? {
-        await Task.detached(priority: .userInitiated) {
-            FileManager.default
-                .url(forUbiquityContainerIdentifier: containerIdentifier)?
-                .appendingPathComponent("Documents", isDirectory: true)
-        }.value
+        do {
+            return try await CloudProviderIO.run(
+                lane: .providerMetadata,
+                timeout: CloudProviderIO.defaultMetadataTimeout
+            ) {
+                FileManager.default
+                    .url(forUbiquityContainerIdentifier: containerIdentifier)?
+                    .appendingPathComponent("Documents", isDirectory: true)
+            }
+        } catch {
+            return nil
+        }
     }
 
     public static func iCloudStorageRoot() async -> URL? {
@@ -239,7 +252,9 @@ public actor CodeTimeService {
     private var v3QueueCache: UploadQueue?
     private var v3AdapterCache: CloudFirstEngineAdapter?
     private var v3StoreRootCache: URL?
+    private var v3StoreCoordinatedCache: Bool?
     private var localCopyUsageCache: (root: URL, at: Date, snapshot: LocalCopyUsage.Snapshot)?
+    private var excludedV3StorageRoots: Set<String> = []
     private var v3RestoreCache: DiskChunkCache?
     private var v3RuntimeFingerprint: RuntimeConfigurationFingerprint?
     private var v3IndexRecovery: Task<Bool, Never>?
@@ -255,6 +270,8 @@ public actor CodeTimeService {
     private var legacyRecoveryEngine: KopiaBackupEngine?
     private var legacyRecoveryRoot: URL?
     private var legacyRecoveryLastUsedAt: Date?
+    private var legacyRecoverySnapshotIDs: Set<String> = []
+    private var legacyRecoveryConfirmedGenerationID: UUID?
     /// FSEvents monitors (optimization only; periodic scans remain the fallback).
     private var activityMonitors: [UUID: ProjectChangeMonitor] = [:]
     private var activityAccesses: [UUID: SecurityScopedAccess] = [:]
@@ -325,6 +342,16 @@ public actor CodeTimeService {
 
         let usesCloudFirst = settings.engineMode == .cloudFirst
         if usesCloudFirst {
+            let cache = v3RestoreCache(settings: settings)
+            do {
+                let reconciliation = try await cache.reconcile()
+                let eviction = try await cache.enforceBudget()
+                for reason in [reconciliation.skippedReason, eviction.skippedReason].compactMap({ $0 }) {
+                    await logger.warning(reason)
+                }
+            } catch {
+                await logger.warning("无法核对下载缓存：\(error.localizedDescription)")
+            }
             // v3 has no local repository; only the cloud namespace is prepared.
             // A legacy repository that still exists is untouched here and stays
             // available until the migration coordinator releases it with consent.
@@ -620,6 +647,10 @@ public actor CodeTimeService {
         v3PublishTaskID = nil
         v3PublishRescheduleRequested = false
         engineCache = nil
+        if let root = legacyRecoveryRoot {
+            try? FileManager.default.removeItem(at: root)
+        }
+        clearLegacyRecoveryState()
         v3StoreCache = nil
         v3SourceCache = nil
         v3QueueCache = nil
@@ -652,6 +683,7 @@ public actor CodeTimeService {
             v3QueueCache = nil
             v3AdapterCache = nil
             v3StoreRootCache = nil
+            v3StoreCoordinatedCache = nil
             v3RestoreCache = nil
         }
         v3RuntimeFingerprint = fingerprint
@@ -674,10 +706,38 @@ public actor CodeTimeService {
             throw CodeTimeError.cloudNotConfigured
         }
         let root = location.root.appendingPathComponent(CloudFormatV3.folderName, isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        // The repository lives in iCloud; a second local copy from Time Machine
-        // would pin exactly the blocks the provider just released.
-        AppPaths.markExcludedFromSystemBackup(root)
+        let lane: CloudProviderIO.Lane = location.coordinated ? .fileCoordination : .localFilesystem
+        try await CloudProviderIO.run(
+            lane: lane,
+            timeout: location.coordinated
+                ? CloudProviderIO.defaultFileTimeout
+                : CloudProviderIO.defaultLocalFilesystemTimeout
+        ) {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        }
+        if excludedV3StorageRoots.insert(root.path).inserted {
+            // The repository lives in iCloud; a second local copy from Time Machine
+            // would pin exactly the blocks the provider just released. Stamping the
+            // exclusion is an optimisation and must not block backup/dashboard setup.
+            let excludedRoot = root
+            let exclusionLane: CloudProviderIO.Lane = location.coordinated
+                ? .fileCoordination
+                : .localFilesystem
+            Task.detached(priority: .utility) { [logger] in
+                do {
+                    try await CloudProviderIO.run(
+                        lane: exclusionLane,
+                        timeout: 15
+                    ) {
+                        AppPaths.markExcludedFromSystemBackup(excludedRoot)
+                    }
+                } catch {
+                    await logger.warning(
+                        "未能将备份目录排除出系统备份（不影响备份）：\(error.localizedDescription)"
+                    )
+                }
+            }
+        }
         return root
     }
 
@@ -714,17 +774,21 @@ public actor CodeTimeService {
     func currentV3Store() async throws -> CloudObjectStoreV3 {
         let settings = try await currentSettings()
         _ = try await ensureV3Runtime(settings: settings)
+        // `ensureV3Runtime` clears every cached instance whenever the storage,
+        // engine, container, mirror, bookmark or device fingerprint changes.
+        // Resolving and creating the iCloud directory again on every dashboard
+        // refresh was a synchronous provider round-trip that bought nothing.
+        if let v3StoreCache { return v3StoreCache }
         let root = try await v3StorageRoot(settings: settings)
-        if let v3StoreCache, v3StoreRootCache == root { return v3StoreCache }
 
         let location = try await resolveCloudRoot(settings: settings)
         let access: CloudFileAccess = location?.coordinated == true
             ? ICloudCoordinatedFileAccess()
             : LocalFileAccess()
-        let eviction: ICloudEvictionManager? = location?.coordinated == true
-            ? ICloudEvictionManager()
-            : nil
         let keyRing = try repositoryKeyRing(settings: settings)
+        let eviction: ICloudEvictionManager? = location?.coordinated == true
+            ? ICloudEvictionManager(reuseIndex: database, masterKey: keyRing.current.masterKey)
+            : nil
         let objectValidatorEncoder = ObjectEncoder(keyRing: keyRing)
         let store = CloudObjectStoreV3(
             root: root,
@@ -740,16 +804,19 @@ public actor CodeTimeService {
                         "iCloud 已备份，但本地副本释放未完成："
                         + "\(outcome.failed.count) 个失败，\(outcome.skippedNotUploaded.count) 个等待上传确认，"
                         + "\(outcome.awaitingRelease.count) 个驱逐请求仍待系统释放"
+                        + (outcome.failureCodes.isEmpty ? "" : "（\(outcome.failureCodes.joined(separator: ", "))）")
                     )
                 }
             },
             objectValidator: { payload, objectID in
                 (try? objectValidatorEncoder.decode(payload, objectID: objectID)) != nil
             },
-            leaseManager: v3LeaseManager
+            leaseManager: v3LeaseManager,
+            nodePackInventory: database
         )
         v3StoreCache = store
         v3StoreRootCache = root
+        v3StoreCoordinatedCache = location?.coordinated == true
         return store
     }
 
@@ -763,11 +830,14 @@ public actor CodeTimeService {
         }
         let root = try await v3StorageRoot(settings: settings)
         localCopyUsageCache = nil
-        let report = await ICloudEvictionManager().releaseUploadedCopies(in: root)
+        let report = await ICloudEvictionManager().releaseUploadedCopies(
+            in: root, leaseManager: v3LeaseManager
+        )
         await logger.info(
             "本地云端副本释放：释放 \(report.released) 个文件（\(report.releasedBytes) 字节），"
             + "已释放 \(report.alreadyReleased) 个，待系统释放 \(report.awaitingRelease) 个，"
-            + "未确认上传 \(report.skippedNotUploaded) 个，失败 \(report.failed) 个"
+            + "使用中跳过 \(report.skippedInUse) 个，未确认上传 \(report.skippedNotUploaded) 个，"
+            + "失败 \(report.failed) 个"
         )
         return report
     }
@@ -927,10 +997,10 @@ public actor CodeTimeService {
     func currentV3Source() async throws -> CloudMultiDeviceStoreV3 {
         let settings = try await currentSettings()
         _ = try await ensureV3Runtime(settings: settings)
-        let root = try await v3StorageRoot(settings: settings)
         if let v3SourceCache {
             return v3SourceCache
         }
+        let root = try await v3StorageRoot(settings: settings)
         let location = try await resolveCloudRoot(settings: settings)
         let access: CloudFileAccess = location?.coordinated == true
             ? ICloudCoordinatedFileAccess()
@@ -943,7 +1013,8 @@ public actor CodeTimeService {
             access: access,
             tracker: location?.tracker ?? NoopUploadTracker(),
             eviction: location?.coordinated == true ? ICloudEvictionManager() : nil,
-            leaseManager: v3LeaseManager
+            leaseManager: v3LeaseManager,
+            nodePackInventory: database
         )
         v3SourceCache = source
         return source
@@ -1007,6 +1078,19 @@ public actor CodeTimeService {
                 do { try await Task.sleep(nanoseconds: 60_000_000_000) }
                 catch { return }
                 await self?.retryPendingV3Indexes()
+            }
+        }
+    }
+
+    /// A new backup must choose its parent only after every committed index row
+    /// has been recovered. Otherwise a sibling can commit a valid snapshot with
+    /// `parentSnapshotID == nil` while recovery is still repairing the previous
+    /// one, producing a broken version chain.
+    private func awaitV3IndexRecovery() async {
+        while let recovery = v3IndexRecovery {
+            _ = await recovery.value
+            if v3IndexRecovery == recovery {
+                v3IndexRecovery = nil
             }
         }
     }
@@ -1080,10 +1164,13 @@ public actor CodeTimeService {
     func currentV3Engine() async throws -> CloudFirstEngineAdapter {
         let settings = try await currentSettings()
         _ = try await ensureV3Runtime(settings: settings)
+        // Startup already prepares the v3 store. Re-running prepare on every
+        // preview adds several coordinated iCloud directory/metadata calls on
+        // the read path and can stall behind an active upload.
+        if let v3AdapterCache { return v3AdapterCache }
         let store = try await currentV3Store()
         let queue = try await currentUploadQueue()
         let source = try await currentV3Source()
-        if let v3AdapterCache { return v3AdapterCache }
         let deviceID = try currentDevice().id.uuidString
         // The format marker is written once, before any object references it.
         try await store.prepare(deviceName: Host.current().localizedName ?? "Mac")
@@ -1217,7 +1304,8 @@ public actor CodeTimeService {
             return try await currentV3Engine()
         case .v2, .kopia:
             let local = try await currentEngine()
-            if await local.repositoryState() == .ready {
+            if await local.repositoryState() == .ready,
+               (try? await local.snapshotIdentifiers())?.contains(snapshotID) == true {
                 return local
             }
             return try await legacyEngineForSnapshot(snapshotID)
@@ -1297,21 +1385,110 @@ public actor CodeTimeService {
     /// the v2 generation that contains the snapshot into a temporary repository,
     /// keep it for the session's read operations, and delete it when idle.
     private func legacyEngineForSnapshot(_ snapshotID: String) async throws -> KopiaBackupEngine {
-        if let legacyRecoveryEngine {
-            legacyRecoveryLastUsedAt = Date()
-            return legacyRecoveryEngine
+        try await legacyEngine(for: [snapshotID])
+    }
+
+    /// Resolves every requested legacy snapshot against the same read-only
+    /// repository. A cache entry is reusable only when its actual Kopia
+    /// inventory contains all requested IDs; a generation published before a
+    /// later snapshot must never be reused for that later snapshot.
+    private func legacyEngine(for snapshotIDs: [String]) async throws -> KopiaBackupEngine {
+        let required = Set(snapshotIDs)
+        guard !required.isEmpty else {
+            throw CodeTimeError.restoreSourceUnavailable("未指定要读取的旧版快照")
         }
+        if let cached = legacyRecoveryEngine,
+           let root = legacyRecoveryRoot,
+           FileManager.default.fileExists(atPath: root.path),
+           required.isSubset(of: legacyRecoverySnapshotIDs) {
+            legacyRecoveryLastUsedAt = Date()
+            await reconcileLegacySnapshotCloudStates(
+                snapshotIDs: required,
+                confirmedGenerationID: legacyRecoveryConfirmedGenerationID
+            )
+            return cached
+        }
+        if legacyRecoveryEngine != nil || legacyRecoveryRoot != nil {
+            await logger.info(
+                "旧版临时仓库不包含所选快照，切换只读仓库：\(snapshotIDs.joined(separator: ", "))"
+            )
+            await releaseLegacyRecoveryRepository()
+        }
+        let started = Date()
+        await logger.info("正在准备旧版只读仓库：\(snapshotIDs.joined(separator: ", "))")
         guard let coordinator = try await makeLegacyCoordinator() else {
             throw CodeTimeError.restoreSourceUnavailable("旧版本需要已配置的 Cloud Format v2 备份")
         }
-        let prepared = try await coordinator.legacyEngineForRead(snapshotIDs: [snapshotID])
+        var localSnapshots: [Snapshot] = []
+        for snapshotID in snapshotIDs {
+            if let snapshot = try? await database.snapshot(id: snapshotID) {
+                localSnapshots.append(snapshot)
+            }
+        }
+        let preferredGenerationID = localSnapshots
+            .max(by: { $0.createdAt < $1.createdAt })?
+            .cloudGenerationID
+        let prepared = try await coordinator.legacyEngineForRead(
+            snapshotIDs: snapshotIDs,
+            preferredGenerationID: preferredGenerationID
+        )
+        guard required.isSubset(of: prepared.snapshotIDs) else {
+            if let temp = prepared.temporaryRoot {
+                try? FileManager.default.removeItem(at: temp)
+            }
+            throw CodeTimeError.restoreSourceUnavailable(
+                "这个旧版快照不在可用的 v2 备份中，可能已被保留策略清理"
+            )
+        }
         if let temp = prepared.temporaryRoot {
             legacyRecoveryRoot = temp
             legacyRecoveryEngine = prepared.engine
+            legacyRecoverySnapshotIDs = prepared.snapshotIDs
+            legacyRecoveryConfirmedGenerationID = prepared.confirmedGenerationID
             legacyRecoveryLastUsedAt = Date()
-            await logger.info("已下载旧版仓库到临时目录用于恢复：\(temp.path)")
+            await logger.info("旧版只读仓库已准备：\(temp.path)")
+            await logger.info(
+                "旧版只读仓库已就绪（\(Int(Date().timeIntervalSince(started) * 1000))ms）"
+            )
         }
+        await reconcileLegacySnapshotCloudStates(
+            snapshotIDs: required,
+            confirmedGenerationID: prepared.confirmedGenerationID
+        )
         return prepared.engine
+    }
+
+    /// A legacy snapshot that failed its original publish can still be included
+    /// in a later cumulative v2 generation that succeeded. Once a read-only
+    /// repository from a provider-confirmed generation actually contains the
+    /// snapshot, reconcile its stale local cloud state.
+    private func reconcileLegacySnapshotCloudStates(
+        snapshotIDs: Set<String>,
+        confirmedGenerationID: UUID?
+    ) async {
+        guard let confirmedGenerationID else { return }
+        var changedProjects: Set<UUID> = []
+        for snapshotID in snapshotIDs {
+            guard let snapshot = try? await database.snapshot(id: snapshotID),
+                  snapshot.cloudState != .synced,
+                  snapshot.cloudState != .uploading else { continue }
+            do {
+                _ = try await database.updateSnapshotCloud(
+                    id: snapshotID,
+                    cloudState: .synced,
+                    cloudGenerationID: confirmedGenerationID
+                )
+                changedProjects.insert(snapshot.projectID)
+                await logger.info("旧版快照已在云端确认：\(snapshotID)")
+            } catch {
+                await logger.warning("更新旧版快照云端状态失败：\(error.localizedDescription)")
+            }
+        }
+        guard !changedProjects.isEmpty else { return }
+        for projectID in changedProjects {
+            await recomputeProjectStatus(projectID: projectID)
+        }
+        notifyChange()
     }
 
     /// Frees a downloaded legacy repository once no read has used it for a while.
@@ -1323,12 +1500,23 @@ public actor CodeTimeService {
     }
 
     public func releaseLegacyRecoveryRepository() async {
-        guard let root = legacyRecoveryRoot else { return }
-        try? FileManager.default.removeItem(at: root)
+        let root = legacyRecoveryRoot
+        clearLegacyRecoveryState()
+        guard let root else { return }
+        do {
+            try FileManager.default.removeItem(at: root)
+            await logger.info("已清理旧版临时恢复仓库")
+        } catch {
+            await logger.warning("清理旧版临时恢复仓库失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func clearLegacyRecoveryState() {
         legacyRecoveryRoot = nil
         legacyRecoveryEngine = nil
         legacyRecoveryLastUsedAt = nil
-        await logger.info("已清理旧版临时恢复仓库")
+        legacyRecoverySnapshotIDs = []
+        legacyRecoveryConfirmedGenerationID = nil
     }
 
     /// Reconciles spool bytes with the upload journal after a crash. It never
@@ -1394,6 +1582,7 @@ public actor CodeTimeService {
                     + "\(report.deferred) 个待确认；加密副本仍保留在 spool"
                 )
             }
+            await scheduleV3CloudPublish()
             return report
         } catch {
             await logger.warning("无法恢复待上传队列：\(error.localizedDescription)")
@@ -1541,7 +1730,8 @@ public actor CodeTimeService {
         if settings.engineMode == .cloudFirst {
             let cache = v3RestoreCache(settings: saved)
             await cache.setBudget(CacheBudget(bytes: saved.effectiveCacheBytes))
-            _ = try? await cache.enforceBudget()
+            let report = try await cache.enforceBudget()
+            if let reason = report.skippedReason { await logger.warning(reason) }
         }
         return saved
     }
@@ -1606,14 +1796,16 @@ public actor CodeTimeService {
             let content = (try? await database.latestCommittedSnapshotTotals()) ?? (files: 0, bytes: 0)
             let pendingPublishCount = (try? await database.pendingCloudPublishCount()) ?? 0
             var localCloud = LocalCopyUsage.Snapshot()
-            if let root = try? await v3StorageRoot(settings: settings) {
-                // A full walk touches every file in the cloud tree, and each
-                // `resourceValues` call on an iCloud item goes through the
-                // FileProvider daemon. Walking 16k files while a publish is
-                // uploading competes with it for the same provider connection and
-                // stalls the upload. During a publish only a cached figure is
-                // served; the panel can show "unavailable" rather than slow the
-                // backup down.
+            let cachedRoot = v3StoreCache == nil ? nil : v3StoreRootCache
+            let root: URL?
+            if let cachedRoot {
+                root = cachedRoot
+            } else {
+                root = try? await v3StorageRoot(settings: settings)
+            }
+            if let root {
+                // Keep the local metadata walk off the publish path and reuse
+                // the last measured footprint while a publish is in progress.
                 let isPublishing = spool.pendingTasks > 0 || pendingPublishCount > 0
                 let ttl: TimeInterval = isPublishing ? .infinity : 120
                 if let cached = localCopyUsageCache,
@@ -1661,6 +1853,9 @@ public actor CodeTimeService {
     /// Where the v2→v3 migration stands. Never performs an upload or a delete.
     public func backupMigrationStatus() async -> MigrationStatus {
         do {
+            if pendingLegacyCleanupArchive() != nil {
+                return MigrationStatus(phase: .legacyLocalCleanupPending, detail: "旧仓库归档待清理")
+            }
             guard let coordinator = try await makeMigrationCoordinator() else {
                 return MigrationStatus(phase: .complete, detail: "没有旧版本地仓库需要迁移")
             }
@@ -1681,7 +1876,6 @@ public actor CodeTimeService {
     /// exactly as they were.
     @discardableResult
     public func runBackupMigration(releaseLegacyLocalSpace: Bool = true) async -> MigrationStatus {
-        let startedAt = Date()
         await logger.info("开始 v2→v3 迁移（释放旧本地仓库=\(releaseLegacyLocalSpace)）")
         let runtimeLease: OperationLease
         do {
@@ -1690,6 +1884,9 @@ public actor CodeTimeService {
             // very calls that backup needed. See OperationLeaseManager.acquireAsync.
             runtimeLease = try await operationLeases.acquireAsync(.exclusive, timeout: 30)
         } catch {
+            if Task.isCancelled {
+                return MigrationStatus(phase: .legacyDetected, detail: "已取消", resumeAfterPhase: .legacyDetected)
+            }
             let detail = "备份/恢复任务正在运行，迁移稍后重试（等待 30 秒未获得运行时锁）"
             await logger.error("迁移被阻断：\(detail) — \(error.localizedDescription)")
             return MigrationStatus(phase: .blocked, detail: detail, requiresUserAction: true)
@@ -1702,56 +1899,84 @@ public actor CodeTimeService {
             await logger.error("迁移被阻断：无法读取设置 — \(error.localizedDescription)")
             return MigrationStatus(phase: .blocked, detail: "无法读取设置：\(error)", requiresUserAction: true)
         }
-        let coordinator: BackupMigrationCoordinator
-        do {
-            guard let made = try await makeMigrationCoordinator() else {
-                var updated = settings
-                updated.engineMode = .cloudFirst
-                _ = try? await saveSettings(updated)
-                rebuildEngine()
-                return MigrationStatus(phase: .complete, detail: "没有旧备份需要迁移")
-            }
-            coordinator = made
-        } catch {
-            await logger.error("迁移被阻断：无法开始迁移 — \(error.localizedDescription)")
-            return MigrationStatus(
-                phase: .blocked,
-                detail: "无法开始迁移：\(error.localizedDescription)",
-                requiresUserAction: true
-            )
-        }
-
         let consent = MigrationConsent(
             releaseLegacyLocalSpace: releaseLegacyLocalSpace || settings.legacyLocalCleanupApproved
         )
-        // Honouring task cancellation lets the UI stop a migration that is stuck
-        // behind a slow iCloud call. Every phase is journaled, so cancelling and
-        // starting again resumes instead of re-uploading.
-        let status = await coordinator.run(consent: consent, isCancelled: { Task.isCancelled })
-
-        switch status.phase {
-        case .nativeBaselineVerified, .legacyLocalCleanupPending, .complete:
-            // The new format is verified: new backups go to v3 from now on. The
-            // old local repository may still be present until the user approves
-            // its removal, but it is no longer written to.
-            do {
-                var updated = try await currentSettings()
-                updated.engineMode = .cloudFirst
-                if case .complete = status.phase {
-                    updated.legacyLocalCleanupApproved = consent.releaseLegacyLocalSpace
-                }
-                _ = try await saveSettings(updated)
-                rebuildEngine()
-                await logger.info("已切换到云端优先 v3 引擎（迁移阶段 \(status.phase.rawValue)）")
-            } catch {
-                await logger.error("写入 v3 引擎模式失败：\(error.localizedDescription)")
+        do {
+            if let archive = pendingLegacyCleanupArchive() {
+                return try await resumeLegacyArchiveCleanup(archive, settings: settings, consent: consent)
             }
-        case .blocked:
-            await logger.error("v2→v3 迁移被阻断：\(status.detail)")
-        default:
-            break
+            guard let coordinator = try await makeMigrationCoordinator() else {
+                try await activateCloudFirstAfterMigration(cleanupApproved: consent.releaseLegacyLocalSpace)
+                return MigrationStatus(phase: .complete, detail: "没有旧备份需要迁移")
+            }
+            let status = await coordinator.run(consent: consent, isCancelled: { Task.isCancelled }) {
+                try await self.activateCloudFirstAfterMigration(cleanupApproved: consent.releaseLegacyLocalSpace)
+            }
+            if status.phase == .blocked {
+                await logger.error("v2→v3 迁移被阻断：\(status.detail)")
+            }
+            return status
+        } catch is CancellationError {
+            return MigrationStatus(phase: .legacyDetected, detail: "已取消", resumeAfterPhase: .legacyDetected)
+        } catch {
+            await logger.error("迁移被阻断：\(error.localizedDescription)")
+            return MigrationStatus(phase: .blocked, detail: "无法完成迁移：\(error.localizedDescription)", requiresUserAction: true)
         }
-        return status
+    }
+
+    private func activateCloudFirstAfterMigration(cleanupApproved: Bool) async throws {
+        var settings = try await currentSettings()
+        guard settings.engineMode != .cloudFirst || settings.legacyLocalCleanupApproved != cleanupApproved else { return }
+        settings.engineMode = .cloudFirst
+        settings.legacyLocalCleanupApproved = cleanupApproved
+        _ = try await saveSettings(settings)
+    }
+
+    private func pendingLegacyCleanupArchive() -> URL? {
+        guard let repository else { return nil }
+        let source = paths.repositories.appendingPathComponent(repository.id.uuidString)
+        let archive = LegacyKopiaCoordinator.cleanupArchive(in: paths.legacyKopia, repositoryID: repository.id)
+        guard !FileManager.default.fileExists(atPath: source.path),
+              FileManager.default.fileExists(atPath: archive.path) else { return nil }
+        return archive
+    }
+
+    private func resumeLegacyArchiveCleanup(
+        _ archive: URL, settings: AppSettings, consent: MigrationConsent
+    ) async throws -> MigrationStatus {
+        guard consent.releaseLegacyLocalSpace else {
+            return MigrationStatus(phase: .legacyLocalCleanupPending, detail: "已保留旧仓库归档")
+        }
+        do {
+            guard settings.engineMode == .cloudFirst, settings.legacyLocalCleanupApproved, let repository,
+                  let proof = try await database.codable(
+                      LegacyCleanupProof.self, forKey: LegacyCleanupProof.key(repositoryID: repository.id)
+                  ),
+                  try proof.matches(archive) else {
+                throw CodeTimeError.restoreVerificationFailed("缺少与旧仓库归档匹配的清理凭据")
+            }
+            guard let store = try await makeCloudStoreIfConfigured(settings: settings) else {
+                throw CodeTimeError.cloudNotConfigured
+            }
+            let verification = try await store.verifyGeneration(
+                proof.generationID, requireUploaded: true, expectedManifestHash: proof.manifestHash
+            )
+            guard verification.outcome == .passed, try proof.matches(archive) else {
+                throw CodeTimeError.restoreVerificationFailed("旧仓库归档或云端副本校验未通过：\(verification.details)")
+            }
+            try Task.checkCancellation()
+            try FileManager.default.removeItem(at: archive)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return MigrationStatus(
+                phase: .legacyLocalCleanupPending,
+                detail: "旧仓库归档已保留，清理待重试：\(error.localizedDescription)"
+            )
+        }
+        try await database.appendMigrationEvent(MigrationJournalEntryV3(phase: MigrationPhase.complete.rawValue))
+        return MigrationStatus(phase: .complete, detail: "迁移完成")
     }
 
     private func makeLegacyCoordinator() async throws -> LegacyKopiaCoordinator? {
@@ -1768,37 +1993,27 @@ public actor CodeTimeService {
             store: store,
             repositoryID: repository.id,
             deviceID: device.id,
-            repositoriesRoot: paths.repositories,
             legacyRoot: paths.legacyKopia,
             snapshotIDs: { [database] in
-                let all = (try? await database.snapshots(limit: 100_000)) ?? []
-                var remoteByProject: [UUID: Set<String>] = [:]
-                for projectID in Set(all.map(\.projectID)) {
-                    if let records = try? await database.remoteSnapshots(
-                        projectID: projectID, limit: 5000
-                    ) {
-                        remoteByProject[projectID] = Set(records.map(\.snapshotID))
-                    }
+                var ids: [String] = []
+                var cursor: String?
+                while true {
+                    try Task.checkCancellation()
+                    let page = try await database.legacySnapshotIDs(after: cursor)
+                    guard let last = page.last else { return ids }
+                    ids.append(contentsOf: page)
+                    cursor = last
                 }
-                var legacy: [String] = []
-                for snapshot in all {
-                    let isV3 = ((try? await database.snapshotRecord(snapshot.id)) ?? nil) != nil
-                    let isRemoteV3 = remoteByProject[snapshot.projectID]?.contains(snapshot.id) == true
-                    if !isV3 && !isRemoteV3 { legacy.append(snapshot.id) }
-                }
-                return legacy
             },
             activeProjects: { [database] in
-                ((try? await database.projects()) ?? []).filter {
-                    $0.lifecycle == .active && $0.enabled
-                }
+                try await database.projects().filter { $0.lifecycle == .active && $0.enabled }
             },
             allProjects: { [database] in
-                (try? await database.projects()) ?? []
+                try await database.projects()
             },
             makeNativeBaseline: { [self] project in
                 try await self.withProject(project) { resolved in
-                    let policy = (try? await self.database.policy(projectID: project.id))
+                    let policy = try await self.database.policy(projectID: project.id)
                         ?? BackupPolicy(projectID: project.id)
                     let snapshot = try await self.currentV3Engine().createSnapshot(
                         project: resolved,
@@ -1810,8 +2025,7 @@ public actor CodeTimeService {
                 }
             },
             verifyNativeSnapshot: { [self] snapshotID in
-                let result = try await self.currentV3Engine().verify(snapshotID: snapshotID)
-                return result.outcome == .passed
+                try await self.verifyMigrationBaseline(snapshotID)
             },
             makeEngineAtRoot: { [self] root in
                 try await self.makeKopiaEngine(
@@ -1820,18 +2034,56 @@ public actor CodeTimeService {
                     logsURL: root.appendingPathComponent("logs", isDirectory: true)
                 )
             },
+            recordCleanupProof: { [database] generation, directory in
+                let proof = try LegacyCleanupProof(generation: generation, directory: directory)
+                try await database.setCodable(proof, forKey: LegacyCleanupProof.key(repositoryID: repository.id))
+            },
             // The baseline registry is journal-backed: each project's baseline ID
             // survives a crash and is reused instead of creating another version.
             baselines: MigrationBaselineRegistry(journal: database)
         )
     }
 
+    private func verifyMigrationBaseline(_ snapshotID: String) async throws -> Bool {
+        if try await database.hasPendingCloudPublish(snapshotID: snapshotID) {
+            // A migration runs while the regular publisher is still gated by
+            // the Kopia engine mode. Drive the durable v3 intent here instead.
+            let store = try await currentV3Store()
+            let publisher = CloudSnapshotPublisher(
+                queue: try await currentUploadQueue(), sink: store, source: store, index: database,
+                onPublished: { [weak self] intent in await self?.markV3CloudPublished(intent) }
+            )
+            while try await database.hasPendingCloudPublish(snapshotID: snapshotID) {
+                try Task.checkCancellation()
+                let report = await publisher.publishPending(isCancelled: { Task.isCancelled })
+                try Task.checkCancellation()
+                if let error = report.errors.first {
+                    throw CodeTimeError.cloudPublishIncomplete(error)
+                }
+                if try await database.hasPendingCloudPublish(snapshotID: snapshotID) {
+                    try await Task.sleep(nanoseconds: 15_000_000_000)
+                }
+            }
+        }
+        do {
+            let result = try await currentV3Engine().verify(snapshotID: snapshotID)
+            return result.outcome == .passed
+        } catch CloudRestoreError.commitMissing {
+            return false
+        }
+    }
+
     private func makeMigrationCoordinator() async throws -> BackupMigrationCoordinator? {
         // No local Kopia repository means there is nothing to migrate; old cloud
         // versions stay readable in Cloud Format v2 forever.
-        guard FileManager.default.fileExists(atPath: paths.repositories.path),
-              (try? FileManager.default.contentsOfDirectory(atPath: paths.repositories.path))?.isEmpty == false
-        else {
+        guard let repository else {
+            throw CodeTimeError.repositoryUnavailable("服务尚未初始化")
+        }
+        let root = paths.repositories.appendingPathComponent(repository.id.uuidString, isDirectory: true)
+        do {
+            guard try !FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty else { return nil }
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain
+            && (error.code == NSFileReadNoSuchFileError || error.code == NSFileNoSuchFileError) {
             return nil
         }
         guard let probe = try await makeLegacyCoordinator() else {
@@ -2221,14 +2473,18 @@ public actor CodeTimeService {
                 localSnapshotProbe: { [database] id in try? await database.snapshotRecord(id) },
                 legacyProbe: { _, _ in nil }
             )
-            if let remoteIndex = database as? RemoteSnapshotIndexing {
-                do {
-                    try await resolver.refreshRemoteIndex(projectID: projectID, index: remoteIndex)
-                } catch {
-                    await logger.warning("远端快照索引刷新失败：\(error.localizedDescription)")
-                }
+            // Use one consistent cloud listing for discovery and display.
+            let commits = try await source.commits(projectID: projectID)
+            do {
+                try await resolver.refreshRemoteIndex(projectID: projectID, index: database, commits: commits)
+            } catch let unavailable as CloudReadUnavailable {
+                throw unavailable
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                await logger.warning("远端快照索引刷新失败：\(error.localizedDescription)")
             }
-            var v3 = try await currentV3Engine().listSnapshots(project: project)
+            var v3 = CloudFirstEngineAdapter.history(commits)
             // Historical Kopia versions stay visible after the switch; they are
             // still restorable through the legacy coordinator.
             var knownV3 = Set((try? await database.remoteSnapshots(projectID: projectID, limit: 5000))?
@@ -2356,6 +2612,7 @@ public actor CodeTimeService {
         let settings = try await currentSettings()
         if settings.engineMode == .cloudFirst {
             await reconcileV3CommittedIndexes()
+            await awaitV3IndexRecovery()
         }
 
         // A destructive GC/migration holds the exclusive side of this lock. No
@@ -2484,7 +2741,7 @@ public actor CodeTimeService {
                     : (snapshot.cloudState == .pending ? .info : .success),
                 projectID: projectID,
                 message: snapshot.cloudState == .pending
-                    ? "\(project.name) 本地快照完成，iCloud 后台发布中"
+                    ? "\(project.name) 本地快照完成，iCloud 后台同步中"
                     : snapshot.status == .complete
                     ? "\(project.name) 备份完成"
                     : "\(project.name) 备份完成但存在读取失败",
@@ -2608,11 +2865,12 @@ public actor CodeTimeService {
     public func dueProjects(now: Date = Date()) async throws -> [Project] {
         let settings = try await currentSettings()
         // Pausing must stop every process, not just the window that toggled it.
-        guard settings.scheduler.allowsScheduling else { return [] }
+        guard settings.scheduler.allowsScheduling, !backupGateClosed else { return [] }
         let projects = try await database.projects()
+        let retrying = try await database.pendingBackupRetryProjects()
         var due: [Project] = []
         for project in projects where project.isSchedulable {
-            guard !activeProjects.contains(project.id) else { continue }
+            guard !activeProjects.contains(project.id), !retrying.contains(project.id) else { continue }
             let storedInterval = try await database.policy(projectID: project.id)?.intervalMinutes
             let interval = storedInterval ?? settings.scheduler.backupIntervalMinutes
             let last = project.lastBackupAt ?? .distantPast
@@ -2626,7 +2884,9 @@ public actor CodeTimeService {
     /// Queued retry jobs whose backoff has elapsed. The scheduler claims each one
     /// through its lease before running, so two processes cannot both execute it.
     public func dueRetryJobs(now: Date = Date()) async throws -> [BackupJob] {
-        try await database.dueRetryJobs(now: now, limit: 20)
+        let jobs = try await database.dueRetryJobs(now: now, limit: 20, schedulingBackups: !backupGateClosed)
+        // An event-driven backup may have acquired the gate while SQLite ran.
+        return backupGateClosed ? jobs.filter { $0.type != .backup } : jobs
     }
 
     public func snapshots(projectID: UUID? = nil, limit: Int = 500) async throws -> [Snapshot] {
@@ -2658,7 +2918,9 @@ public actor CodeTimeService {
                 snapshotID: snapshotID, query: query, limits: limits
             )
         }
-        let engine = try await currentEngine()
+        guard let engine = try await engine(for: snapshotID) as? KopiaBackupEngine else {
+            throw CodeTimeError.unsupported("旧版快照需要使用 Kopia 引擎搜索")
+        }
         return try await engine.searchFiles(snapshotID: snapshotID, query: query, limits: limits)
     }
 
@@ -2677,9 +2939,12 @@ public actor CodeTimeService {
         guard resolvedA.format == resolvedB.format else {
             throw CodeTimeError.unsupported("v2 与 v3 版本使用不同的存储格式，暂不支持跨格式比较")
         }
-        let engine: any BackupEngine = resolvedA.format == .v3
-            ? try await currentV3Engine()
-            : try await engine(for: snapshotA)
+        let engine: any BackupEngine
+        if resolvedA.format == .v3 {
+            engine = try await currentV3Engine()
+        } else {
+            engine = try await legacyEngine(for: [snapshotA, snapshotB])
+        }
         return try await engine.diff(from: snapshotA, to: snapshotB)
     }
 
@@ -2921,15 +3186,28 @@ public actor CodeTimeService {
 
     // MARK: - Verification
 
+    private func requirePublishedForVerification(_ snapshotID: String) async throws {
+        // A pending intent is the durable record of an unfinished publish.
+        // A missing marker without that record must still fail verification.
+        if try await database.hasPendingCloudPublish(snapshotID: snapshotID) {
+            throw SnapshotPublicationPending()
+        }
+    }
+
     /// v3 equivalent of the generation check: verify the newest committed
     /// snapshot's manifest and every chunk it references. An unreadable manifest
     /// clears the "verified" marker instead of leaving a stale success behind.
-    private func verifyCloudV3() async throws -> VerificationResult? {
+    private func verifyCloudV3(scheduled: Bool) async throws -> VerificationResult? {
         guard let newest = try await database.snapshots(limit: 1).first else {
             return nil
         }
+        try await requirePublishedForVerification(newest.id)
         let engine = try await currentV3Engine()
-        var result = try await engine.verify(snapshotID: newest.id)
+        var result = try await engine.verify(snapshotID: newest.id) { [self] in
+            try Task.checkCancellation()
+            if scheduled { try await waitForBackupToFinish() }
+        }
+        try Task.checkCancellation()
         result.projectID = newest.projectID
         try await database.insertVerification(result)
         if var snapshot = try await database.snapshot(id: newest.id) {
@@ -2959,6 +3237,7 @@ public actor CodeTimeService {
         guard let project = try await database.project(id: projectID) else {
             throw CodeTimeError.repositoryUnavailable("项目不存在")
         }
+        try await requirePublishedForVerification(snapshotID)
         let engine = try await self.engine(for: snapshotID)
         var result = try await engine.verify(snapshotID: snapshotID)
         result.projectID = projectID
@@ -2985,13 +3264,25 @@ public actor CodeTimeService {
         return result
     }
 
+    // Preserve the current walk and its verified pack cache when a new
+    // scheduled or event-driven backup takes priority.
+    private func waitForBackupToFinish() async throws {
+        while backupGateClosed {
+            try await Task.sleep(for: .milliseconds(500))
+        }
+    }
+
     @discardableResult
     public func verifyCloud() async throws -> VerificationResult? {
+        try await verifyCloud(scheduled: false)
+    }
+
+    private func verifyCloud(scheduled: Bool) async throws -> VerificationResult? {
         let runtimeLease = try operationLeases.acquire(.shared, timeout: 30)
         defer { runtimeLease.release() }
         let settings = try await currentSettings()
         if settings.engineMode == .cloudFirst {
-            return try await verifyCloudV3()
+            return try await verifyCloudV3(scheduled: scheduled)
         }
         guard let store = try await makeCloudStoreIfConfigured(settings: settings) else {
             return nil
@@ -3073,6 +3364,12 @@ public actor CodeTimeService {
             return V3GCReport(phase: "sweep", skippedReason: "备份/恢复任务正在运行，GC 已跳过")
         }
         defer { lease.release() }
+
+        // A deferred snapshot has durable local references before its cloud
+        // commit is visible. Do not plan or apply retention in that window.
+        if try await database.pendingCloudPublishCount() > 0 {
+            return V3GCReport(phase: "sweep", skippedReason: "快照正在发布到 iCloud，稍后重试清理")
+        }
 
         // Legacy per-object lock files can only be removed while no backup or
         // restore is running; this is the exclusive maintenance window.
@@ -3199,6 +3496,10 @@ public actor CodeTimeService {
             intervalSeconds = TimeInterval(settings.scheduler.verificationIntervalDays * 86_400)
         case .cleanup:
             intervalSeconds = TimeInterval(max(1, settings.scheduler.cleanupIntervalDays) * 86_400)
+        case .localReclaim:
+            let hours = settings.scheduler.localReclaimIntervalHours
+            guard hours > 0 else { return }
+            intervalSeconds = TimeInterval(hours) * 3_600
         default:
             return
         }
@@ -3211,12 +3512,32 @@ public actor CodeTimeService {
             return
         }
         if let next = stored?.nextRunAt, next > now { return }
+        // Keep the task due. A full verification competes with an active backup
+        // for the same FileProvider reads and can rematerialize the whole mirror.
+        guard !backupGateClosed, !Task.isCancelled else { return }
 
         let started = Date()
+        var successfulNextRun: Date?
         do {
             switch task {
             case .verify:
-                guard let result = try await verifyCloud() else {
+                let verification: VerificationResult?
+                do {
+                    verification = try await verifyCloud(scheduled: true)
+                } catch let unavailable as CloudReadUnavailable {
+                    try Task.checkCancellation()
+                    try await recordMaintenanceSkip(
+                        task, reason: unavailable.localizedDescription, at: Date(), interval: 900
+                    )
+                    await logger.warning("iCloud 读取暂不可用，完整性校验将在 15 分钟后重试")
+                    return
+                } catch is SnapshotPublicationPending {
+                    try await recordMaintenanceSkip(
+                        task, reason: "快照正在发布到 iCloud，稍后重试校验", at: started, interval: 300
+                    )
+                    return
+                }
+                guard let result = verification else {
                     try await recordMaintenanceSkip(task, reason: "未配置云端镜像", at: started, interval: intervalSeconds)
                     return
                 }
@@ -3228,6 +3549,10 @@ public actor CodeTimeService {
                 try await auditProtectionCopies()
                 try await database.pruneReuseVerifications(before: now.addingTimeInterval(-7 * 86_400))
             case .cleanup:
+                if settings.engineMode == .cloudFirst, try await database.pendingCloudPublishCount() > 0 {
+                    try await recordMaintenanceSkip(task, reason: "快照正在发布到 iCloud，稍后重试清理", at: started, interval: 300)
+                    return
+                }
                 await releaseLegacyRecoveryRepositoryIfIdle()
                 if settings.engineMode == .cloudFirst {
                     guard let report = try await runV3GarbageCollection(applyDeletions: true) else {
@@ -3248,13 +3573,50 @@ public actor CodeTimeService {
                     try await recordMaintenanceSkip(task, reason: reason, at: started, interval: intervalSeconds)
                     return
                 }
+            case .localReclaim:
+                guard settings.engineMode == .cloudFirst else {
+                    try await recordMaintenanceSkip(
+                        task, reason: "当前引擎不是云端优先", at: started, interval: intervalSeconds
+                    )
+                    return
+                }
+                guard let location = try? await resolveCloudRoot(settings: settings),
+                      location.coordinated else {
+                    try await recordMaintenanceSkip(
+                        task, reason: "未启用 iCloud 本地副本", at: started, interval: intervalSeconds
+                    )
+                    return
+                }
+                let lease: OperationLease
+                do {
+                    lease = try operationLeases.acquire(.shared, timeout: 0)
+                } catch {
+                    try await recordMaintenanceSkip(
+                        task, reason: "其他维护任务正在运行，稍后回收本地副本", at: started, interval: 300
+                    )
+                    return
+                }
+                defer { lease.release() }
+                let report = try await releaseLocalCloudCopies()
+                if !report.isComplete {
+                    await logger.warning(
+                        "本地副本回收后仍有 \(report.awaitingRelease) 个等待系统释放、"
+                        + "\(report.failed) 个失败；稍后自动重试"
+                    )
+                    successfulNextRun = Date().addingTimeInterval(1_800)
+                }
             default:
                 return
             }
+            guard !Task.isCancelled else { return }
             var state = stored ?? MaintenanceTaskState(task: task)
-            state = state.recordingSuccess(at: Date(), nextRunAt: Date().addingTimeInterval(intervalSeconds))
+            state = state.recordingSuccess(
+                at: Date(),
+                nextRunAt: successfulNextRun ?? Date().addingTimeInterval(intervalSeconds)
+            )
             try await database.saveMaintenanceState(state)
         } catch {
+            guard !Task.isCancelled else { return }
             var state = stored ?? MaintenanceTaskState(task: task)
             state = state.recordingFailure(
                 error.localizedDescription,
@@ -3335,6 +3697,18 @@ public actor CodeTimeService {
 
     public func cloudSummary() async throws -> CloudStorageSummary? {
         let settings = try await currentSettings()
+        if settings.engineMode == .cloudFirst {
+            let objectCount = try await database.chunkCount()
+            let byteSize = try await database.chunkBytes()
+            let generationCount = try await database.committedSnapshotCount()
+            return CloudStorageSummary(
+                objectCount: objectCount,
+                byteSize: byteSize,
+                generationCount: generationCount,
+                lastPublishedAt: try await database.latestPublishedSnapshotAt(),
+                lastVerifiedAt: try await database.latestVerifiedSnapshotAt()
+            )
+        }
         guard let store = try await makeCloudStoreIfConfigured(settings: settings), let repository else {
             return nil
         }
@@ -3835,7 +4209,7 @@ public actor CodeTimeService {
         return await CloudLocation.iCloudStorageRoot()?.path
     }
 
-    struct CloudRoot {
+    struct CloudRoot: Sendable {
         var root: URL
         var coordinated: Bool
         var tracker: any CloudUploadTracking
@@ -3941,7 +4315,10 @@ public actor CodeTimeService {
     /// never a silent fallback to another directory.
     private func resolveCloudRoot(settings: AppSettings) async throws -> CloudRoot? {
         if settings.iCloudEnabled {
-            let status = await CloudSetupService.detect()
+            // The explicit setup check performs the write-probe. Internal reads
+            // only need the container identity; repeating that probe on every
+            // dashboard refresh wrote and deleted a file in iCloud every 20s.
+            let status = await CloudSetupService.detect(provision: false)
             guard status.isReady, let iCloud = status.storageRoot else {
                 throw CodeTimeError.cloudSetupUnavailable(state: status.state.rawValue, detail: status.detail)
             }
@@ -3963,7 +4340,7 @@ public actor CodeTimeService {
                         mirrorAccess?.stop()
                         mirrorAccess = SecurityScopedAccess(url: resolved.url)
                     }
-                    return Self.customCloudRoot(resolved.url)
+                    return await Self.customCloudRoot(resolved.url)
                 } catch {
                     await markMirrorAccess(.stale)
                     throw CodeTimeError.bookmarkFailed("本地镜像授权已失效：\(error.localizedDescription)")
@@ -3972,14 +4349,19 @@ public actor CodeTimeService {
             let url = URL(fileURLWithPath: custom, isDirectory: true)
             try await assertManagedWriteRootIsIndependent(url)
             do {
-                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+                try await CloudProviderIO.run(
+                    lane: .localFilesystem,
+                    timeout: CloudProviderIO.defaultLocalFilesystemTimeout
+                ) {
+                    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+                    guard FileManager.default.isWritableFile(atPath: url.path) else {
+                        throw CodeTimeError.securityScopeUnavailable(custom)
+                    }
+                }
             } catch {
                 throw CodeTimeError.securityScopeUnavailable("\(custom)：\(error.localizedDescription)")
             }
-            if !FileManager.default.isWritableFile(atPath: url.path) {
-                throw CodeTimeError.securityScopeUnavailable(custom)
-            }
-            return Self.customCloudRoot(url)
+            return await Self.customCloudRoot(url)
         }
         return nil
     }
@@ -4029,13 +4411,25 @@ public actor CodeTimeService {
 
     // MARK: - Cloud Format v3 recovery (§9.5)
 
-    private static func usesCoordinatedRecoveryAccess(_ root: URL, knownICloudRoot: Bool) -> Bool {
-        knownICloudRoot || root.standardizedFileURL.resolvingSymlinksInPath().pathComponents.contains("Mobile Documents")
-            || (try? root.resourceValues(forKeys: [.isUbiquitousItemKey]))?.isUbiquitousItem == true
+    private static func usesCoordinatedRecoveryAccess(
+        _ root: URL,
+        knownICloudRoot: Bool
+    ) async -> Bool {
+        if knownICloudRoot
+            || root.standardizedFileURL.resolvingSymlinksInPath().pathComponents.contains("Mobile Documents") {
+            return true
+        }
+        return (try? await CloudProviderIO.run(
+            lane: .providerMetadata,
+            timeout: CloudProviderIO.defaultMetadataTimeout
+        ) {
+            let values = try root.resourceValues(forKeys: [.isUbiquitousItemKey])
+            return values.isUbiquitousItem == true
+        }) ?? false
     }
 
-    private static func customCloudRoot(_ root: URL) -> CloudRoot {
-        let coordinated = usesCoordinatedRecoveryAccess(root, knownICloudRoot: false)
+    private static func customCloudRoot(_ root: URL) async -> CloudRoot {
+        let coordinated = await usesCoordinatedRecoveryAccess(root, knownICloudRoot: false)
         return CloudRoot(
             root: root, coordinated: coordinated,
             tracker: coordinated ? UbiquitousUploadTracker() : NoopUploadTracker()
@@ -4068,7 +4462,10 @@ public actor CodeTimeService {
         knownICloudRoot: Bool = false
     ) async throws -> RepositoryKey {
         let root = storageRoot.appendingPathComponent(CloudFormatV3.folderName, isDirectory: true)
-        let coordinated = Self.usesCoordinatedRecoveryAccess(storageRoot, knownICloudRoot: knownICloudRoot)
+        let coordinated = await Self.usesCoordinatedRecoveryAccess(
+            storageRoot,
+            knownICloudRoot: knownICloudRoot
+        )
         let access: any CloudFileAccess = coordinated
             ? ICloudCoordinatedFileAccess()
             : LocalFileAccess()
@@ -4124,7 +4521,10 @@ public actor CodeTimeService {
             storageRoot: storageRoot, credential: credential, knownICloudRoot: knownICloudRoot
         )
         let root = storageRoot.appendingPathComponent(CloudFormatV3.folderName, isDirectory: true)
-        let coordinated = Self.usesCoordinatedRecoveryAccess(storageRoot, knownICloudRoot: knownICloudRoot)
+        let coordinated = await Self.usesCoordinatedRecoveryAccess(
+            storageRoot,
+            knownICloudRoot: knownICloudRoot
+        )
         let access: any CloudFileAccess = coordinated
             ? ICloudCoordinatedFileAccess()
             : LocalFileAccess()
@@ -4173,7 +4573,10 @@ public actor CodeTimeService {
             knownICloudRoot: knownICloudRoot
         )
         let root = storageRoot.appendingPathComponent(CloudFormatV3.folderName, isDirectory: true)
-        let coordinated = Self.usesCoordinatedRecoveryAccess(storageRoot, knownICloudRoot: knownICloudRoot)
+        let coordinated = await Self.usesCoordinatedRecoveryAccess(
+            storageRoot,
+            knownICloudRoot: knownICloudRoot
+        )
         return try await CloudRecoveryV3.scan(
             root: root,
             masterKey: recovered.ring.current.masterKey,
@@ -4267,7 +4670,10 @@ public actor CodeTimeService {
         let lease = try operationLeases.acquire(.exclusive)
         defer { lease.release() }
         let root = storageRoot.appendingPathComponent(CloudFormatV3.folderName, isDirectory: true)
-        let coordinated = Self.usesCoordinatedRecoveryAccess(storageRoot, knownICloudRoot: knownICloudRoot)
+        let coordinated = await Self.usesCoordinatedRecoveryAccess(
+            storageRoot,
+            knownICloudRoot: knownICloudRoot
+        )
         let access: CloudFileAccess = coordinated
             ? ICloudCoordinatedFileAccess()
             : LocalFileAccess()
@@ -5308,33 +5714,235 @@ public actor CodeTimeService {
         try await database.activities(limit: limit)
     }
 
-    private static func directoryBytes(_ url: URL) throws -> Int64 {
-        guard let enumerator = FileManager.default.enumerator(
+    private static func scanDirectoryBytes(
+        _ url: URL,
+        cancellation: CloudProviderIO.CancellationToken
+    ) -> Int64? {
+        let fm = FileManager.default
+        var enumerationFailed = false
+        guard let enumerator = fm.enumerator(
             at: url,
-            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]
-        ) else { return 0 }
+            includingPropertiesForKeys: nil,
+            options: [],
+            errorHandler: { _, _ in
+                enumerationFailed = true
+                return false
+            }
+        ) else {
+            return fm.fileExists(atPath: url.path) ? nil : 0
+        }
         var total: Int64 = 0
-        for case let file as URL in enumerator {
-            let values = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
-            if values.isRegularFile == true {
-                total += Int64(values.fileSize ?? 0)
+        var visited = 0
+        while let file = enumerator.nextObject() as? URL {
+            visited += 1
+            if visited & 0xFF == 0, cancellation.isCancelled { return nil }
+            var info = stat()
+            let status = file.withUnsafeFileSystemRepresentation { path -> Int32 in
+                guard let path else {
+                    errno = EINVAL
+                    return -1
+                }
+                return lstat(path, &info)
+            }
+            if status != 0 {
+                if errno == ENOENT { continue }
+                return nil
+            }
+            if (info.st_mode & S_IFMT) == S_IFREG {
+                total += Int64(info.st_size)
             }
         }
+        if enumerationFailed || cancellation.isCancelled { return nil }
         return total
+    }
+
+    private static func scanRepositoryUsage(
+        _ root: URL,
+        cancellation: CloudProviderIO.CancellationToken
+    ) -> Int64? {
+        let fm = FileManager.default
+        var scanFailed = false
+        guard let enumerator = fm.enumerator(
+            at: root,
+            includingPropertiesForKeys: nil,
+            options: [],
+            errorHandler: { _, _ in
+                scanFailed = true
+                return false
+            }
+        ) else {
+            return nil
+        }
+        var total: Int64 = 0
+        var visited = 0
+        while let url = enumerator.nextObject() as? URL {
+            visited += 1
+            if visited > 200_000 { return nil }
+            if visited & 0xFF == 0, cancellation.isCancelled { return nil }
+            var info = stat()
+            let status = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+                guard let path else {
+                    errno = EINVAL
+                    return -1
+                }
+                return lstat(path, &info)
+            }
+            guard status == 0 else {
+                // A single unreadable entry makes the total unknown — fail closed.
+                return nil
+            }
+            if (info.st_mode & S_IFMT) == S_IFDIR { continue }
+            total += Int64(info.st_size)
+        }
+        if scanFailed || cancellation.isCancelled { return nil }
+        return total
+    }
+
+    private enum DiagnosticOutcome<Value: Sendable>: Sendable {
+        case success(Value)
+        case failure(String)
+    }
+
+    private static func withDiagnosticTimeout<T: Sendable>(
+        _ seconds: TimeInterval,
+        _ operation: @escaping @Sendable () async throws -> T
+    ) async -> DiagnosticOutcome<T> {
+        let clamped = max(0.05, seconds)
+        return await withTaskGroup(of: DiagnosticOutcome<T>.self) { group in
+            group.addTask {
+                do {
+                    return .success(try await operation())
+                } catch {
+                    return .failure(error.localizedDescription)
+                }
+            }
+            group.addTask {
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
+                    return .failure(
+                        CloudProviderIOError.timedOut(seconds: clamped).localizedDescription
+                    )
+                } catch {
+                    return .failure(CancellationError().localizedDescription)
+                }
+            }
+            let result = await group.next()
+                ?? .failure(CancellationError().localizedDescription)
+            group.cancelAll()
+            return result
+        }
     }
 
     public func diagnostics(settings: AppSettings) async -> DiagnosticsReport {
         var checks: [(String, Bool, String)] = []
-        let fm = FileManager.default
+        let now = Date()
+        let runtimeFingerprint = settings.engineMode == .cloudFirst
+            ? try? await ensureV3Runtime(settings: settings)
+            : nil
+        var resolvedV3Root: (root: URL, coordinated: Bool, iCloudRoot: URL?)?
+        var cloudResolutionFailure: String?
+
         if settings.engineMode == .cloudFirst {
-            if let root = try? await v3StorageRoot(settings: settings) {
+            if let root = v3StoreRootCache,
+               v3StoreCache != nil,
+               runtimeFingerprint != nil {
+                resolvedV3Root = (
+                    root,
+                    v3StoreCoordinatedCache ?? settings.iCloudEnabled,
+                    settings.iCloudEnabled ? root.deletingLastPathComponent() : nil
+                )
+            } else if let failedAt = diagnosticCloudRootFailureAt,
+                      now.timeIntervalSince(failedAt) < 60 {
+                cloudResolutionFailure = "最近一次云端位置检测超时，稍后自动重试"
+            } else {
+                switch await Self.withDiagnosticTimeout(5, { [self] in
+                    try await self.resolveCloudRoot(settings: settings)
+                }) {
+                case .success(let location):
+                    diagnosticCloudRootFailureAt = nil
+                    if let location {
+                        resolvedV3Root = (
+                            location.root.appendingPathComponent(
+                                CloudFormatV3.folderName,
+                                isDirectory: true
+                            ),
+                            location.coordinated,
+                            settings.iCloudEnabled ? location.root : nil
+                        )
+                    }
+                case .failure(let detail):
+                    diagnosticCloudRootFailureAt = Date()
+                    cloudResolutionFailure = detail
+                }
+            }
+
+            if let resolvedV3Root {
+                let root = resolvedV3Root.root
                 let format = root.appendingPathComponent(CloudFormatV3.formatFile)
-                checks.append(("v3 云端格式", fm.fileExists(atPath: format.path), root.path))
+                if let cached = diagnosticFormatCache,
+                   cached.root == root.path,
+                   now.timeIntervalSince(cached.date) < 60 {
+                    checks.append(("v3 云端格式", cached.exists, root.path))
+                } else {
+                    let lane: CloudProviderIO.Lane = resolvedV3Root.coordinated
+                        ? .providerMetadata
+                        : .localFilesystem
+                    do {
+                        let exists = try await CloudProviderIO.run(
+                            lane: lane,
+                            timeout: 5
+                        ) {
+                            FileManager.default.fileExists(atPath: format.path)
+                        }
+                        diagnosticFormatCache = (root.path, Date(), exists)
+                        checks.append(("v3 云端格式", exists, root.path))
+                    } catch {
+                        checks.append((
+                            "v3 云端格式",
+                            false,
+                            "无法检测云端格式：\(error.localizedDescription)"
+                        ))
+                    }
+                }
+            } else if let cloudResolutionFailure {
+                checks.append((
+                    "v3 云端格式",
+                    false,
+                    "云端位置检测失败：\(cloudResolutionFailure)"
+                ))
             } else {
                 checks.append(("v3 云端格式", false, "云端位置不可用（尚未配置 iCloud 或本地镜像）"))
             }
-            let spoolSize = (try? Self.directoryBytes(paths.spoolPending)) ?? 0
-            checks.append(("待上传数据", true, CodeTimeFormat.bytes(spoolSize) + "（受保护，不随缓存清理）"))
+
+            let measuredSpool: Int64?
+            let spoolPending = paths.spoolPending
+            do {
+                measuredSpool = try await CloudProviderIO.runCancellable(
+                    lane: .localFilesystem,
+                    timeout: 5
+                ) { token in
+                    Self.scanDirectoryBytes(spoolPending, cancellation: token)
+                }
+            } catch {
+                measuredSpool = nil
+            }
+            if let measuredSpool {
+                diagnosticSpoolBytesFallback = measuredSpool
+                checks.append((
+                    "待上传数据",
+                    true,
+                    CodeTimeFormat.bytes(measuredSpool) + "（受保护，不随缓存清理）"
+                ))
+            } else if let fallback = diagnosticSpoolBytesFallback {
+                checks.append((
+                    "待上传数据",
+                    true,
+                    CodeTimeFormat.bytes(fallback) + "（受保护，上次测量）"
+                ))
+            } else {
+                checks.append(("待上传数据", true, "暂不可用（受保护，不随缓存清理）"))
+            }
+
             let cacheSize = (try? await database.cacheBytes()) ?? 0
             checks.append(("下载缓存", true, CodeTimeFormat.bytes(cacheSize)))
             let pendingCount = (try? await database.pendingUploadCount()) ?? 0
@@ -5344,7 +5952,7 @@ public actor CodeTimeService {
                 true,
                 "\(pendingCount) 个 · \(CodeTimeFormat.bytes(pendingBytes))"
             ))
-            if let fingerprint = try? await currentRuntimeFingerprint() {
+            if let fingerprint = runtimeFingerprint {
                 checks.append((
                     "运行配置",
                     true,
@@ -5353,27 +5961,70 @@ public actor CodeTimeService {
                         + "\(CodeTimeFormat.bytes(fingerprint.cacheBudget))"
                 ))
             }
-            do {
-                let epochs = try await currentV3Store().epochsStrict()
-                let activeEpochs = epochs.filter { !$0.isTerminal }
+
+            if resolvedV3Root == nil {
+                checks.append(("GC 状态", false, "云端位置不可用，无法读取清理计划"))
+            } else if let cached = diagnosticActiveEpochCache,
+                      now.timeIntervalSince(cached.date) < 60 {
                 checks.append((
                     "GC 状态",
-                    activeEpochs.isEmpty,
-                    activeEpochs.isEmpty
+                    cached.count == 0,
+                    cached.count == 0
                         ? "没有未完成的清理计划"
-                        : "\(activeEpochs.count) 个清理计划未完成"
+                        : "\(cached.count) 个清理计划未完成"
                 ))
-            } catch {
-                checks.append(("GC 状态", false, "无法读取清理计划：\(error.localizedDescription)"))
+            } else {
+                switch await Self.withDiagnosticTimeout(5, { [self] in
+                    try await self.currentV3Store().epochsStrict()
+                }) {
+                case .success(let epochs):
+                    let activeCount = epochs.filter { !$0.isTerminal }.count
+                    diagnosticActiveEpochCache = (Date(), activeCount)
+                    checks.append((
+                        "GC 状态",
+                        activeCount == 0,
+                        activeCount == 0
+                            ? "没有未完成的清理计划"
+                            : "\(activeCount) 个清理计划未完成"
+                    ))
+                case .failure(let detail):
+                    checks.append(("GC 状态", false, "无法读取清理计划：\(detail)"))
+                }
             }
         } else if let repository {
-            let exists = fm.fileExists(atPath: repository.path)
-            let config = fm.fileExists(atPath: repository.configPath)
-            checks.append(("备份仓库", exists, exists ? repository.path : "仓库目录不存在"))
-            checks.append(("Kopia 配置", config, config ? "已连接" : "尚未连接"))
+            let existence: (repository: Bool, config: Bool)?
+            do {
+                existence = try await CloudProviderIO.run(
+                    lane: .localFilesystem,
+                    timeout: 5
+                ) {
+                    (
+                        FileManager.default.fileExists(atPath: repository.path),
+                        FileManager.default.fileExists(atPath: repository.configPath)
+                    )
+                }
+            } catch {
+                existence = nil
+            }
+            if let existence {
+                checks.append((
+                    "备份仓库",
+                    existence.repository,
+                    existence.repository ? repository.path : "仓库目录不存在"
+                ))
+                checks.append((
+                    "Kopia 配置",
+                    existence.config,
+                    existence.config ? "已连接" : "尚未连接"
+                ))
+            } else {
+                checks.append(("备份仓库", false, "检测超时"))
+                checks.append(("Kopia 配置", false, "检测超时"))
+            }
         } else {
             checks.append(("备份仓库", false, "尚未初始化"))
         }
+
         do {
             let count = try await database.snapshotCount()
             checks.append(("任务数据库", true, "\(count) 个快照记录"))
@@ -5392,36 +6043,94 @@ public actor CodeTimeService {
         } else {
             checks.append(("最近错误", true, "无"))
         }
+
         if settings.iCloudEnabled {
-            let root = await CloudLocation.iCloudStorageRoot()
-            checks.append(("iCloud 容器", root != nil, root?.path ?? "未找到 iCloud Documents 容器"))
+            if settings.engineMode == .cloudFirst {
+                if let root = resolvedV3Root?.iCloudRoot {
+                    checks.append(("iCloud 容器", true, root.path))
+                } else if let failure = cloudResolutionFailure {
+                    checks.append(("iCloud 容器", false, "检测失败：\(failure)"))
+                } else {
+                    checks.append(("iCloud 容器", false, "未找到 iCloud Documents 容器"))
+                }
+            } else {
+                switch await Self.withDiagnosticTimeout(5, {
+                    await CloudLocation.iCloudStorageRoot()
+                }) {
+                case .success(let root):
+                    checks.append((
+                        "iCloud 容器",
+                        root != nil,
+                        root?.path ?? "未找到 iCloud Documents 容器"
+                    ))
+                case .failure(let detail):
+                    checks.append(("iCloud 容器", false, "检测超时：\(detail)"))
+                }
+            }
         } else if let mirror = settings.localMirrorPath, !mirror.isEmpty {
-            let exists = fm.fileExists(atPath: mirror)
-            checks.append(("本地镜像", exists, mirror))
+            do {
+                let exists = try await CloudProviderIO.run(
+                    lane: .localFilesystem,
+                    timeout: 5
+                ) {
+                    FileManager.default.fileExists(atPath: mirror)
+                }
+                checks.append(("本地镜像", exists, mirror))
+            } catch {
+                checks.append(("本地镜像", false, "检测超时：\(mirror)"))
+            }
         } else {
             checks.append(("云端镜像", true, "未启用（纯本地模式）"))
         }
+
         do {
             let key = try keychain.masterKey()
             checks.append(("恢复凭据", key.count == 32, "恢复密钥已保存于 Keychain"))
         } catch {
             checks.append(("恢复凭据", false, error.localizedDescription))
         }
-        do {
-            let values = try paths.root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-            if let available = values.volumeAvailableCapacityForImportantUsage {
-                let ok = available > 500 * 1024 * 1024
-                checks.append(("磁盘空间", ok, CodeTimeFormat.bytes(available) + " 可用"))
-            } else {
-                checks.append(("磁盘空间", false, "系统未提供可用空间"))
+
+        let capacity: (available: Int64?, failure: String?)
+        let rootDirectory = paths.root
+        if let cached = diagnosticDiskCapacityCache,
+           now.timeIntervalSince(cached.date) < 60 {
+            capacity = (cached.available, cached.failure)
+        } else {
+            do {
+                let available = try await CloudProviderIO.run(
+                    lane: .systemMetadata,
+                    timeout: CloudProviderIO.defaultSystemMetadataTimeout
+                ) {
+                    try rootDirectory.resourceValues(
+                        forKeys: [.volumeAvailableCapacityForImportantUsageKey]
+                    ).volumeAvailableCapacityForImportantUsage
+                }
+                diagnosticDiskCapacityCache = (Date(), available, nil)
+                capacity = (available, nil)
+            } catch {
+                diagnosticDiskCapacityCache = (Date(), nil, error.localizedDescription)
+                capacity = (nil, error.localizedDescription)
             }
-        } catch {
-            checks.append(("磁盘空间", false, "无法读取可用空间：\(error.localizedDescription)"))
         }
+        if let available = capacity.available {
+            let ok = available > 500 * 1024 * 1024
+            checks.append(("磁盘空间", ok, CodeTimeFormat.bytes(available) + " 可用"))
+        } else if let failure = capacity.failure {
+            checks.append(("磁盘空间", false, "无法读取可用空间：\(failure)"))
+        } else {
+            checks.append(("磁盘空间", false, "系统未提供可用空间"))
+        }
+
         return DiagnosticsReport(checks: checks.map { (name: $0.0, passed: $0.1, detail: $0.2) })
     }
 
     private var usageCache: (date: Date, rootModifiedAt: Date, bytes: Int64)?
+    private var usageScanInFlight: (id: UUID, rootModifiedAt: Date, task: Task<Int64?, Never>)?
+    private var diagnosticSpoolBytesFallback: Int64?
+    private var diagnosticFormatCache: (root: String, date: Date, exists: Bool)?
+    private var diagnosticActiveEpochCache: (date: Date, count: Int)?
+    private var diagnosticDiskCapacityCache: (date: Date, available: Int64?, failure: String?)?
+    private var diagnosticCloudRootFailureAt: Date?
 
     // MARK: Active work registry (CT-101)
 
@@ -5537,7 +6246,6 @@ public actor CodeTimeService {
     ///   directory can never serve another root's number.
     /// - Exceeding the entry cap returns `nil` instead of a truncated value.
     public func repositoryUsage() async -> Int64? {
-        let fm = FileManager.default
         let root = paths.repositories
         // CT-096: the cache is bound to the repositories root AND its structural
         // change date — adding/removing repository entries invalidates the cache
@@ -5550,38 +6258,39 @@ public actor CodeTimeService {
            usageCache.rootModifiedAt == rootModifiedAt {
             return usageCache.bytes
         }
-        // An enumeration error only SKIPS the failed subtree — the walk would
-        // otherwise return a silently partial total. Any error invalidates the
-        // whole result: the usage becomes "unknown", never "smaller but valid".
-        var scanFailed = false
-        guard let enumerator = fm.enumerator(
-            at: root,
-            includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey],
-            options: [],
-            errorHandler: { _, _ in
-                scanFailed = true
-                return false
+        let task: Task<Int64?, Never>
+        let scanID: UUID
+        if let inFlight = usageScanInFlight,
+           inFlight.rootModifiedAt == rootModifiedAt {
+            scanID = inFlight.id
+            task = inFlight.task
+        } else {
+            scanID = UUID()
+            task = Task.detached(priority: .utility) {
+                do {
+                    return try await CloudProviderIO.runCancellable(
+                        lane: .localFilesystem,
+                        timeout: 20
+                    ) { token in
+                        Self.scanRepositoryUsage(root, cancellation: token)
+                    }
+                } catch {
+                    return nil
+                }
             }
-        ) else {
-            return nil
+            usageScanInFlight = (scanID, rootModifiedAt, task)
         }
-        var total: Int64 = 0
-        var visited = 0
-        while let url = enumerator.nextObject() as? URL {
-            visited += 1
-            if visited > 200_000 { return nil }
-            do {
-                let values = try url.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey])
-                if values.isDirectory == true { continue }
-                total += Int64(values.fileSize ?? 0)
-            } catch {
-                // A single unreadable entry makes the total unknown — fail closed.
-                return nil
-            }
+
+        let bytes = await task.value
+        if usageScanInFlight?.id == scanID {
+            usageScanInFlight = nil
         }
-        if scanFailed { return nil }
-        usageCache = (Date(), rootModifiedAt, total)
-        return total
+        if let bytes {
+            usageCache = (Date(), rootModifiedAt, bytes)
+        } else {
+            usageCache = nil
+        }
+        return bytes
     }
 
     // MARK: - Helpers

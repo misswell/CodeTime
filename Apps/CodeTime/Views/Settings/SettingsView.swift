@@ -368,6 +368,11 @@ private struct CloudSettingsView: View {
                                     Text("待上传数据（\(storage.pendingTasks) 个任务）")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
+                                    if storage.pendingSnapshotPublishes > 0 {
+                                        Text("\(storage.pendingSnapshotPublishes) 个快照正在同步")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(CodeTimeFormat.bytes(storage.metadataBytes))
@@ -409,15 +414,45 @@ private struct CloudSettingsView: View {
                                     Task { await model.clearDownloadCache() }
                                 }
                                 .disabled(storage.cacheBytes == 0)
-                                Button("立即上传待传数据") {
-                                    Task { await model.resumePendingUploads() }
+                                if model.hasCloudSyncFailure {
+                                    Button("重新同步") {
+                                        Task { await model.retryCloudSyncNow() }
+                                    }
+                                } else if model.hasActiveCloudSync {
+                                    HStack(spacing: 6) {
+                                        ProgressView().controlSize(.small)
+                                        Text("iCloud 正在后台同步")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                } else {
+                                    Button("继续同步") {
+                                        Task { await model.resumePendingUploads() }
+                                    }
+                                    .disabled(storage.pendingTasks == 0 && storage.pendingSnapshotPublishes == 0)
                                 }
-                                .disabled(storage.pendingTasks == 0)
                                 Button("释放本地备份副本…") {
                                     Task { await model.releaseLocalCloudCopies() }
                                 }
                                 .disabled(model.isReleasingLocalCloudCopies)
                                 Spacer()
+                            }
+                            Divider()
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("自动回收本地副本")
+                                    Text("仅在 iCloud 备份空闲时释放已确认上传的本地副本，云端版本保留。")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Stepper(value: binding(\.scheduler.localReclaimIntervalHours), in: 0...24) {
+                                    Text(model.settings.scheduler.localReclaimIntervalHours == 0
+                                        ? "关闭"
+                                        : "每 \(model.settings.scheduler.localReclaimIntervalHours) 小时")
+                                        .font(.callout)
+                                        .frame(width: 90, alignment: .trailing)
+                                }
                             }
                             Text("释放只作用于 iCloud 已确认上传的备份包，云端副本保留；未上传的数据不会被删除。")
                                 .font(.caption)

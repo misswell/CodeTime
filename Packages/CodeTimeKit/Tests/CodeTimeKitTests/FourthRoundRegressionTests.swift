@@ -245,6 +245,87 @@ final class FourthRoundRegressionTests: XCTestCase {
         XCTAssertNil(claimed, "非 backup 类型的 Job 不能被重试声明")
     }
 
+    func testScheduledScanRespectsBackupBackoffButNotUploadBackoff() async throws {
+        let paths = AppPaths(root: root.appendingPathComponent("app", isDirectory: true))
+        try paths.createDirectories()
+        let service = try CodeTimeService(paths: paths, keychain: KeychainStore(service: "ct.retry." + UUID().uuidString))
+        let project = Project(name: "retry", rootPath: "/tmp/retry")
+        let other = Project(name: "other", rootPath: "/tmp/other")
+        let db = service.database
+        try await db.upsertProject(project)
+        try await db.upsertProject(other)
+        var retry = BackupJob(projectID: project.id, type: .backup, state: .queued, retryCount: 1)
+        retry.nextRetryAt = Date().addingTimeInterval(600)
+        try await db.upsertJob(retry)
+        try await db.upsertJob(BackupJob(projectID: other.id, type: .upload, state: .queued, retryCount: 1))
+        let duringBackoff = try await service.dueProjects()
+        XCTAssertEqual(duringBackoff.map(\.id), [other.id])
+        retry.state = .failed
+        try await db.upsertJob(retry)
+        let after = try await service.dueProjects()
+        XCTAssertEqual(Set(after.map(\.id)), [project.id, other.id])
+    }
+
+    func testBusyBackupDoesNotStarveUploadsOrDuplicateRetries() async throws {
+        let db = try SQLiteStore(path: root.appendingPathComponent("retry-order.sqlite").path)
+        let project = Project(name: "busy", rootPath: "/tmp/busy")
+        try await db.upsertProject(project)
+        for tick in 1...22 {
+            try await db.upsertJob(BackupJob(
+                projectID: project.id, type: .backup, state: .queued,
+                createdAt: Date(timeIntervalSince1970: Double(tick)), retryCount: 1
+            ))
+        }
+        let upload = BackupJob(projectID: project.id, type: .upload, state: .queued, retryCount: 1)
+        try await db.upsertJob(upload)
+        let busy = try await db.dueRetryJobs(limit: 1, schedulingBackups: false)
+        XCTAssertEqual(busy.map(\.id), [upload.id])
+        let idle = try await db.dueRetryJobs(limit: 2, schedulingBackups: true)
+        XCTAssertEqual(idle.map(\.type), [.backup, .upload])
+        XCTAssertEqual(idle.first?.createdAt, Date(timeIntervalSince1970: 1))
+        let persisted = try await db.dueRetryJobs()
+        XCTAssertEqual(persisted.count, 23)
+    }
+
+    func testOlderRetryIsSupersededOnlyByCompleteLocalBackup() async throws {
+        let db = try SQLiteStore(path: root.appendingPathComponent("retry.sqlite").path)
+        let project = Project(name: "retry", rootPath: "/tmp/retry")
+        try await db.upsertProject(project)
+        let old = BackupJob(
+            projectID: project.id, type: .backup, state: .queued, trigger: .scheduled,
+            createdAt: Date(timeIntervalSince1970: 10), retryCount: 2
+        )
+        let upload = BackupJob(projectID: project.id, type: .upload, state: .queued, retryCount: 1)
+        try await db.upsertJob(old)
+        try await db.upsertJob(upload)
+        let newer = Snapshot(
+            id: "newer", projectID: project.id, createdAt: Date(timeIntervalSince1970: 20),
+            finishedAt: Date(timeIntervalSince1970: 21), summary: "newer", trigger: .scheduled,
+            status: .complete, consistency: .consistent, fileCount: 1, totalSize: 1,
+            errorCount: 0, excludedFileCount: 0, excludedSize: 0, cloudState: .synced
+        )
+        try await db.upsertSnapshot(newer)
+        let remoteOnly = try await db.dueRetryJobs()
+        XCTAssertTrue(remoteOnly.contains(where: { $0.id == old.id }))
+
+        try await db.upsertSnapshot(SnapshotRecordV3(
+            snapshotID: newer.id, projectID: project.id, createdAt: newer.createdAt,
+            rootNodeID: "root", fileCount: 1, totalBytes: 1, uploadState: .uploaded, commitState: .committed
+        ))
+        let remaining = try await db.pendingBackupRetryProjects()
+        XCTAssertTrue(remaining.isEmpty)
+        let covered = try await db.dueRetryJobs()
+        XCTAssertEqual(covered.map(\.id), [upload.id])
+
+        let claim = try await db.claimBackupJob(
+            projectID: project.id, retryJobID: old.id, trigger: .retry,
+            owner: ProcessIdentity.current(isAgent: false), expiresAt: Date().addingTimeInterval(60)
+        )
+        XCTAssertNil(claim)
+        let retired = try await db.job(id: old.id)
+        XCTAssertEqual(retired?.state, .cancelled)
+    }
+
     // MARK: - CT-081 Cloud unreadable state classification
     // The original hand-constructed dictionary "test" verified nothing about
     // production code. The production-path replacement lives in

@@ -61,6 +61,54 @@ final class CloudFirstEngineAdapterTests: XCTestCase {
         BackupPolicy(projectID: projectID, excludeRules: [])
     }
 
+    func testUnavailableProviderDoesNotDeclareCorruptionOrRefetchCommit() async throws {
+        let cloud = InMemoryCloud()
+        let projects = SnapshotProjects()
+        let adapter = makeAdapter(cloud: cloud, index: InMemoryIndex(), projects: projects)
+        let snapshot = try await adapter.createSnapshot(project: project(), policy: policy(), trigger: .manual)
+        await projects.set(snapshot.id, projectID)
+        cloud.failEnumeration = true
+        do {
+            _ = try await adapter.verify(snapshotID: snapshot.id)
+            XCTFail("Unreadable bytes cannot produce an integrity verdict")
+        } catch is CloudReadUnavailable {}
+        cloud.failEnumeration = false
+        let result = try await adapter.verify(snapshotID: snapshot.id)
+        XCTAssertEqual(result.outcome, .passed)
+
+        let resolver = SnapshotFormatResolver(masterKey: masterKey, source: cloud)
+        let initialCount = cloud.commitReadCount
+        let resolved = try await resolver.resolve(snapshotID: snapshot.id, projectID: projectID)
+        XCTAssertEqual(resolved.discoveryStatus, .verified)
+        XCTAssertEqual(cloud.commitReadCount, initialCount + 1)
+        cloud.manifestUnavailable = true
+        do {
+            _ = try await resolver.resolve(snapshotID: snapshot.id, projectID: projectID)
+            XCTFail("An unavailable manifest is not a corrupt manifest")
+        } catch is CloudReadUnavailable {}
+    }
+
+    func testVerificationCanYieldBetweenCloudReadsWithoutReportingFalseCorruption() async throws {
+        actor Checkpoints {
+            var count = 0
+            func check() throws {
+                count += 1
+                if count == 3 { throw CancellationError() }
+            }
+        }
+        let check = Checkpoints()
+        let projects = SnapshotProjects()
+        let adapter = makeAdapter(cloud: InMemoryCloud(), index: InMemoryIndex(), projects: projects)
+        let first = try await adapter.createSnapshot(project: project(), policy: policy(), trigger: .manual)
+        await projects.set(first.id, projectID)
+        do {
+            _ = try await adapter.verify(snapshotID: first.id) { try await check.check() }
+            XCTFail("取消不能被记录为校验结果")
+        } catch is CancellationError {}
+        let completed = try await adapter.verify(snapshotID: first.id)
+        XCTAssertEqual(completed.outcome, .passed)
+    }
+
     func testCT160_BackupBrowseDiffRestoreAndVerifyThroughTheAdapter() async throws {
         let cloud = InMemoryCloud()
         let index = InMemoryIndex()
@@ -125,6 +173,22 @@ final class CloudFirstEngineAdapterTests: XCTestCase {
         cloud.corruptObject(objectID)
         let corrupted = try await adapter.verify(snapshotID: second.id)
         XCTAssertEqual(corrupted.outcome, .failed, "损坏的数据块必须让校验失败")
+    }
+
+    func testSnapshotSearchStopsBeforeReadingBeyondDirectoryOrTimeBudget() async throws {
+        let cloud = InMemoryCloud()
+        let projects = SnapshotProjects()
+        let adapter = makeAdapter(cloud: cloud, index: InMemoryIndex(), projects: projects)
+        let snapshot = try await adapter.createSnapshot(project: project(), policy: policy(), trigger: .manual)
+        await projects.set(snapshot.id, projectID)
+        for limits in [SearchLimits(maxDirectories: 1), SearchLimits(maxDepth: 0), SearchLimits(maxDuration: 0)] {
+            cloud.resetReadCounts()
+            let result = try await adapter.searchFiles(snapshotID: snapshot.id, query: "helper", limits: limits)
+            XCTAssertTrue(result.truncated)
+            XCTAssertTrue(result.entries.isEmpty)
+            XCTAssertEqual(result.visitedDirectories, limits.maxDuration == 0 ? 0 : 1)
+            XCTAssertEqual(cloud.readNodeCount, result.visitedDirectories)
+        }
     }
 
     func testCT258_SearchStopsBeforeLoadingTheWholeTree() async throws {

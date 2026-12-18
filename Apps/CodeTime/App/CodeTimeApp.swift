@@ -125,7 +125,7 @@ struct RootView: View {
                         .controlSize(.large)
                     Text("正在初始化 Temvra")
                         .font(.headline)
-                    Text("连接 Kopia 加密仓库、校验本地数据库与云端存储")
+                    Text("正在读取备份配置并检查云端仓库")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -206,17 +206,18 @@ struct MainWindowView: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
-        VStack(spacing: 0) {
-            if model.hasBackgroundCloudPublish {
-                FirstBackupBackgroundBanner()
-                    .environmentObject(model)
-                Divider()
-            }
+        NavigationSplitView {
+            SidebarView()
+                .navigationSplitViewColumnWidth(min: 220, ideal: 238, max: 280)
+        } detail: {
+            VStack(spacing: 0) {
+                if model.cloudSyncPhase != .inactive {
+                    FirstBackupBackgroundBanner()
+                        .environmentObject(model)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    Divider()
+                }
 
-            NavigationSplitView {
-                SidebarView()
-                    .navigationSplitViewColumnWidth(min: 220, ideal: 238, max: 280)
-            } detail: {
                 Group {
                     switch model.selectedSection {
                     case .dashboard:
@@ -237,6 +238,7 @@ struct MainWindowView: View {
                 .background(Color(nsColor: .windowBackgroundColor).opacity(0.35))
             }
         }
+        .animation(.easeInOut(duration: 0.18), value: model.cloudSyncPhase != .inactive)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
@@ -300,15 +302,20 @@ struct SidebarStatusView: View {
 
     private var healthColor: Color {
         if model.projects.contains(where: { $0.status == .failed }) { return CT.danger }
+        if model.hasCloudSyncFailure { return CT.warning }
         if model.projects.contains(where: { $0.status == .warning }) { return CT.warning }
         if model.projects.isEmpty { return .secondary }
+        if model.hasRunningBackup || model.hasActiveCloudSync { return CT.accent }
         return CT.success
     }
 
     private var healthText: String {
         if model.projects.isEmpty { return "尚未添加项目" }
         if model.projects.contains(where: { $0.status == .failed }) { return "有项目备份失败" }
+        if model.hasCloudSyncFailure { return "iCloud 同步未完成" }
         if model.projects.contains(where: { $0.status == .warning }) { return "存在需要关注的项目" }
+        if model.hasRunningBackup { return "正在备份" }
+        if model.hasActiveCloudSync { return "iCloud 同步中" }
         return "运行正常"
     }
 
