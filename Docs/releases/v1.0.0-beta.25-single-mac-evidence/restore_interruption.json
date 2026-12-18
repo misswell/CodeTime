@@ -1,0 +1,22 @@
+{
+  "app_build": "1",
+  "app_version": "1.0.0",
+  "assertions": {
+    "partial_rejected": true,
+    "resume_completed": true
+  },
+  "candidate_sha256": "7b21db113029f441c7248af766902b008a019e5426efaef2e8923712b3ff4aac",
+  "commit": "c324a28955ffac952de3fcc6ceb381d6b4acdfac",
+  "device_id": "77E928FF-6BF5-419F-B296-4C1BB56EF162",
+  "evidence_kind": "real",
+  "host": "GFMBA",
+  "measurements": {
+    "staged_files_reused": 2
+  },
+  "observed_at": "2026-12-18T00:43:13Z",
+  "producer": "codetime-signed-app-icloud-v1",
+  "result": "passed",
+  "run_id": "67C494A3-9EAB-4887-8613-BF34550E9546",
+  "scenario": "restore_interruption",
+  "runtime_log_sha256": "398b437c73a3bc6cc7e9dfdc2ead60444a85e2408a59a84cafe008ee555c95d1"
+}
