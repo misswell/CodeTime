@@ -1683,18 +1683,17 @@ public actor CodeTimeService {
         return lastReport
     }
 
-    private func markV3CloudPublished(_ intent: CloudPublishIntentV3) async {
+    /// Internal so tests can drive out-of-order publisher completion directly.
+    func markV3CloudPublished(_ intent: CloudPublishIntentV3) async {
         if var snapshot = try? await database.snapshot(id: intent.snapshotID) {
             snapshot.cloudState = .synced
             snapshot.finishedAt = intent.commit.committedAt
             try? await database.upsertSnapshot(snapshot)
         }
-        try? await database.updateProjectRuntime(
-            id: intent.projectID,
-            status: .idle,
-            lastBackupAt: intent.createdAt,
-            lastSnapshotID: intent.snapshotID,
-            clearLastError: true
+        _ = try? await database.recordLatestSnapshotIfNewer(
+            projectID: intent.projectID,
+            snapshotID: intent.snapshotID,
+            createdAt: intent.createdAt
         )
         await recomputeProjectStatus(projectID: intent.projectID)
         notifyChange()
@@ -2489,13 +2488,16 @@ public actor CodeTimeService {
             // still restorable through the legacy coordinator.
             var knownV3 = Set((try? await database.remoteSnapshots(projectID: projectID, limit: 5000))?
                 .map(\.snapshotID) ?? [])
+            var localV3: [Snapshot] = []
             for snapshot in cached {
                 if ((try? await database.snapshotRecord(snapshot.id)) ?? nil) != nil {
                     knownV3.insert(snapshot.id)
+                    localV3.append(snapshot)
                 }
             }
             let legacy = cached.filter { !knownV3.contains($0.id) }
             let v3IDs = Set(v3.map(\.id))
+            v3.append(contentsOf: localV3.filter { !v3IDs.contains($0.id) })
             v3.append(contentsOf: legacy.filter { !v3IDs.contains($0.id) })
             fresh = v3
         } else {
@@ -2517,13 +2519,11 @@ public actor CodeTimeService {
             merged.append(snapshot)
         }
         if let newest = merged.max(by: { $0.createdAt < $1.createdAt }) {
-            if project.lastSnapshotID != newest.id {
-                try await database.updateProjectRuntime(
-                    id: projectID,
-                    lastBackupAt: newest.createdAt,
-                    lastSnapshotID: newest.id
-                )
-            }
+            _ = try await database.recordLatestSnapshotIfNewer(
+                projectID: projectID,
+                snapshotID: newest.id,
+                createdAt: newest.createdAt
+            )
         }
         // CT-091: one status rule everywhere (the old inline mapping showed
         // localOnly as synced — inconsistent with projectStatus(for:)).

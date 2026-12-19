@@ -534,6 +534,34 @@ public actor SQLiteStore {
         }
     }
 
+    /// Advances the project's latest-snapshot pointers only when the candidate
+    /// is not older than what is already recorded.
+    ///
+    /// Deferred cloud publication can finish versions out of order after a
+    /// sleep or outage. Those old completions must not rewind scheduling state
+    /// and make the scheduler immediately back up again.
+    @discardableResult
+    public func recordLatestSnapshotIfNewer(
+        projectID: UUID,
+        snapshotID: String,
+        createdAt: Date
+    ) throws -> Bool {
+        try transactionResult {
+            guard var project = try project(id: projectID),
+                  project.lifecycle == .active else {
+                return false
+            }
+            if let current = project.lastBackupAt {
+                if createdAt < current { return false }
+                if createdAt == current, project.lastSnapshotID != nil { return false }
+            }
+            project.lastBackupAt = createdAt
+            project.lastSnapshotID = snapshotID
+            try writeProjectPayload(project)
+            return true
+        }
+    }
+
     /// Compare-and-set edit of user configuration. `expectedRevision == nil` skips
     /// the check. Runtime fields are re-applied from the freshly read row so an
     /// editor can never roll them back.

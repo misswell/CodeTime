@@ -245,6 +245,118 @@ final class ServiceV3IntegrationTests: XCTestCase {
         XCTAssertTrue(remaining.isEmpty)
     }
 
+    func testLatePublishOfOlderSnapshotDoesNotRewindProjectRuntime() async throws {
+        let (project, _) = try await configureV3()
+        let olderAt = Date(timeIntervalSince1970: 1_800_000_000)
+        let newerAt = olderAt.addingTimeInterval(600)
+        let olderID = UUID().uuidString
+        let newerID = UUID().uuidString
+
+        try await service.database.upsertSnapshot(Snapshot(
+            id: olderID,
+            projectID: project.id,
+            createdAt: olderAt,
+            cloudState: .pending
+        ))
+        try await service.database.upsertSnapshot(Snapshot(
+            id: newerID,
+            projectID: project.id,
+            createdAt: newerAt,
+            cloudState: .pending
+        ))
+        _ = try await service.database.recordLatestSnapshotIfNewer(
+            projectID: project.id,
+            snapshotID: newerID,
+            createdAt: newerAt
+        )
+
+        let olderCommit = SnapshotCommit(
+            snapshotID: olderID,
+            projectID: project.id,
+            deviceID: "test-device",
+            parentSnapshotID: nil,
+            committedAt: olderAt,
+            manifestPayloadHash: "older-manifest",
+            nodeCount: 0,
+            fileCount: 0,
+            totalBytes: 0
+        )
+        let intent = CloudPublishIntentV3(
+            snapshotID: olderID,
+            projectID: project.id,
+            deviceID: "test-device",
+            createdAt: olderAt,
+            stagingDirectoryPath: workspace.appendingPathComponent("unused").path,
+            sealedManifest: Data(),
+            manifestPayloadHash: "older-manifest",
+            commit: olderCommit,
+            rootNodeID: "older-root",
+            nodeCount: 0,
+            fileCount: 0,
+            totalBytes: 0,
+            keyVersion: 1
+        )
+
+        await service.markV3CloudPublished(intent)
+
+        let storedProject = try await service.database.project(id: project.id)
+        let current = try XCTUnwrap(storedProject)
+        XCTAssertEqual(
+            current.lastBackupAt?.timeIntervalSince1970 ?? 0,
+            newerAt.timeIntervalSince1970,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(current.lastSnapshotID, newerID)
+        let olderSnapshot = try await service.database.snapshot(id: olderID)
+        let newerSnapshot = try await service.database.snapshot(id: newerID)
+        XCTAssertEqual(olderSnapshot?.cloudState, .synced)
+        XCTAssertEqual(newerSnapshot?.cloudState, .pending)
+    }
+
+    func testRefreshSnapshotsPreservesPendingLocalVersionAndItsSchedule() async throws {
+        let (project, _) = try await configureV3()
+        let baseline = try await service.createSnapshot(projectID: project.id, trigger: .manual)
+        let pendingAt = Date().addingTimeInterval(300)
+        let pendingID = UUID().uuidString
+
+        try await service.database.upsertSnapshot(Snapshot(
+            id: pendingID,
+            projectID: project.id,
+            createdAt: pendingAt,
+            summary: "本地快照等待发布",
+            fileCount: 1,
+            totalSize: 1,
+            cloudState: .pending
+        ))
+        try await service.database.upsertSnapshotRecord(SnapshotRecordV3(
+            snapshotID: pendingID,
+            projectID: project.id,
+            parentSnapshotID: baseline.snapshot.id,
+            createdAt: pendingAt,
+            rootNodeID: "pending-root",
+            fileCount: 1,
+            totalBytes: 1
+        ))
+        _ = try await service.database.recordLatestSnapshotIfNewer(
+            projectID: project.id,
+            snapshotID: pendingID,
+            createdAt: pendingAt
+        )
+
+        let listed = try await service.refreshSnapshots(projectID: project.id)
+        XCTAssertEqual(listed.first?.id, pendingID)
+        XCTAssertTrue(listed.contains { $0.id == baseline.snapshot.id })
+
+        let storedProject = try await service.database.project(id: project.id)
+        let current = try XCTUnwrap(storedProject)
+        XCTAssertEqual(current.lastSnapshotID, pendingID)
+        XCTAssertEqual(
+            current.lastBackupAt?.timeIntervalSince1970 ?? 0,
+            pendingAt.timeIntervalSince1970,
+            accuracy: 0.001
+        )
+    }
+
     func testTimelineSearchIsOfflineVersionScopedAndReportsMissingPages() async throws {
         let (project, mirror) = try await configureV3()
         let first = try await service.createSnapshot(projectID: project.id, trigger: .manual).snapshot.id
